@@ -48,6 +48,7 @@ MAX_ERROR_BAR_POINTS = 450
 MIN_Q_GRID_POINTS = 8
 Q_DATASET_NAMES = {"q", "Q", "q_A^-1", "q_invA", "q_nm^-1"}
 METADATA_GROUP_NAMES = {
+    "task",
     "metadata",
     "parameters",
     "normalization_factors",

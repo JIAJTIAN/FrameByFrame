@@ -1780,50 +1780,52 @@ def _write_named_asaxs_outputs(analysis_path: Path, final_outputs: list[FinalOut
             data.create_dataset("sample_group", data=np.asarray([item.metadata.get("sample_group", -1) for item in outputs], dtype=int))
             data.create_dataset("solvent_group", data=np.asarray([item.metadata.get("water_group", -1) or -1 for item in outputs], dtype=int))
             data.create_dataset("xanos_calibration_factor", data=np.asarray([item.metadata.get("xanos_calibration_factor", np.nan) for item in outputs], dtype=float))
+            data.create_dataset("absolute_scale_factor", data=_float_or_nan_array([item.metadata.get("absolute_scale_factor") for item in outputs]))
             data.create_dataset("sample_thickness", data=np.asarray([item.metadata.get("sample_thickness", np.nan) for item in outputs], dtype=float))
             data.create_dataset("fluorescence_background", data=np.asarray([item.metadata.get("fluorescence_background", 0.0) or 0.0 for item in outputs], dtype=float))
+            # Per-energy factors live as arrays in corrected_I_q_E; metadata holds per-sample scalars only.
+            first = outputs[0].metadata
             metadata = group.create_group("metadata")
-            for key in (
-                "output_name",
-                "sample_group",
-                "water_group",
-                "empty_group",
-                "air_group",
-                "gc_group",
-                "sample_thickness",
-                "gc_standard_thickness",
-                "xanos_calibration_factor",
-                "absolute_scale_factor",
-                "fluorescence_background",
-                "xanos_scale_formula",
+            for key, value in (
+                ("output_name", output_name),
+                ("sample_group", first.get("sample_group")),
+                ("solvent_group", first.get("water_group")),
+                ("empty_group", first.get("empty_group")),
+                ("air_group", first.get("air_group")),
+                ("gc_group", first.get("gc_group")),
+                ("sample_thickness", first.get("sample_thickness")),
+                ("gc_standard_thickness", first.get("gc_standard_thickness")),
+                ("xanos_scale_formula", first.get("xanos_scale_formula")),
             ):
-                value = outputs[0].metadata.get(key, "unknown")
-                if value is None:
-                    value = "unknown"
-                metadata.create_dataset(key, data=str(value), dtype=h5py.string_dtype("utf-8"))
+                _write_metadata_scalar(metadata, key, value)
+
+
+def _float_or_nan_array(values: list[object]) -> np.ndarray:
+    return np.asarray([np.nan if value is None else value for value in values], dtype=float)
+
+
+def _write_metadata_scalar(group: h5py.Group, key: str, value: object) -> None:
+    if isinstance(value, (bool, np.bool_)):
+        group.create_dataset(key, data=bool(value))
+    elif isinstance(value, (int, float, np.integer, np.floating)):
+        group.create_dataset(key, data=value)
+    else:
+        text = "unknown" if value is None else str(value)
+        group.create_dataset(key, data=text, dtype=h5py.string_dtype("utf-8"))
 
 
 def _write_legacy_final_group(analysis_path: Path, final_outputs: list[FinalOutput]) -> None:
-    """Mirror the first named output to /entry/final for older viewers/tools."""
+    """Point /entry/final/corrected_I_q_E at the first named output for older viewers/tools."""
     if not final_outputs:
         return
-    primary_name = final_outputs[0].output_name
-    outputs = [item for item in final_outputs if item.output_name == primary_name]
-    outputs = sorted(outputs, key=lambda item: item.energy_index)
+    target = f"/entry/asaxs_outputs/{safe_output_name(final_outputs[0].output_name)}/corrected_I_q_E"
     with h5py.File(analysis_path, "a") as handle:
         entry = handle.require_group("entry")
         if "final" in entry:
             del entry["final"]
         final = entry.create_group("final")
-        group = final.create_group("corrected_I_q_E")
-        group.attrs["NX_class"] = "NXdata"
-        group.attrs["signal"] = "I"
-        group.attrs["axes"] = np.asarray(["energy", "q"], dtype=h5py.string_dtype("utf-8"))
-        group.attrs["output_name"] = primary_name
-        group.create_dataset("q", data=stack_ragged_rows([item.q for item in outputs]))
-        group.create_dataset("energy", data=np.asarray([np.nan if item.energy_kev is None else item.energy_kev for item in outputs], dtype=float))
-        group.create_dataset("I", data=stack_ragged_rows([item.I for item in outputs]))
-        group.create_dataset("sigma_I", data=stack_ragged_rows([item.sigma_I for item in outputs]))
+        final.attrs["NX_class"] = "NXcollection"
+        final["corrected_I_q_E"] = h5py.SoftLink(target)
 
 
 def _component_dict(names: list[str], columns: list[np.ndarray]) -> dict[str, np.ndarray]:

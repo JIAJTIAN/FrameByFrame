@@ -249,6 +249,7 @@ def _replace_stitched_asaxs_outputs(combined_h5_path: Path) -> None:
 
 def _write_stitched_process_outputs(combined_h5_path: Path, final_outputs: list[object], args: SimpleNamespace) -> None:
     from aswaxs_live.reduction.aswaxs_sequence import (  # pylint: disable=import-outside-toplevel
+        _write_legacy_final_group,
         _write_named_asaxs_outputs,
         stack_ragged_rows,
     )
@@ -336,27 +337,11 @@ def _write_stitched_process_outputs(combined_h5_path: Path, final_outputs: list[
             "notes": "XAnoS CF recorded from stitched GC curve; final exported I is not CF/thickness scaled",
         }
         write_glassy_carbon_normalization_to_analysis_h5(combined_h5_path, normalized_data, normalization_metadata, normalization_parameters, normalization_factors)
-    _write_stitched_final_group(combined_h5_path, final_q, energies, final_i, final_sigma)
+    _write_legacy_final_group(combined_h5_path, final_outputs)
     written = export_analysis_h5_to_xanos_format(combined_h5_path)
     dat_files = [path for path in written if path.suffix.lower() == ".dat"]
     if not dat_files:
         raise RuntimeError(f"XAnos export wrote no .dat files for {combined_h5_path}")
-
-
-def _write_stitched_final_group(combined_h5_path: Path, q: np.ndarray, energies: np.ndarray, intensity: np.ndarray, sigma: np.ndarray) -> None:
-    with h5py.File(combined_h5_path, "a") as handle:
-        entry = handle.require_group("entry")
-        final = entry.require_group("final")
-        if "corrected_I_q_E" in final:
-            del final["corrected_I_q_E"]
-        group = final.create_group("corrected_I_q_E")
-        group.attrs["NX_class"] = "NXdata"
-        group.attrs["signal"] = "I"
-        group.attrs["axes"] = np.asarray(["energy", "q"], dtype=h5py.string_dtype("utf-8"))
-        group.create_dataset("q", data=q)
-        group.create_dataset("energy", data=energies)
-        group.create_dataset("I", data=intensity)
-        group.create_dataset("sigma_I", data=sigma)
 
 
 def _component_dict(names: list[str], columns: list[np.ndarray]) -> dict[str, np.ndarray]:

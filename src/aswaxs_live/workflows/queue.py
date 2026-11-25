@@ -27,6 +27,7 @@ from aswaxs_live.reduction.stitching import (
     update_live_stitched_averages,
     write_stitched_asaxs_outputs,
 )
+from aswaxs_live.reduction.analysis_h5 import _write_mapping
 from aswaxs_live.reduction.xanos_export import export_analysis_h5_to_xanos_format
 
 
@@ -310,18 +311,56 @@ def run_task(
 
 
 def record_task_run_timing(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> None:
-    """Store the latest full-task wall time in the derived task analysis HDF5."""
+    """Store the task description and latest full-task wall time in /entry/task."""
     path = task.combined_h5_path()
     if not path.is_file():
         return
     with h5py.File(path, "a") as handle:
         entry = handle.require_group("entry")
-        timing = entry.require_group("reduction_timing")
-        timing.attrs["NX_class"] = "NXcollection"
-        timing.attrs["task_name"] = task.task_name
-        timing.attrs["last_run_seconds"] = float(elapsed_seconds)
-        timing.attrs["last_run_finished_at"] = finished_at
-        timing.attrs["scope"] = "full task: preparation, detector reduction, QC, averaging, finalization, stitching, and export"
+        if "task" in entry:
+            del entry["task"]
+        group = entry.create_group("task")
+        group.attrs["NX_class"] = "NXcollection"
+        _write_mapping(group, _task_summary(task, elapsed_seconds, finished_at))
+
+
+def _task_summary(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> dict[str, object]:
+    return {
+        "task_name": task.task_name,
+        "reduction_mode": task.reduction_mode,
+        "detector_mode": task.detector_mode,
+        "detectors": list(task.active_detectors()),
+        "sequence": {
+            "num_energies": int(task.num_energies),
+            "num_groups": int(task.num_groups),
+            "num_frames": int(task.num_frames),
+        },
+        "sample_roles": {
+            "gc_group": task.gc_group,
+            "air_group": task.air_group,
+            "empty_group": task.empty_group,
+            "asaxs_pairs": [asdict(pair) for pair in task.asaxs_pairs],
+        },
+        "thickness": {
+            "capillary_thickness": float(task.capillary_thickness),
+            "gc_thickness": float(task.gc_thickness),
+        },
+        "calibration": {
+            "pil300k_poni": task.pil300k_poni,
+            "pil300k_mask": task.pil300k_mask,
+            "pil300k_monitor_key": task.pil300k_monitor_key,
+            "eig1m_poni": task.eig1m_poni,
+            "eig1m_mask": task.eig1m_mask,
+            "eig1m_monitor_key": task.eig1m_monitor_key,
+            "npt": int(task.npt),
+            "unit": task.unit,
+        },
+        "timing": {
+            "last_run_seconds": float(elapsed_seconds),
+            "last_run_finished_at": finished_at,
+            "scope": "full task: preparation, detector reduction, QC, averaging, finalization, stitching, and export",
+        },
+    }
 
 
 def _finish_saxs_only_task(task: TaskSpec, log: Callable[[str], None], progress: Callable[[float, str], None]) -> None:
