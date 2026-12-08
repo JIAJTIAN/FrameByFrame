@@ -48,3 +48,15 @@ raw HDF5 (read-only) -> reduction/QC -> analysis HDF5 -> export/linkers
 
 Each feature has one authoritative module path. Obsolete aliases and wrapper-
 only packages are not retained.
+
+## Stage markers in analysis.h5
+
+Each analysis file records which stages finished (`stage_status`), the inputs
+each used, and a short `entry/history`. Running a task continues from these
+files by default: finished stages are kept, and a difference between a kept
+stage's recorded inputs and the task settings (for example `npt`) is returned
+as a warning, not a rerun. **Redo Analysis** deletes the task's outputs and
+rebuilds from raw. Files from before the markers are kept with an "older
+analysis file" note; files written by a newer FrameByFrame are never modified
+and later stages are skipped. See
+[the design](superpowers/specs/2026-12-08-analysis-h5-stage-markers-design.md).
