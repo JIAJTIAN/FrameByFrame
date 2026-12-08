@@ -24,6 +24,7 @@ import h5py
 import numpy as np
 
 
+ANALYSIS_FORMAT_VERSION = 1
 UNKNOWN = "unknown"
 METADATA_COPY_MAX_ITEMS = 4096
 METADATA_COPY_MAX_BYTES = 1024 * 1024
@@ -627,11 +628,14 @@ def _next_versioned_name(parent: h5py.Group, base_name: str) -> str:
     return f"{base_name}_v{version:03d}"
 
 
-def _latest_versioned_name(parent: h5py.Group, base_name: str) -> str | None:
+def latest_versioned_name(parent: h5py.Group, base_name: str) -> str | None:
     candidates = [name for name in parent if name == base_name or name.startswith(f"{base_name}_v")]
     if not candidates:
         return None
     return sorted(candidates)[-1]
+
+
+_latest_versioned_name = latest_versioned_name
 
 
 def _as_path_list(raw_h5_path: str | Path | list[str | Path] | tuple[str | Path, ...]) -> list[Path]:

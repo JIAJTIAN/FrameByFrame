@@ -1,0 +1,133 @@
+from __future__ import annotations
+
+import h5py
+
+from aswaxs_live.reduction.analysis_h5 import file_sha256
+from aswaxs_live.reduction.stage_markers import (
+    ANALYSIS_FORMAT_VERSION,
+    BACKGROUND_GROUP,
+    HISTORY_DATASET,
+    REDUCTION_GROUP,
+    STITCHING_GROUP,
+    FileState,
+    StageState,
+    analysis_file_state,
+    corrections_input_record,
+    mark_stage_done,
+    read_input_record,
+    record_differences,
+    record_sha256,
+    reduction_input_record,
+    software_version,
+    stage_state,
+)
+
+
+def _make(path, *groups, version=None):
+    with h5py.File(path, "w") as f:
+        for g in groups:
+            f.create_group(g)
+        if version is not None:
+            f.attrs["analysis_format_version"] = version
+    return path
+
+
+def _reduction_record(tmp_path, names=("a.h5", "b.h5")):
+    d = tmp_path / "ExpA" / "Pil300K"
+    d.mkdir(parents=True, exist_ok=True)
+    files = []
+    for i, n in enumerate(names):
+        p = d / n
+        p.write_bytes(b"x" * (3 + 2 * i))
+        files.append(p)
+    poni = tmp_path / "c.poni"
+    poni.write_text("poni")
+    mask = tmp_path / "m.npy"
+    mask.write_text("mask")
+    rec = reduction_input_record(
+        raw_files=files, dataset_path="entry/data", poni=poni, mask=mask, npt=100, unit="q_A^-1",
+        monitor_key="mon", num_energies=2, num_groups=3, num_frames=4, outlier_zmax=3.0,
+        delta_energy_percent=0.5,
+    )
+    return rec, poni
+
+
+def _corr(**kw):
+    args = dict(
+        upstream_stage="stitching", upstream_record={"a": 1}, air_group=1, empty_group=3, gc_group=5,
+        capillary_thickness=1.0, gc_thickness=0.1, gc_q_range=(0.1, 0.2), gc_reference="ref",
+        asaxs_pairs=("a", "b"), subtract_fluorescence=False,
+    )
+    args.update(kw)
+    return corrections_input_record(**args)
+
+
+def test_file_state_missing_unreadable_older_current_newer(tmp_path):
+    assert analysis_file_state(tmp_path / "none.h5") == FileState.MISSING
+    junk = tmp_path / "junk.h5"
+    junk.write_bytes(b"not an hdf5 file at all")
+    assert analysis_file_state(junk) == FileState.UNREADABLE
+    assert analysis_file_state(_make(tmp_path / "o.h5")) == FileState.OLDER
+    assert analysis_file_state(_make(tmp_path / "c.h5", version=1)) == FileState.CURRENT
+    assert analysis_file_state(_make(tmp_path / "n.h5", version=2)) == FileState.NEWER
+
+
+def test_mark_stage_done_writes_marker_history_and_format_version(tmp_path):
+    path = tmp_path / "a.h5"
+    with h5py.File(path, "w") as f:
+        f.create_dataset("entry/process_01_reduction/data/q", data=[1.0])
+    rec = {"stage": "reduction", "x": 1}
+    mark_stage_done(path, REDUCTION_GROUP, "reduction", rec)
+    assert stage_state(path, REDUCTION_GROUP) == StageState.DONE
+    assert read_input_record(path, REDUCTION_GROUP) == rec
+    with h5py.File(path, "r") as f:
+        assert f.attrs["analysis_format_version"] == ANALYSIS_FORMAT_VERSION == 1
+        g = f[REDUCTION_GROUP]
+        assert g.attrs["stage_name"] == "reduction"
+        hist = [h.decode() if isinstance(h, bytes) else h for h in f[HISTORY_DATASET][()]]
+    assert len(hist) == 1
+    assert hist[0].endswith("| reduction | done | " + software_version())
+
+
+def test_group_without_marker_is_not_done_in_current_file(tmp_path):
+    path = _make(tmp_path / "a.h5", STITCHING_GROUP, version=1)
+    assert stage_state(path, STITCHING_GROUP) == StageState.NOT_DONE
+
+
+def test_older_file_stages_are_done_with_unknown_inputs(tmp_path):
+    path = _make(tmp_path / "a.h5", "entry/process_01_reduction_v002")
+    assert stage_state(path, REDUCTION_GROUP) == StageState.DONE_UNKNOWN_INPUTS
+
+
+def test_marking_a_stage_in_an_older_file_keeps_it_older(tmp_path):
+    path = _make(tmp_path / "a.h5", REDUCTION_GROUP, BACKGROUND_GROUP)
+    mark_stage_done(path, BACKGROUND_GROUP, "corrections", {"stage": "corrections"})
+    assert analysis_file_state(path) == FileState.OLDER
+    assert stage_state(path, REDUCTION_GROUP) == StageState.DONE_UNKNOWN_INPUTS
+    assert stage_state(path, BACKGROUND_GROUP) == StageState.DONE
+
+
+def test_reduction_record_uses_folder_name_file_name_and_size(tmp_path):
+    rec, poni = _reduction_record(tmp_path)
+    assert rec["raw_files"] == [["ExpA", "a.h5", 3], ["ExpA", "b.h5", 5]]
+    assert rec["poni_sha256"] == file_sha256(poni)
+    assert rec["stage"] == "reduction"
+
+
+def test_record_differences_messages(tmp_path):
+    assert record_differences("corrections", _corr(empty_group=3), _corr(empty_group=4)) == [
+        "corrections: file used empty_group 3, task says 4; redo analysis to apply"
+    ]
+    old, _ = _reduction_record(tmp_path / "x", ("a.h5", "b.h5", "c.h5"))
+    new, _ = _reduction_record(tmp_path / "y", ("a.h5", "b.h5", "c.h5", "d.h5"))
+    new["raw_files"][1][1] = "renamed.h5"
+    old["poni_sha256"] = new["poni_sha256"] = "s"
+    old["mask_sha256"] = new["mask_sha256"] = "s"
+    new["raw_files"][2][2] = old["raw_files"][2][2]
+    out = record_differences("reduction", old, new)
+    assert out[-1] == "reduction: file used 3 raw files, task has 4 (2 differ); redo analysis to apply"
+    assert record_differences("corrections", _corr(), _corr()) == []
+
+
+def test_record_sha256_ignores_key_order():
+    assert record_sha256({"a": 1, "b": [1, 2]}) == record_sha256({"b": [1, 2], "a": 1})
