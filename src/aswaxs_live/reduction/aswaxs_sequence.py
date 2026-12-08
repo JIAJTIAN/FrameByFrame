@@ -43,6 +43,11 @@ from aswaxs_live.reduction.analysis_h5 import (
     write_reduction_to_analysis_h5,
 )
 from aswaxs_live.reduction.frame_curves import FrameCurveLookup, energies_match, frame_curve_lookup_for_args
+from aswaxs_live.reduction.stage_markers import (
+    REDUCTION_GROUP,
+    mark_stage_done,
+    reduction_input_record,
+)
 from .sequence import (
     build_sequence_map,
     collect_files,
@@ -1580,6 +1585,28 @@ def main() -> int:
     return 0
 
 
+def reduction_record_from_args(items: list[ManifestItem], args: argparse.Namespace, monitor_key: str) -> dict:
+    """Input record for the reduction stage, in manifest order (matches the queue's record)."""
+    return reduction_input_record(
+        raw_files=[item.path for item in items],
+        dataset_path=str(args.dataset_path),
+        poni=args.poni,
+        mask=args.mask,
+        npt=int(args.npt),
+        unit=str(args.unit),
+        monitor_key=str(monitor_key),
+        num_energies=int(args.num_energies),
+        num_groups=int(args.num_groups),
+        num_frames=int(args.num_frames),
+        outlier_zmax=float(args.outlier_zmax),
+        delta_energy_percent=float(args.delta_energy_percent),
+    )
+
+
+def _mark_reduction_done(analysis_path: Path, items: list[ManifestItem], args: argparse.Namespace, monitor_key: str) -> None:
+    mark_stage_done(analysis_path, REDUCTION_GROUP, "reduction", reduction_record_from_args(items, args, monitor_key))
+
+
 def _write_sequence_analysis_h5(
     analysis_path: Path,
     manifest_path: Path,
@@ -1656,6 +1683,7 @@ def _write_sequence_analysis_h5(
         frame_filter_log=frame_log,
     )
     write_frame_stability_results(analysis_path, reduction_process_path, detector, averages)
+    _mark_reduction_done(Path(analysis_path), items, args, monitor_key)
 
     if not final_outputs:
         return

@@ -183,3 +183,50 @@ def test_existing_older_file_is_not_upgraded_by_data_reference_refresh(tmp_path)
     assert analysis_file_state(out) == FileState.OLDER
     create_analysis_h5_from_data([_raw_file(tmp_path)], out, overwrite=False)
     assert analysis_file_state(out) == FileState.OLDER
+
+
+def test_reducer_record_matches_queue_inputs(tmp_path):
+    from aswaxs_live.reduction.aswaxs_sequence import (
+        ManifestItem,
+        build_parser,
+        reduction_record_from_args,
+    )
+
+    raws = []
+    for i in range(2):
+        p = tmp_path / f"raw_{i}.h5"
+        p.write_bytes(b"raw%d" % i)
+        raws.append(p)
+    poni = tmp_path / "cal.poni"
+    poni.write_text("poni")
+    mask = tmp_path / "mask.npy"
+    mask.write_bytes(b"mask")
+    manifest = tmp_path / "manifest.csv"
+    manifest.write_text("")
+    args = build_parser().parse_args(
+        [
+            "--manifest", str(manifest),
+            "--poni", str(poni),
+            "--mask", str(mask),
+            "--num-energies", "1",
+            "--num-groups", "1",
+            "--num-frames", "2",
+        ]
+    )
+    items = [ManifestItem(i, 0, 0, i, p) for i, p in enumerate(raws)]
+    got = reduction_record_from_args(items, args, "SPDS")
+    expected = reduction_input_record(
+        raw_files=raws,
+        dataset_path=args.dataset_path,
+        poni=poni,
+        mask=mask,
+        npt=args.npt,
+        unit=args.unit,
+        monitor_key="SPDS",
+        num_energies=1,
+        num_groups=1,
+        num_frames=2,
+        outlier_zmax=3.5,
+        delta_energy_percent=build_parser().get_default("delta_energy_percent"),
+    )
+    assert got == expected
