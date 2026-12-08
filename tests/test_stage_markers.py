@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import re
+from pathlib import Path
+
 import h5py
 
 from aswaxs_live.reduction.analysis_h5 import file_sha256
@@ -333,3 +336,28 @@ def test_stage_state_traversal_failure_raises(tmp_path):
         f.create_dataset("entry", data=[1, 2, 3])  # "entry" is not a group
     with pytest.raises(AnalysisFileError, match="could not read"):
         stage_state(path, REDUCTION_GROUP)
+
+
+SRC = Path(__file__).resolve().parents[1] / "src" / "aswaxs_live"
+
+
+def test_software_version_is_the_version_declared_in_source():
+    match = re.search(r'^__version__ = "([^"]+)"$', (SRC / "__init__.py").read_text(encoding="utf-8"), re.MULTILINE)
+    assert match is not None, "aswaxs_live/__init__.py must declare __version__"
+    assert software_version() == match.group(1)
+
+
+def test_package_metadata_reads_the_source_version():
+    pyproject = (SRC.parents[1] / "pyproject.toml").read_text(encoding="utf-8")
+    assert re.search(r'^dynamic = \["version"\]$', pyproject, re.MULTILINE)
+    assert 'version = {attr = "aswaxs_live.__version__"}' in pyproject
+    assert not re.search(r'^version = "', pyproject, re.MULTILINE)
+
+
+def test_mark_stage_done_can_skip_the_history_line(tmp_path):
+    path = _make(tmp_path / "a.h5", BACKGROUND_GROUP, STITCHING_GROUP, version=1)
+    mark_stage_done(path, BACKGROUND_GROUP, "corrections", {"stage": "corrections"})
+    mark_stage_done(path, STITCHING_GROUP, "corrections", {"stage": "corrections"}, history=False)
+    assert stage_state(path, STITCHING_GROUP) == StageState.DONE
+    with h5py.File(path, "r") as f:
+        assert f[HISTORY_DATASET].shape == (1,)

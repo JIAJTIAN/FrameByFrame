@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "framebyframe-aswaxs"
-version = "6.2.0"
+dynamic = ["version"]
 description = "FrameByFrame-ASWAXS GUI platform for SAXS, WAXS, and ASAXS reduction"
 readme = "README.md"
 requires-python = ">=3.10,<3.11"
@@ -24,6 +24,9 @@ dependencies = [
 
 [project.scripts]
 FrameByFrame = "aswaxs_live.app.launcher:main"
+
+[tool.setuptools.dynamic]
+version = {attr = "aswaxs_live.__version__"}
 
 [tool.setuptools.packages.find]
 where = ["src"]

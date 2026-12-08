@@ -7,11 +7,11 @@ import json
 from collections.abc import Mapping, Sequence
 from datetime import datetime, timezone
 from enum import Enum
-from importlib import metadata
 from pathlib import Path
 
 import h5py
 
+from .. import __version__
 from .analysis_h5 import ANALYSIS_FORMAT_VERSION, file_sha256, latest_versioned_name
 
 STAGE_METHOD_VERSIONS = {"reduction": 1, "stitching": 1, "corrections": 1}
@@ -47,10 +47,9 @@ class StageState(Enum):
 
 
 def software_version() -> str:
-    try:
-        return metadata.version("framebyframe-aswaxs")
-    except Exception:
-        return "unknown"
+    """The version of the code that is running (not the installed package metadata,
+    which is stale in an editable install)."""
+    return __version__
 
 
 def _canonical_json(record: Mapping) -> str:
@@ -273,7 +272,25 @@ def read_input_record(path: Path, group_path: str) -> dict | None:
         return None
 
 
-def mark_stage_done(path: Path, group_path: str, stage: str, input_record: Mapping) -> None:
+def read_stage_parameter(path: Path, group_path: str, name: str) -> str | None:
+    """The text of ``<stage group>/parameters/<name>``, or None when absent or unreadable."""
+    try:
+        with h5py.File(path, "r") as handle:
+            group = _resolve_group(handle, group_path)
+            if group is None or "parameters" not in group or name not in group["parameters"]:
+                return None
+            value = group["parameters"][name][()]
+    except Exception:
+        return None
+    return _text(value)
+
+
+def mark_stage_done(path: Path, group_path: str, stage: str, input_record: Mapping, *, history: bool = True) -> None:
+    """Mark ``group_path`` done with its input record (status written last).
+
+    ``history=False`` skips the ``entry/history`` line, for the extra groups of a
+    stage made of several groups (one history line per stage written).
+    """
     finished_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
     version = software_version()
     with h5py.File(path, "a") as handle:
@@ -287,15 +304,8 @@ def mark_stage_done(path: Path, group_path: str, stage: str, input_record: Mappi
         group.attrs["finished_at"] = finished_at
         group.attrs[_STATUS_ATTR] = "done"  # written last
 
-        line = f"{finished_at} | {stage} | done | {version}"
-        if HISTORY_DATASET in handle:
-            history = handle[HISTORY_DATASET]
-            history.resize((history.shape[0] + 1,))
-        else:
-            history = handle.create_dataset(
-                HISTORY_DATASET, shape=(1,), maxshape=(None,), dtype=h5py.string_dtype("utf-8")
-            )
-        history[-1] = line
+        if history:
+            _append_history(handle, f"{finished_at} | {stage} | done | {version}")
 
         if _FORMAT_ATTR not in handle.attrs:
             entry = handle["entry"]
@@ -309,6 +319,15 @@ def mark_stage_done(path: Path, group_path: str, stage: str, input_record: Mappi
             ]
             if not unmarked:
                 handle.attrs[_FORMAT_ATTR] = ANALYSIS_FORMAT_VERSION
+
+
+def _append_history(handle: h5py.File, line: str) -> None:
+    if HISTORY_DATASET in handle:
+        dataset = handle[HISTORY_DATASET]
+        dataset.resize((dataset.shape[0] + 1,))
+    else:
+        dataset = handle.create_dataset(HISTORY_DATASET, shape=(1,), maxshape=(None,), dtype=h5py.string_dtype("utf-8"))
+    dataset[-1] = line
 
 
 def record_differences(stage: str, stored: Mapping, current: Mapping) -> list[str]:
