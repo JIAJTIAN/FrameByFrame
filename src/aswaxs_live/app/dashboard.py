@@ -39,6 +39,7 @@ from aswaxs_live.tools.linkers.xanos import XAnoSLinkerError as XAnoSBridgeError
 from aswaxs_live.tools.linkers.xmodfit import XModFitLinkerError, launch_xmodfit
 from aswaxs_live.app.setup_dialog import ExternalToolsSetupDialog, load_external_tool_paths
 from aswaxs_live.paths import PROJECT_DIR
+from aswaxs_live.reduction.stage_markers import AnalysisFileError
 from aswaxs_live.workflows.queue import (
     DEFAULT_QUEUE_PATH,
     AsaxsPair,
@@ -363,8 +364,9 @@ class TaskRunner(QtCore.QThread):
     task_skipped = Signal(int, str)
     all_done = Signal()
 
-    def __init__(self, tasks: list[TaskSpec], indices: list[int], accepted_indices: list[int], *, run_any_status: bool = False) -> None:
+    def __init__(self, tasks: list[TaskSpec], indices: list[int], accepted_indices: list[int], *, run_any_status: bool = False, redo: bool = False) -> None:
         super().__init__()
+        self.redo = redo
         self.tasks = tasks
         self.indices = indices
         self.accepted_indices = set(accepted_indices)
@@ -394,11 +396,12 @@ class TaskRunner(QtCore.QThread):
             self.task_started.emit(index)
             run_started_at = time.monotonic()
             try:
-                run_task(
+                warnings = run_task(
                     task,
                     self.message.emit,
                     should_stop=lambda: self.abort_current_requested,
                     progress=lambda fraction, label, task_index=index: self.task_progress.emit(task_index, fraction, label),
+                    redo=self.redo,
                 )
             except Exception as exc:  # noqa: BLE001 - keep queue UI alive.
                 elapsed_seconds = time.monotonic() - run_started_at
@@ -406,6 +409,9 @@ class TaskRunner(QtCore.QThread):
                 if str(exc) == "Stopped by user":
                     error_text = "Stopped by user"
                     self.message.emit(f"{task.task_name}: stopped by user.")
+                elif isinstance(exc, AnalysisFileError):
+                    error_text = str(exc)
+                    self.message.emit(f"{task.task_name}: {error_text}")
                 else:
                     error_text = traceback.format_exc()
                     self.message.emit(error_text)
@@ -417,7 +423,9 @@ class TaskRunner(QtCore.QThread):
                     record_task_run_timing(task, elapsed_seconds, finished_at)
                 except (OSError, RuntimeError) as exc:
                     self.message.emit(f"{task.task_name}: warning: could not store run timing in analysis HDF5: {exc}")
-                self.task_finished.emit(index, True, "Complete", elapsed_seconds, finished_at)
+                count = len(warnings or [])
+                done_text = f"Complete with {count} warning(s)" if count else "Complete"
+                self.task_finished.emit(index, True, done_text, elapsed_seconds, finished_at)
         self.all_done.emit()
 
 
@@ -1077,6 +1085,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.move_down_action.triggered.connect(lambda: self.move_selected_task(1))
         self.run_selected_action = QtGui.QAction("Run Task", self)
         self.run_selected_action.triggered.connect(self.run_selected)
+        self.redo_selected_action = QtGui.QAction("Redo Analysis", self)
+        self.redo_selected_action.triggered.connect(self.redo_selected)
         self.run_all_action = QtGui.QAction("Start Queue", self)
         self.run_all_action.triggered.connect(self.run_all)
         self.stop_current_action = QtGui.QAction("Stop Queue", self)
@@ -1122,7 +1132,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         task_menu = self.task_menu = menu.addMenu("Task")
         task_menu.addAction(self.edit_task_action)
         task_menu.addSeparator()
-        task_menu.addActions([self.run_selected_action, self.run_all_action])
+        task_menu.addActions([self.run_selected_action, self.redo_selected_action, self.run_all_action])
         task_menu.addActions([self.move_up_action, self.move_down_action])
         task_menu.addSeparator()
         task_menu.addAction(self.stop_current_action)
@@ -2686,6 +2696,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.move_up_action,
             self.move_down_action,
             self.run_selected_action,
+            self.redo_selected_action,
             self.run_all_action,
         ]:
             action.setEnabled(not locked)
@@ -3101,6 +3112,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         menu.addAction(self.edit_task_action)
         menu.addSeparator()
         menu.addAction(self.run_selected_action)
+        menu.addAction(self.redo_selected_action)
         menu.addAction(self.stop_current_action)
         menu.addSeparator()
         menu.addAction(self.copy_task_action)
@@ -3333,7 +3345,24 @@ class DashboardWindow(QtWidgets.QMainWindow):
         if not rows:
             self._queue_command_notice("No task is selected.")
             return
-        self._start_runner(rows, skip_invalid=False, run_any_status=True)
+        self._start_runner(rows, skip_invalid=False, run_any_status=True, redo=False)
+
+    def redo_selected(self) -> None:
+        rows = self.selected_indices()
+        if not rows:
+            self._queue_command_notice("No task is selected.")
+            return
+        if not self._confirm_redo([self.tasks[index].task_name for index in rows]):
+            return
+        self._start_runner(rows, skip_invalid=False, run_any_status=True, redo=True)
+
+    def _confirm_redo(self, task_names: list[str]) -> bool:
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            "Redo Analysis",
+            f"Redo analysis deletes the analysis files of {', '.join(task_names)} and reduces again from raw. Continue?",
+        )
+        return answer == QtWidgets.QMessageBox.StandardButton.Yes
 
     def run_all(self) -> None:
         if not self.tasks:
@@ -3341,7 +3370,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             return
         self._start_runner(list(range(len(self.tasks))), skip_invalid=True, run_any_status=False)
 
-    def _start_runner(self, indices: list[int], *, skip_invalid: bool, run_any_status: bool) -> None:
+    def _start_runner(self, indices: list[int], *, skip_invalid: bool, run_any_status: bool, redo: bool = False) -> None:
         if self.runner is not None and self.runner.isRunning():
             self._queue_command_notice("Queue is already running.")
             return
@@ -3381,7 +3410,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.log("Skipped invalid queue task(s): " + " | ".join(failed_messages))
         for index in queue_candidates:
             self.tasks[index].status = "Queued"
-            self.tasks[index].message = "Waiting to restart"
+            self.tasks[index].message = "Waiting to restart" if redo else "Waiting to continue"
         self.last_successful_task_index = None
         self.active_run_indices = queue_candidates
         self.overall_progress.setRange(0, 100)
@@ -3400,7 +3429,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
                 except RuntimeError:
                     pass
             self.runner.deleteLater()
-        self.runner = TaskRunner(self.tasks, runnable, queue_candidates, run_any_status=run_any_status)
+        self._run_is_redo = redo
+        self.runner = TaskRunner(self.tasks, runnable, queue_candidates, run_any_status=run_any_status, redo=redo)
         self.runner.message.connect(self.log)
         self.runner.task_progress.connect(self._task_progress)
         self.runner.task_started.connect(self._task_started)
@@ -3442,7 +3472,9 @@ class DashboardWindow(QtWidgets.QMainWindow):
 
     def _task_started(self, index: int) -> None:
         self.tasks[index].status = "Running"
-        self.tasks[index].message = "Restarting from scratch"
+        self.tasks[index].message = (
+            "Restarting from scratch" if getattr(self, "_run_is_redo", False) else "Continuing from analysis files"
+        )
         self.current_stage_label.setText(f"Running {self.tasks[index].task_name}")
         self.overall_progress.setRange(0, 100)
         self.overall_progress.setValue(0)

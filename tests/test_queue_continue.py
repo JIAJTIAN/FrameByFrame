@@ -596,3 +596,102 @@ def test_one_detector_rerun_warns_combined_copy(tmp_path, calls):
 
     assert calls.reducers == [("Eig1M",)] and calls.single_corrections == 0
     assert warnings == ["combined: Eig1M reduction changed since the combined copy; redo analysis to apply"]
+
+
+# ---- dashboard: Redo Analysis, continue by default, warning count ----
+
+def _qt_app():
+    import os
+
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from aswaxs_live.app.qt import QtWidgets
+
+    return QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+
+
+def _run_runner(dashboard, task, **kwargs):
+    runner = dashboard.TaskRunner([task], [0], [0], **kwargs)
+    finished = []
+    runner.task_finished.connect(lambda *args: finished.append(args))
+    runner.run()
+    return finished
+
+
+def test_runner_passes_redo_and_reports_warning_count(tmp_path, monkeypatch):
+    _qt_app()
+    from aswaxs_live.app import dashboard
+
+    seen = {}
+
+    def fake_run_task(task, log, **kwargs):
+        seen.update(kwargs)
+        return ["a", "b"]
+
+    monkeypatch.setattr(dashboard, "run_task", fake_run_task)
+    monkeypatch.setattr(dashboard, "record_task_run_timing", lambda *a, **k: None)
+    finished = _run_runner(dashboard, _make_task(tmp_path), redo=True)
+
+    assert seen["redo"] is True
+    assert finished[0][1] is True and finished[0][2] == "Complete with 2 warning(s)"
+
+
+def test_runner_reports_complete_without_warnings(tmp_path, monkeypatch):
+    _qt_app()
+    from aswaxs_live.app import dashboard
+
+    monkeypatch.setattr(dashboard, "run_task", lambda task, log, **kw: [])
+    monkeypatch.setattr(dashboard, "record_task_run_timing", lambda *a, **k: None)
+    finished = _run_runner(dashboard, _make_task(tmp_path))
+    assert finished[0][2] == "Complete"
+
+
+def test_runner_shows_analysis_file_error_text_not_traceback(tmp_path, monkeypatch):
+    _qt_app()
+    from aswaxs_live.app import dashboard
+    from aswaxs_live.reduction.stage_markers import AnalysisFileError
+
+    def boom(task, log, **kwargs):
+        raise AnalysisFileError("could not open x.h5; nothing was deleted")
+
+    monkeypatch.setattr(dashboard, "run_task", boom)
+    finished = _run_runner(dashboard, _make_task(tmp_path))
+    assert finished[0][1] is False
+    assert finished[0][2] == "could not open x.h5; nothing was deleted"
+
+
+def _window(tmp_path, monkeypatch):
+    _qt_app()
+    from aswaxs_live.app import dashboard
+
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    window = dashboard.DashboardWindow()
+    window.tasks = [_make_task(tmp_path)]
+    window.refresh_queue(select_row=0)
+    window.queue_table.selectRow(0)
+    return window
+
+
+def test_redo_analysis_asks_before_deleting(tmp_path, monkeypatch):
+    window = _window(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(window, "_start_runner", lambda *a, **k: calls.append((a, k)))
+    answer = {"value": False}
+    asked = []
+    monkeypatch.setattr(window, "_confirm_redo", lambda names: asked.append(names) or answer["value"])
+
+    window.redo_selected()
+    assert calls == [] and asked == [["demo"]]
+
+    answer["value"] = True
+    window.redo_selected()
+    assert len(calls) == 1 and calls[0][1]["redo"] is True
+    assert window.redo_selected_action.text() == "Redo Analysis"
+
+
+def test_run_task_action_continues(tmp_path, monkeypatch):
+    window = _window(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(window, "_start_runner", lambda *a, **k: calls.append((a, k)))
+    window.run_selected()
+    assert len(calls) == 1 and calls[0][1].get("redo", False) is False
