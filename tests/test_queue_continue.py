@@ -870,3 +870,19 @@ def test_run_task_action_continues(tmp_path, monkeypatch):
     monkeypatch.setattr(window, "_start_runner", lambda *a, **k: calls.append((a, k)))
     window.run_selected()
     assert len(calls) == 1 and calls[0][1].get("redo", False) is False
+
+
+def test_window_starts_with_continue_not_redo(tmp_path, monkeypatch):
+    window = _window(tmp_path, monkeypatch)
+    assert window._run_is_redo is False
+
+
+def test_no_ready_tasks_notice_points_to_redo_analysis(tmp_path, monkeypatch):
+    window = _window(tmp_path, monkeypatch)
+    window.tasks[0].status = "Complete"
+    notices = []
+    monkeypatch.setattr(window, "_queue_command_notice", notices.append)
+
+    window.run_all()
+
+    assert notices == ["No Ready tasks to run. Use Redo Analysis to rerun a selected completed task."]

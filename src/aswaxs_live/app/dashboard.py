@@ -728,6 +728,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.last_successful_task_index: int | None = None
         self._error_count: int = 0
         self.active_run_indices: list[int] = []
+        self._run_is_redo = False
         self.editing_index: int | None = None
         self._loading_builder_settings = False
         self._output_dir_manually_overridden = False
@@ -3404,7 +3405,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             if failed_messages:
                 self.refresh_queue(select_row=runnable[0])
                 self.log("Skipped invalid queue task(s): " + " | ".join(failed_messages))
-            self._queue_command_notice("No Ready tasks to run. Use Run Task to rerun a selected completed task.")
+            self._queue_command_notice("No Ready tasks to run. Use Redo Analysis to rerun a selected completed task.")
             return
         if failed_messages:
             self.log("Skipped invalid queue task(s): " + " | ".join(failed_messages))
@@ -3473,7 +3474,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
     def _task_started(self, index: int) -> None:
         self.tasks[index].status = "Running"
         self.tasks[index].message = (
-            "Restarting from scratch" if getattr(self, "_run_is_redo", False) else "Continuing from analysis files"
+            "Restarting from scratch" if self._run_is_redo else "Continuing from analysis files"
         )
         self.current_stage_label.setText(f"Running {self.tasks[index].task_name}")
         self.overall_progress.setRange(0, 100)
