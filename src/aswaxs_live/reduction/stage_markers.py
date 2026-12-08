@@ -36,6 +36,10 @@ class FileState(Enum):
     NEWER = "newer"
 
 
+class AnalysisFileError(RuntimeError):
+    """An existing HDF5 analysis file could not be opened or read; nothing may be deleted."""
+
+
 class StageState(Enum):
     NOT_DONE = "not_done"
     DONE = "done"
@@ -150,24 +154,75 @@ def _text(value) -> str | None:
     return value.decode("utf-8") if isinstance(value, bytes) else str(value)
 
 
+_HDF5_SIGNATURE = b"\x89HDF\r\n\x1a\n"
+
+
+def _has_hdf5_signature(path: Path) -> bool:
+    """True when the HDF5 superblock signature is at offset 0, 512, 1024, 2048, ... (as H5Fis_hdf5 searches).
+
+    Reading the bytes directly (not ``h5py.is_hdf5``, which opens the file through
+    the HDF5 library) keeps a locked or busy HDF5 file from looking like junk.
+    An ``OSError`` while reading propagates to the caller.
+    """
+    size = path.stat().st_size
+    with path.open("rb") as handle:
+        offset = 0
+        while offset + len(_HDF5_SIGNATURE) <= size:
+            handle.seek(offset)
+            if handle.read(len(_HDF5_SIGNATURE)) == _HDF5_SIGNATURE:
+                return True
+            offset = 512 if offset == 0 else offset * 2
+    return False
+
+
+def _format_version(value) -> int | None:
+    """The integer format version, or None when the attribute is not a whole number."""
+    if isinstance(value, (bytes, str)):
+        try:
+            return int(_text(value).strip())
+        except ValueError:
+            return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return int(number) if number.is_integer() else None
+
+
+def _cannot_open(path: Path, exc: Exception, verb: str = "open") -> AnalysisFileError:
+    return AnalysisFileError(
+        f"could not {verb} {path} ({exc}); nothing was deleted — close other programs using it or run Redo Analysis"
+    )
+
+
 def analysis_file_state(path: Path) -> FileState:
+    """State of an analysis file.
+
+    UNREADABLE means "not an HDF5 file at all" (empty, or no HDF5 signature):
+    only such a file may be deleted and rebuilt. An existing HDF5 file that
+    cannot be opened raises ``AnalysisFileError`` instead, so a busy or locked
+    finished result is never mistaken for junk. A format version that is not a
+    whole number counts as NEWER (unrecognised files are left untouched).
+    """
     path = Path(path)
     if not path.exists():
         return FileState.MISSING
     try:
-        with h5py.File(path, "r") as handle:
-            version = handle.attrs.get(_FORMAT_ATTR)
-    except Exception:
-        return FileState.UNREADABLE
-    if version is None:
-        return FileState.OLDER
+        if path.stat().st_size == 0 or not _has_hdf5_signature(path):
+            return FileState.UNREADABLE
+    except OSError as exc:
+        raise _cannot_open(path, exc) from exc
     try:
-        version = int(version)
-    except (TypeError, ValueError):
-        return FileState.UNREADABLE
-    if version == ANALYSIS_FORMAT_VERSION:
-        return FileState.CURRENT
-    return FileState.NEWER if version > ANALYSIS_FORMAT_VERSION else FileState.OLDER
+        with h5py.File(path, "r") as handle:
+            raw_version = handle.attrs.get(_FORMAT_ATTR)
+    except Exception as exc:
+        raise _cannot_open(path, exc) from exc
+    if raw_version is None:
+        return FileState.OLDER
+    version = _format_version(raw_version)
+    if version is None or version > ANALYSIS_FORMAT_VERSION:
+        return FileState.NEWER
+    return FileState.CURRENT if version == ANALYSIS_FORMAT_VERSION else FileState.OLDER
 
 
 def _resolve_group(handle: h5py.File, group_path: str):
@@ -184,14 +239,18 @@ def stage_state(path: Path, group_path: str) -> StageState:
     if file_state in (FileState.MISSING, FileState.UNREADABLE):
         return StageState.NOT_DONE
     try:
-        with h5py.File(path, "r") as handle:
+        handle = h5py.File(path, "r")
+    except Exception as exc:
+        raise _cannot_open(path, exc) from exc
+    try:
+        with handle:
             group = _resolve_group(handle, group_path)
             if group is None:
                 return StageState.NOT_DONE
             if _text(group.attrs.get(_STATUS_ATTR)) == "done":
                 return StageState.DONE
-    except Exception:
-        return StageState.NOT_DONE
+    except Exception as exc:
+        raise _cannot_open(path, exc, "read") from exc
     if file_state == FileState.OLDER:
         return StageState.DONE_UNKNOWN_INPUTS
     return StageState.NOT_DONE

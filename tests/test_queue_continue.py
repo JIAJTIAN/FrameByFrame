@@ -153,6 +153,9 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> Calls:
         record.corrections += 1
         with h5py.File(combined, "a") as handle:
             entry = handle.require_group("entry")
+            for name in ("process_02_background_subtraction", "process_03_glassy_carbon_normalization", "asaxs_outputs"):
+                if name in entry:  # replaced, as the real writer does
+                    del entry[name]
             entry.create_group("process_02_background_subtraction")
             if settings.gc_group is not None:
                 entry.create_group("process_03_glassy_carbon_normalization")
@@ -285,12 +288,55 @@ def test_newer_file_is_left_untouched(tmp_path, calls):
         handle.attrs["analysis_format_version"] = 2
     before = combined.read_bytes()
 
-    warnings = run_task(task, lambda _m: None)
+    fractions: list[float] = []
+    warnings = run_task(task, lambda _m: None, progress=lambda fraction, _label: fractions.append(fraction))
     record_task_run_timing(task, 1.0, "2026-12-08T00:00:00+00:00")
 
-    assert any("newer FrameByFrame" in text and text.startswith("combined") for text in warnings)
+    assert warnings == [
+        "combined analysis file was written by newer FrameByFrame; redo analysis or update the software"
+    ]
     assert calls.reducers == [] and calls.stitch == 0 and calls.corrections == 0 and calls.export == 0
     assert combined.read_bytes() == before
+    assert fractions[-1] == 1.0
+
+
+def test_unrecognised_format_version_is_left_untouched_like_newer(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    combined = task.combined_h5_path()
+    with h5py.File(combined, "a") as handle:
+        handle.attrs["analysis_format_version"] = "1.1"
+    before = combined.read_bytes()
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert warnings == [
+        "combined analysis file was written by newer FrameByFrame; redo analysis or update the software"
+    ]
+    assert calls.stitch == 0 and calls.corrections == 0 and calls.export == 0
+    assert combined.read_bytes() == before
+
+
+@pytest.mark.parametrize("which", ["Pil300K", "combined"])
+def test_hdf5_file_that_fails_to_open_stops_the_task_and_deletes_nothing(tmp_path, calls, monkeypatch, which):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    target = task.combined_h5_path() if which == "combined" else task.detector_analysis_h5_path(which)
+    before = target.read_bytes()
+    real_file = h5py.File
+
+    def locked(name, *args, **kwargs):
+        if Path(str(name)).resolve() == target.resolve():
+            raise OSError("unable to lock file, errno = 33")
+        return real_file(name, *args, **kwargs)
+
+    monkeypatch.setattr(h5py, "File", locked)
+    with pytest.raises(RuntimeError, match="nothing was deleted") as raised:
+        run_task(task, lambda _m: None)
+
+    assert str(target) in str(raised.value)
+    assert target.read_bytes() == before
+    assert calls.reducers == [] and calls.stitch == 0 and calls.corrections == 0
 
 
 def test_newer_detector_file_skips_later_stages(tmp_path, calls):
@@ -310,6 +356,70 @@ def test_newer_detector_file_skips_later_stages(tmp_path, calls):
     assert calls.reducers == [] and calls.stitch == 0 and calls.corrections == 0
     assert not task.combined_h5_path().exists()
     assert detector_file.read_bytes() == detector_before
+
+
+def test_changed_poni_file_is_named_without_hashes(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    Path(task.pil300k_poni).write_text("recalibrated", encoding="utf-8")
+    Path(task.eig1m_mask).write_text("new mask", encoding="utf-8")
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert calls.reducers == []
+    assert warnings == [
+        "Pil300K reduction: PONI file changed since reduction; redo analysis to apply",
+        "Eig1M reduction: mask file changed since reduction; redo analysis to apply",
+    ]
+
+
+def test_unparseable_stored_record_gives_one_line(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    with h5py.File(task.detector_analysis_h5_path("Pil300K"), "a") as handle:
+        handle[REDUCTION_GROUP].attrs["input_record"] = "{not json"
+    with h5py.File(task.combined_h5_path(), "a") as handle:
+        handle[ASAXS_OUTPUTS_GROUP].attrs["input_record"] = "{not json"
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert calls.reducers == [] and calls.stitch == 0 and calls.corrections == 0
+    assert warnings == [
+        "Pil300K reduction: stored inputs unreadable; redo analysis to apply",
+        "stitching: Pil300K reduction changed since stitching; redo analysis to apply",
+        "corrections: stored inputs unreadable; redo analysis to apply",
+    ]
+
+
+def test_two_detectors_without_gc_group_do_not_require_gc_stage(tmp_path, calls):
+    task = _make_task(tmp_path)
+    task.gc_group = None
+    _first_run(task, calls)
+    combined = task.combined_h5_path()
+    assert stage_state(combined, GC_GROUP) is StageState.NOT_DONE
+
+    assert run_task(task, lambda _m: None) == []
+
+    assert calls.corrections == 0 and calls.stitch == 0 and calls.reducers == []
+
+
+def test_crash_inside_corrections_reruns_corrections_only(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    combined = task.combined_h5_path()
+    with h5py.File(combined, "r") as handle:
+        stitched_record = handle[STITCHING_GROUP].attrs["input_record"]
+    with h5py.File(combined, "a") as handle:
+        del handle[GC_GROUP].attrs["stage_status"]  # as if the run stopped between corrections markers
+
+    assert run_task(task, lambda _m: None) == []
+
+    assert calls.reducers == [] and calls.stitch == 0
+    assert calls.corrections == 1
+    for group in (STITCHING_GROUP, BACKGROUND_GROUP, GC_GROUP, ASAXS_OUTPUTS_GROUP):
+        assert stage_state(combined, group) is StageState.DONE
+    with h5py.File(combined, "r") as handle:
+        assert handle[STITCHING_GROUP].attrs["input_record"] == stitched_record
 
 
 def test_redo_deletes_and_runs_everything(tmp_path, calls):

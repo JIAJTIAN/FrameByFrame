@@ -6,6 +6,7 @@ from aswaxs_live.reduction.analysis_h5 import file_sha256
 from aswaxs_live.reduction.stage_markers import (
     ANALYSIS_FORMAT_VERSION,
     BACKGROUND_GROUP,
+    AnalysisFileError,
     HISTORY_DATASET,
     REDUCTION_GROUP,
     STITCHING_GROUP,
@@ -286,15 +287,49 @@ def test_write_sequence_mark_done_false_leaves_unmarked(tmp_path, monkeypatch):
     assert stage_state(analysis, REDUCTION_GROUP) != StageState.DONE
 
 
-def test_non_numeric_format_version_reads_as_unreadable(tmp_path):
-    path = _make(tmp_path / "a.h5", "entry/process_01_reduction", version="not-a-number")
+def test_unrecognised_format_version_reads_as_newer(tmp_path):
+    for version in ("not-a-number", "1.1", 1.5):
+        path = _make(tmp_path / "a.h5", "entry/process_01_reduction", version=version)
+        assert analysis_file_state(path) is FileState.NEWER, version
+
+
+def test_whole_number_format_version_in_any_type_is_current(tmp_path):
+    for version in (1, 1.0, "1"):
+        path = _make(tmp_path / "a.h5", "entry/process_01_reduction", version=version)
+        assert analysis_file_state(path) is FileState.CURRENT, version
+
+
+def test_empty_file_reads_as_unreadable(tmp_path):
+    path = tmp_path / "a.h5"
+    path.write_bytes(b"")
     assert analysis_file_state(path) is FileState.UNREADABLE
     assert stage_state(path, REDUCTION_GROUP) is StageState.NOT_DONE
 
 
-def test_stage_state_traversal_failure_reads_as_not_done(tmp_path):
+def test_hdf5_file_that_fails_to_open_raises_instead_of_unreadable(tmp_path, monkeypatch):
+    import pytest
+
+    path = _make(tmp_path / "a.h5", "entry/process_01_reduction", version=ANALYSIS_FORMAT_VERSION)
+    real_file = h5py.File
+
+    def locked(name, *args, **kwargs):
+        if str(name) == str(path):
+            raise OSError("unable to lock file")
+        return real_file(name, *args, **kwargs)
+
+    monkeypatch.setattr(h5py, "File", locked)
+    with pytest.raises(AnalysisFileError, match="nothing was deleted"):
+        analysis_file_state(path)
+    with pytest.raises(AnalysisFileError, match="unable to lock file"):
+        stage_state(path, REDUCTION_GROUP)
+
+
+def test_stage_state_traversal_failure_raises(tmp_path):
+    import pytest
+
     path = tmp_path / "a.h5"
     with h5py.File(path, "w") as f:
         f.attrs["analysis_format_version"] = ANALYSIS_FORMAT_VERSION
         f.create_dataset("entry", data=[1, 2, 3])  # "entry" is not a group
-    assert stage_state(path, REDUCTION_GROUP) is StageState.NOT_DONE
+    with pytest.raises(AnalysisFileError, match="could not read"):
+        stage_state(path, REDUCTION_GROUP)
