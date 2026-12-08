@@ -1,0 +1,417 @@
+"""Queue continue/redo behaviour: finished stages are kept, differences are warned."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import h5py
+import numpy as np
+import pytest
+
+from aswaxs_live.reduction import aswaxs_sequence
+from aswaxs_live.reduction.analysis_h5 import write_reduction_to_analysis_h5
+from aswaxs_live.reduction.stage_markers import (
+    ASAXS_OUTPUTS_GROUP,
+    BACKGROUND_GROUP,
+    GC_GROUP,
+    REDUCTION_GROUP,
+    STITCHING_GROUP,
+    StageState,
+    mark_stage_done,
+    stage_state,
+)
+from aswaxs_live.workflows import queue
+from aswaxs_live.workflows.queue import (
+    AsaxsPair,
+    TaskSpec,
+    _detector_batch_command,
+    detector_raw_files,
+    detector_reduction_record,
+    record_task_run_timing,
+    run_task,
+)
+
+OLDER_NOTE = "older analysis file: stages kept, inputs not recorded"
+NUM_GROUPS = 6
+EXPECTED = NUM_GROUPS  # 1 energy x 6 groups x 1 frame
+# Eig1M starts at 0.1 (not 0.2) so the real stitcher finds points inside DEFAULT_OVERLAP_Q_MAX = 0.2.
+Q_RANGES = {"Pil300K": (0.005, 0.3), "Eig1M": (0.1, 3.0)}
+
+
+def _raw_files(folder: Path, numbers) -> list[Path]:
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = []
+    for number in numbers:
+        path = folder / f"scan_{number}.h5"
+        with h5py.File(path, "w") as handle:
+            handle.create_dataset("entry/data/data", data=np.full((4, 4), float(number), dtype=np.float32))
+        paths.append(path)
+    return paths
+
+
+def _make_task(
+    tmp_path: Path,
+    *,
+    detector_mode: str = "both",
+    reduction_mode: str = "asaxs",
+    selected: bool = True,
+    extra_files: int = 0,
+) -> TaskSpec:
+    raw = tmp_path / "Exp"
+    numbers = range(5, 5 + EXPECTED + extra_files)
+    files = {detector: _raw_files(raw / detector, numbers) for detector in ("Pil300K", "Eig1M")}
+    calib = tmp_path / "calib"
+    calib.mkdir(exist_ok=True)
+    for name in ("pil.poni", "pil_mask.edf", "eig.poni", "eig_mask.edf"):
+        (calib / name).write_text(name, encoding="utf-8")
+    return TaskSpec(
+        task_name="demo",
+        raw_folder=str(raw),
+        output_dir=str(tmp_path / "out"),
+        num_energies=1,
+        num_groups=NUM_GROUPS,
+        num_frames=1,
+        pil300k_poni=str(calib / "pil.poni"),
+        pil300k_mask=str(calib / "pil_mask.edf"),
+        eig1m_poni=str(calib / "eig.poni"),
+        eig1m_mask=str(calib / "eig_mask.edf"),
+        pil300k_files=[str(p) for p in files["Pil300K"]] if selected else [],
+        eig1m_files=[str(p) for p in files["Eig1M"]] if selected else [],
+        detector_mode=detector_mode,
+        reduction_mode=reduction_mode,
+        asaxs_pairs=[AsaxsPair("sampleA", 5, 6)],
+        pil300k_count=EXPECTED + (0 if selected else extra_files),
+        eig1m_count=EXPECTED + (0 if selected else extra_files),
+        cores=2,
+    )
+
+
+def _write_detector_file(task: TaskSpec, detector: str) -> None:
+    path = task.detector_analysis_h5_path(detector)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    q_lo, q_hi = Q_RANGES[detector]
+    q = np.linspace(q_lo, q_hi, 200)
+    curve = 1.0 / (1.0 + (q * 20.0) ** 2) + 0.01
+    intensity = np.vstack([curve, 2.0 * curve])
+    raw = detector_raw_files(task, detector)[0]
+    write_reduction_to_analysis_h5(
+        path,
+        raw,
+        q,
+        intensity,
+        0.01 * intensity,
+        {
+            "input_data_path": "entry/data/data",
+            "energy": np.array([11.9, 11.9]),
+            "energy_index": np.array([1, 1]),
+            "group_index": np.array([1, 2]),
+            "n_total_frames": EXPECTED,
+            "n_accepted_frames": EXPECTED,
+            "n_rejected_frames": 0,
+        },
+        {"integration_method": "pyFAI.integrate1d"},
+    )
+    mark_stage_done(path, REDUCTION_GROUP, "reduction", detector_reduction_record(task, detector))
+
+
+def _write_dat(output_dir: Path, name: str) -> Path:
+    folder = output_dir / "XAnos format" / name
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / "energy_001.dat"
+    path.write_text("q I sigma\n", encoding="utf-8")
+    return path
+
+
+class Calls:
+    def __init__(self) -> None:
+        self.reducers: list[tuple[str, ...]] = []
+        self.stitch = 0
+        self.corrections = 0
+        self.single_corrections = 0
+        self.export = 0
+
+
+@pytest.fixture
+def calls(monkeypatch: pytest.MonkeyPatch) -> Calls:
+    record = Calls()
+
+    def fake_reducers(task, log, should_stop, progress, detectors):
+        record.reducers.append(tuple(detectors))
+        for detector in detectors:
+            _write_detector_file(task, detector)
+
+    real_stitch = queue.update_live_stitched_averages
+
+    def spy_stitch(*args, **kwargs):
+        record.stitch += 1
+        return real_stitch(*args, **kwargs)
+
+    def fake_corrections(combined, settings):
+        record.corrections += 1
+        with h5py.File(combined, "a") as handle:
+            entry = handle.require_group("entry")
+            entry.create_group("process_02_background_subtraction")
+            if settings.gc_group is not None:
+                entry.create_group("process_03_glassy_carbon_normalization")
+            outputs = entry.create_group("asaxs_outputs")
+            for pair in settings.asaxs_pairs:
+                outputs.create_group(pair.split(":")[0])
+        for pair in settings.asaxs_pairs:
+            _write_dat(Path(combined).parent, pair.split(":")[0])
+        return True
+
+    def fake_single_corrections(task, detector):
+        record.single_corrections += 1
+        with h5py.File(task.combined_h5_path(), "a") as handle:
+            handle.require_group("entry").create_group("asaxs_outputs").create_group("sampleA")
+        _write_dat(task.output_path, "sampleA")
+
+    def fake_export(path, saxs_output_name=None, force_saxs=False):
+        record.export += 1
+        return [_write_dat(Path(path).parent, saxs_output_name or "sampleA")]
+
+    monkeypatch.setattr(queue, "_run_detector_reducers_parallel", fake_reducers)
+    monkeypatch.setattr(queue, "update_live_stitched_averages", spy_stitch)
+    monkeypatch.setattr(queue, "write_stitched_asaxs_outputs", fake_corrections)
+    monkeypatch.setattr(queue, "_write_single_detector_asaxs_outputs", fake_single_corrections)
+    monkeypatch.setattr(queue, "export_analysis_h5_to_xanos_format", fake_export)
+    return record
+
+
+def _first_run(task: TaskSpec, calls: Calls) -> None:
+    assert run_task(task, lambda _m: None) == []
+    calls.__init__()
+
+
+def test_second_run_skips_everything_and_returns_no_warnings(tmp_path, calls):
+    task = _make_task(tmp_path)
+    assert run_task(task, lambda _m: None) == []
+    assert calls.reducers == [("Pil300K", "Eig1M")]
+    assert calls.stitch == 1 and calls.corrections == 1
+    combined = task.combined_h5_path()
+    for group in (STITCHING_GROUP, BACKGROUND_GROUP, GC_GROUP, ASAXS_OUTPUTS_GROUP):
+        assert stage_state(combined, group) is StageState.DONE
+    before = (combined.stat().st_mtime_ns, combined.read_bytes())
+    calls.__init__()
+
+    messages: list[str] = []
+    assert run_task(task, messages.append) == []
+
+    assert calls.reducers == []
+    assert calls.stitch == 0
+    assert calls.corrections == 0
+    assert calls.export == 0
+    assert (combined.stat().st_mtime_ns, combined.read_bytes()) == before
+
+
+def test_changed_empty_group_keeps_corrections_and_warns(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    task.empty_group = 4
+
+    messages: list[str] = []
+    warnings = run_task(task, messages.append)
+
+    expected = "corrections: file used empty_group 3, task says 4; redo analysis to apply"
+    assert warnings == [expected]
+    assert f"demo: warning: {expected}" in messages
+    assert calls.corrections == 0
+    assert calls.reducers == []
+
+
+def test_unfinished_reduction_is_rerun(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    with h5py.File(task.detector_analysis_h5_path("Pil300K"), "a") as handle:
+        del handle[REDUCTION_GROUP].attrs["stage_status"]
+    stitched_before = task.combined_h5_path().read_bytes()
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert calls.reducers == [("Pil300K",)]
+    assert calls.stitch == 0
+    assert calls.corrections == 0
+    assert task.combined_h5_path().read_bytes() == stitched_before
+    assert any(text.startswith("stitching:") and "Pil300K" in text for text in warnings)
+
+
+def test_unreadable_detector_file_is_rebuilt(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    task.detector_analysis_h5_path("Eig1M").write_bytes(b"this is not hdf5" * 64)
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert calls.reducers == [("Eig1M",)]
+    assert stage_state(task.detector_analysis_h5_path("Eig1M"), REDUCTION_GROUP) is StageState.DONE
+    assert any(text.startswith("stitching:") for text in warnings)
+
+
+def _strip_markers(path: Path) -> None:
+    with h5py.File(path, "a") as handle:
+        handle.attrs.pop("analysis_format_version", None)
+
+        def visit(_name, obj):
+            for attr in ("stage_status", "stage_name", "stage_method_version", "software_version", "input_record", "finished_at"):
+                obj.attrs.pop(attr, None)
+
+        handle.visititems(visit)
+
+
+def test_older_files_are_kept_with_one_note(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    files = [task.detector_analysis_h5_path("Pil300K"), task.detector_analysis_h5_path("Eig1M"), task.combined_h5_path()]
+    for path in files:
+        _strip_markers(path)
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert calls.reducers == []
+    assert calls.stitch == 0 and calls.corrections == 0 and calls.export == 0
+    assert OLDER_NOTE in warnings
+    assert warnings.count(OLDER_NOTE) == len(files)
+    assert set(warnings) == {OLDER_NOTE}
+
+
+def test_newer_file_is_left_untouched(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    combined = task.combined_h5_path()
+    with h5py.File(combined, "a") as handle:
+        handle.attrs["analysis_format_version"] = 2
+    before = combined.read_bytes()
+
+    warnings = run_task(task, lambda _m: None)
+    record_task_run_timing(task, 1.0, "2026-12-08T00:00:00+00:00")
+
+    assert any("newer FrameByFrame" in text and text.startswith("combined") for text in warnings)
+    assert calls.reducers == [] and calls.stitch == 0 and calls.corrections == 0 and calls.export == 0
+    assert combined.read_bytes() == before
+
+
+def test_newer_detector_file_skips_later_stages(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    detector_file = task.detector_analysis_h5_path("Eig1M")
+    with h5py.File(detector_file, "a") as handle:
+        handle.attrs["analysis_format_version"] = 2
+    task.combined_h5_path().unlink()
+    detector_before = detector_file.read_bytes()
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert warnings == [
+        "Eig1M analysis file was written by newer FrameByFrame; redo analysis or update the software"
+    ]
+    assert calls.reducers == [] and calls.stitch == 0 and calls.corrections == 0
+    assert not task.combined_h5_path().exists()
+    assert detector_file.read_bytes() == detector_before
+
+
+def test_redo_deletes_and_runs_everything(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+
+    assert run_task(task, lambda _m: None, redo=True) == []
+
+    assert calls.reducers == [("Pil300K", "Eig1M")]
+    assert calls.stitch == 1
+    assert calls.corrections == 1
+
+
+def test_changed_reduction_setting_is_warned_not_redone(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    task.npt = 500
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert calls.reducers == []
+    assert "reduction: file used npt 1000, task says 500; redo analysis to apply" in warnings
+    assert warnings.count("reduction: file used npt 1000, task says 500; redo analysis to apply") == 2
+
+
+def test_folder_mode_record_matches_first_n_sorted_files(tmp_path):
+    task = _make_task(tmp_path, selected=False, extra_files=3)
+    folder = task.detector_dir("Pil300K")
+
+    files = detector_raw_files(task, "Pil300K")
+
+    assert [p.name for p in files] == [f"scan_{n}.h5" for n in range(5, 5 + EXPECTED)]
+    assert files == [(folder / f"scan_{n}.h5").resolve() for n in range(5, 5 + EXPECTED)]
+
+
+def test_folder_mode_matches_reducer_manifest(tmp_path):
+    task = _make_task(tmp_path, selected=False, extra_files=3)
+    output_dir = task.detector_output_dir("Pil300K")
+    output_dir.mkdir(parents=True)
+    cmd = _detector_batch_command(task, "Pil300K", task.pil300k_poni, task.pil300k_mask, output_dir, 1)
+    args = aswaxs_sequence.build_parser().parse_args(cmd[4:])
+    manifest = aswaxs_sequence.create_manifest_from_sequence(args, output_dir)
+    items = aswaxs_sequence.read_manifest(manifest)
+
+    assert [item.path for item in items] == detector_raw_files(task, "Pil300K")
+    assert aswaxs_sequence.reduction_record_from_args(items, args, args.monitor_key) == detector_reduction_record(task, "Pil300K")
+
+
+def test_selected_files_record_matches_reducer_record(tmp_path):
+    task = _make_task(tmp_path)
+    for detector, poni, mask in (
+        ("Pil300K", task.pil300k_poni, task.pil300k_mask),
+        ("Eig1M", task.eig1m_poni, task.eig1m_mask),
+    ):
+        output_dir = task.detector_output_dir(detector)
+        output_dir.mkdir(parents=True)
+        cmd = _detector_batch_command(task, detector, poni, mask, output_dir, 1)
+        args = aswaxs_sequence.build_parser().parse_args(cmd[4:])
+        items = aswaxs_sequence.read_manifest(Path(args.manifest))
+
+        reducer_record = aswaxs_sequence.reduction_record_from_args(items, args, args.monitor_key)
+
+        assert reducer_record == detector_reduction_record(task, detector)
+
+
+def test_saxs_only_single_detector_second_run_writes_nothing(tmp_path, calls):
+    task = _make_task(tmp_path, detector_mode="pil300k", reduction_mode="saxs")
+    assert run_task(task, lambda _m: None) == []
+    assert calls.reducers == [("Pil300K",)]
+    assert calls.export == 1
+    combined = task.combined_h5_path()
+    assert stage_state(combined, REDUCTION_GROUP) is StageState.DONE
+    before = combined.stat().st_mtime_ns
+    calls.__init__()
+
+    assert run_task(task, lambda _m: None) == []
+
+    assert calls.reducers == []
+    assert calls.export == 0
+    assert combined.stat().st_mtime_ns == before
+
+
+def test_saxs_only_missing_dat_is_exported_again(tmp_path, calls):
+    task = _make_task(tmp_path, detector_mode="pil300k", reduction_mode="saxs")
+    _first_run(task, calls)
+    for path in (task.output_path / "XAnos format").rglob("*.dat"):
+        path.unlink()
+
+    assert run_task(task, lambda _m: None) == []
+
+    assert calls.export == 1
+    assert calls.reducers == []
+
+
+def test_one_detector_asaxs_second_run_keeps_corrections(tmp_path, calls):
+    task = _make_task(tmp_path, detector_mode="eig1m")
+    assert run_task(task, lambda _m: None) == []
+    assert calls.reducers == [("Eig1M",)]
+    assert calls.single_corrections == 1
+    combined = task.combined_h5_path()
+    assert stage_state(combined, ASAXS_OUTPUTS_GROUP) is StageState.DONE
+    before = combined.read_bytes()
+    calls.__init__()
+
+    assert run_task(task, lambda _m: None) == []
+
+    assert calls.reducers == [] and calls.single_corrections == 0 and calls.export == 0
+    assert combined.read_bytes() == before

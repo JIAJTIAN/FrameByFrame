@@ -284,3 +284,17 @@ def test_write_sequence_mark_done_false_leaves_unmarked(tmp_path, monkeypatch):
     assert read_input_record(analysis, REDUCTION_GROUP) is None
     # The stub file carries no format version, so it reads as a legacy file: never DONE.
     assert stage_state(analysis, REDUCTION_GROUP) != StageState.DONE
+
+
+def test_non_numeric_format_version_reads_as_unreadable(tmp_path):
+    path = _make(tmp_path / "a.h5", "entry/process_01_reduction", version="not-a-number")
+    assert analysis_file_state(path) is FileState.UNREADABLE
+    assert stage_state(path, REDUCTION_GROUP) is StageState.NOT_DONE
+
+
+def test_stage_state_traversal_failure_reads_as_not_done(tmp_path):
+    path = tmp_path / "a.h5"
+    with h5py.File(path, "w") as f:
+        f.attrs["analysis_format_version"] = ANALYSIS_FORMAT_VERSION
+        f.create_dataset("entry", data=[1, 2, 3])  # "entry" is not a group
+    assert stage_state(path, REDUCTION_GROUP) is StageState.NOT_DONE

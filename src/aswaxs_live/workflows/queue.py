@@ -15,21 +15,44 @@ from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Callable
+from typing import Callable, Mapping, Sequence
 
 from aswaxs_live.workflows.task import AsaxsPair, TaskSpec, safe_name
 from aswaxs_live.paths import PROJECT_DIR
+from aswaxs_live.reduction.stage_markers import (
+    ASAXS_OUTPUTS_GROUP,
+    BACKGROUND_GROUP,
+    GC_GROUP,
+    REDUCTION_GROUP,
+    STITCHING_GROUP,
+    FileState,
+    StageState,
+    analysis_file_state,
+    corrections_input_record,
+    mark_stage_done,
+    read_input_record,
+    record_differences,
+    reduction_input_record,
+    stage_state,
+    stitching_input_record,
+)
+from aswaxs_live.reduction.sequence import collect_files
 from aswaxs_live.reduction.stitching import (
+    DEFAULT_OVERLAP_Q_MAX,
     StitchedAsaxsSettings,
     read_detector_group_averages,
     update_live_stitched_averages,
     write_stitched_asaxs_outputs,
 )
 from aswaxs_live.reduction.analysis_h5 import write_task_record
-from aswaxs_live.reduction.xanos_export import export_analysis_h5_to_xanos_format
+from aswaxs_live.reduction.xanos_export import XANOS_FOLDER_NAME, export_analysis_h5_to_xanos_format
 
 
 DEFAULT_QUEUE_PATH = PROJECT_DIR / "aswaxs_v6_queue.json"
+GC_Q_RANGE = (0.03, 0.20)
+GC_REFERENCE = "NIST_SRM3600_builtin"
+OLDER_FILE_NOTE = "older analysis file: stages kept, inputs not recorded"
+_KEPT_STATES = (StageState.DONE, StageState.DONE_UNKNOWN_INPUTS)
 REDUCED_FRAME_RE = re.compile(r"(?:\[(?P<label>[^\]]+)\]\s*)?Reduced frame\s+(?P<done>\d+)/(?P<total>\d+)")
 
 
@@ -238,54 +261,317 @@ def _group_role_problems(task: TaskSpec) -> list[str]:
     return problems
 
 
+class _TaskWarnings:
+    """Collect a task's warnings; each one also goes to the queue log."""
+
+    def __init__(self, task: TaskSpec, log: Callable[[str], None]) -> None:
+        self.task = task
+        self.log = log
+        self.items: list[str] = []
+        self._older_noted: set[Path] = set()
+
+    def add(self, text: str) -> None:
+        self.items.append(text)
+        self.log(f"{self.task.task_name}: warning: {text}")
+
+    def extend(self, texts: Sequence[str]) -> None:
+        for text in texts:
+            self.add(text)
+
+    def note_kept(self, path: Path) -> None:
+        """Add the older-file note once per file whose stages are kept."""
+        if path in self._older_noted or analysis_file_state(path) is not FileState.OLDER:
+            return
+        self._older_noted.add(path)
+        self.add(OLDER_FILE_NOTE)
+
+
+def _newer_file_warning(label: str) -> str:
+    return f"{label} analysis file was written by newer FrameByFrame; redo analysis or update the software"
+
+
 def run_task(
     task: TaskSpec,
     log: Callable[[str], None],
     should_stop: Callable[[], bool] | None = None,
     progress: Callable[[float, str], None] | None = None,
-) -> None:
-    """Run one queued task using the existing reducer/stitcher pipeline."""
+    *,
+    redo: bool = False,
+) -> list[str]:
+    """Run one queued task, continuing from its analysis files; return the warnings.
+
+    Finished stages are kept and never rewritten; a difference between a kept
+    stage's input record and today's task settings becomes a warning. Only
+    ``redo=True`` deletes the task's outputs first and rebuilds from raw.
+    """
     should_stop = should_stop or (lambda: False)
     progress = progress or (lambda _fraction, _label: None)
     ok, message = preflight_task(task)
     if not ok:
         raise RuntimeError(message)
     task.output_path.mkdir(parents=True, exist_ok=True)
-    progress(0.02, "Preparing restart")
-    _prepare_restart_outputs(task, log)
-    detector_label = task.detector_label
-    progress(0.05, f"Reducing {detector_label}")
-    log(f"{task.task_name}: reducing {detector_label}")
-    _run_detector_reducers_parallel(task, log, should_stop, progress)
+    warnings = _TaskWarnings(task, log)
+    if redo:
+        progress(0.02, "Preparing restart")
+        _prepare_restart_outputs(task, log)
+
+    to_reduce, blocked = _plan_detector_reductions(task, warnings)
+    if to_reduce:
+        label = " + ".join(to_reduce)
+        progress(0.05, f"Reducing {label}")
+        log(f"{task.task_name}: reducing {label}")
+        for detector in to_reduce:
+            _clear_detector_output_records(task, detector)
+        _run_detector_reducers_parallel(task, log, should_stop, progress, to_reduce)
     progress(0.83, "Finished detector reductions")
     if should_stop():
         raise RuntimeError("Stopped by user")
-    if not task.is_asaxs_mode():
-        _finish_saxs_only_task(task, log, progress)
-        return
-    if len(task.active_detectors()) == 1:
-        detector = task.active_detectors()[0]
-        progress(0.94, f"Writing final ASAXS from {detector}")
-        log(f"{task.task_name}: writing final ASAXS and XAnos outputs from {detector}; stitching skipped")
-        _write_single_detector_asaxs_outputs(task, detector)
-        progress(1.0, "Complete")
-        log(f"{task.task_name}: complete -> {task.combined_h5_path()}")
-        return
-    progress(0.86, "Stitching detectors")
-    log(f"{task.task_name}: stitching detector outputs")
-    combined = update_live_stitched_averages(
-        task.detector_output_dir("Pil300K"),
-        task.detector_output_dir("Eig1M"),
-        combined_h5_path=task.combined_h5_path(),
-        sample_names=[task.task_name],
-    )
-    if combined is None and not task.combined_h5_path().exists():
-        raise RuntimeError("No stitched output was produced.")
+    if blocked:
+        log(f"{task.task_name}: later stages skipped; a detector analysis file was written by newer FrameByFrame")
+        return warnings.items
+
+    combined = task.combined_h5_path()
+    if analysis_file_state(combined) is FileState.NEWER:
+        warnings.add(_newer_file_warning("combined"))
+        log(f"{task.task_name}: combined stages skipped; {combined} was written by newer FrameByFrame")
+        return warnings.items
+
+    active = task.active_detectors()
+    if len(active) == 1:
+        combined_written = _ensure_single_detector_combined(task, active[0], to_reduce, warnings, log)
+    else:
+        progress(0.86, "Stitching detectors")
+        combined_written = _ensure_stitched_combined(task, to_reduce, warnings, log)
     if should_stop():
         raise RuntimeError("Stopped by user")
+
+    if not task.is_asaxs_mode():
+        if combined_written or _xanos_dat_missing(task):
+            written = export_analysis_h5_to_xanos_format(combined, saxs_output_name=task.xanos_output_name(), force_saxs=True)
+            if not written:
+                raise RuntimeError("No SAXS XAnos files were written.")
+            log(f"{task.task_name}: SAXS XAnos files written -> {_xanos_written_dir(written)}")
+        else:
+            log(f"{task.task_name}: SAXS XAnos files kept")
+        progress(1.0, "Complete")
+        log(f"{task.task_name}: SAXS-only reduction complete -> {combined}")
+        return warnings.items
+
     progress(0.94, "Writing final ASAXS")
-    log(f"{task.task_name}: writing final ASAXS and XAnos outputs")
-    settings = StitchedAsaxsSettings(
+    corrections_written = _ensure_corrections(task, warnings, log)
+    if not corrections_written and _xanos_dat_missing(task):
+        written = export_analysis_h5_to_xanos_format(combined)
+        if not written:
+            raise RuntimeError("No XAnos files were written.")
+        log(f"{task.task_name}: XAnos files written -> {_xanos_written_dir(written)}")
+    progress(1.0, "Complete")
+    log(f"{task.task_name}: complete -> {combined}")
+    return warnings.items
+
+
+def detector_raw_files(task: TaskSpec, detector: str) -> list[Path]:
+    """The raw files the batch reducer uses for this detector, in reduction order.
+
+    Selected files: sorted, as the queue writes them into the manifest. Folder
+    mode: what ``aswaxs_sequence.create_manifest_from_sequence`` selects with the
+    queue's ``--allow-extra-files --resume-mode first`` (the first N sorted files).
+    """
+    selected = sort_h5_files(task.detector_files(detector))
+    if selected:
+        return [path.expanduser().resolve() for path in selected]
+    return collect_files(task.detector_dir(detector), task.pattern, 0)[: task.expected_files_per_detector]
+
+
+def detector_reduction_record(task: TaskSpec, detector: str) -> dict:
+    """The reduction input record the batch reducer writes for this task and detector."""
+    from aswaxs_live.reduction.aswaxs_sequence import build_parser  # pylint: disable=import-outside-toplevel
+
+    parser = build_parser()
+    poni, mask = _detector_calibration(task, detector)
+    return reduction_input_record(
+        raw_files=detector_raw_files(task, detector),
+        dataset_path=str(task.dataset_path),
+        poni=str(poni),
+        mask=str(mask),
+        npt=int(task.npt),
+        unit=str(task.unit),
+        monitor_key=_detector_monitor_key(task, detector),
+        num_energies=int(task.num_energies),
+        num_groups=int(task.num_groups),
+        num_frames=int(task.num_frames),
+        outlier_zmax=float(parser.get_default("outlier_zmax")),
+        delta_energy_percent=float(parser.get_default("delta_energy_percent")),
+    )
+
+
+def task_corrections_record(task: TaskSpec, upstream_stage: str, upstream_record: Mapping | None) -> dict:
+    """The corrections input record for the settings ``run_task`` passes to the correction step."""
+    return corrections_input_record(
+        upstream_stage=upstream_stage,
+        upstream_record=upstream_record,
+        air_group=_optional_int(task.air_group),
+        empty_group=_optional_int(task.empty_group),
+        gc_group=_optional_int(task.gc_group),
+        capillary_thickness=float(task.capillary_thickness),
+        gc_thickness=float(task.gc_thickness),
+        gc_q_range=list(GC_Q_RANGE),
+        gc_reference=GC_REFERENCE,
+        asaxs_pairs=[pair.cli_value() for pair in task.asaxs_pairs],
+        subtract_fluorescence=False,
+    )
+
+
+def _optional_int(value: int | None) -> int | None:
+    return None if value is None else int(value)
+
+
+def _detector_calibration(task: TaskSpec, detector: str) -> tuple[str, str]:
+    if detector == "Pil300K":
+        return task.pil300k_poni, task.pil300k_mask
+    return task.eig1m_poni, task.eig1m_mask
+
+
+def _plan_detector_reductions(task: TaskSpec, warnings: _TaskWarnings) -> tuple[list[str], bool]:
+    """Return the detectors whose reduction must run, and whether a newer file blocks later stages."""
+    to_reduce: list[str] = []
+    blocked = False
+    for detector in task.active_detectors():
+        path = task.detector_analysis_h5_path(detector)
+        if analysis_file_state(path) is FileState.NEWER:
+            warnings.add(_newer_file_warning(detector))
+            blocked = True
+            continue
+        state = stage_state(path, REDUCTION_GROUP)
+        if state not in _KEPT_STATES:
+            to_reduce.append(detector)
+            continue
+        warnings.log(f"{task.task_name}: {detector} reduction kept ({path.name})")
+        warnings.note_kept(path)
+        if state is StageState.DONE:
+            warnings.extend(_reduction_differences(task, detector, read_input_record(path, REDUCTION_GROUP)))
+    return to_reduce, blocked
+
+
+def _reduction_differences(task: TaskSpec, detector: str, stored: Mapping | None) -> list[str]:
+    try:
+        current = detector_reduction_record(task, detector)
+    except OSError as exc:
+        return [f"reduction: could not read {detector} raw or calibration files to compare ({exc}); stage kept"]
+    return record_differences("reduction", stored or {}, current)
+
+
+def _ensure_stitched_combined(
+    task: TaskSpec,
+    rerun_detectors: Sequence[str],
+    warnings: _TaskWarnings,
+    log: Callable[[str], None],
+) -> bool:
+    """Keep a finished stitching stage or stitch afresh; return True when the combined file was written."""
+    combined = task.combined_h5_path()
+    current = stitching_input_record(
+        pil300k_reduction=read_input_record(task.detector_analysis_h5_path("Pil300K"), REDUCTION_GROUP),
+        eig1m_reduction=read_input_record(task.detector_analysis_h5_path("Eig1M"), REDUCTION_GROUP),
+        overlap_q_max=DEFAULT_OVERLAP_Q_MAX,
+    )
+    state = stage_state(combined, STITCHING_GROUP)
+    if state in _KEPT_STATES:
+        log(f"{task.task_name}: stitching kept ({combined.name})")
+        warnings.note_kept(combined)
+        for detector in rerun_detectors:
+            warnings.add(
+                f"stitching: kept from the earlier {detector} reduction; {detector} reduction was rerun this run; "
+                "redo analysis to apply"
+            )
+        if state is StageState.DONE:
+            warnings.extend(record_differences("stitching", read_input_record(combined, STITCHING_GROUP) or {}, current))
+        return False
+
+    log(f"{task.task_name}: stitching detector outputs")
+    if combined.exists():
+        combined.unlink()
+    result = update_live_stitched_averages(
+        task.detector_output_dir("Pil300K"),
+        task.detector_output_dir("Eig1M"),
+        combined_h5_path=combined,
+        overlap_q_max=DEFAULT_OVERLAP_Q_MAX,
+        sample_names=[task.task_name],
+    )
+    if result is None:
+        raise RuntimeError("No stitched output was produced.")
+    mark_stage_done(combined, STITCHING_GROUP, "stitching", current)
+    return True
+
+
+def _ensure_single_detector_combined(
+    task: TaskSpec,
+    detector: str,
+    rerun_detectors: Sequence[str],
+    warnings: _TaskWarnings,
+    log: Callable[[str], None],
+) -> bool:
+    """Keep the combined copy of a one-detector task or copy it afresh; return True when copied."""
+    combined = task.combined_h5_path()
+    state = stage_state(combined, REDUCTION_GROUP)
+    if state in _KEPT_STATES:
+        log(f"{task.task_name}: combined {detector} reduction kept ({combined.name}); stitching skipped")
+        warnings.note_kept(combined)
+        if detector in rerun_detectors:
+            warnings.add(
+                f"reduction: combined file kept from the earlier {detector} reduction; {detector} reduction was "
+                "rerun this run; redo analysis to apply"
+            )
+        detector_record = read_input_record(task.detector_analysis_h5_path(detector), REDUCTION_GROUP)
+        if state is StageState.DONE and detector_record is not None:
+            stored = read_input_record(combined, REDUCTION_GROUP) or {}
+            warnings.extend(record_differences("reduction", stored, detector_record))
+        return False
+    log(f"{task.task_name}: copying {detector} reduction to the combined file; stitching skipped")
+    _copy_detector_to_combined(task, detector)
+    return True
+
+
+def _corrections_groups(task: TaskSpec) -> list[str]:
+    """Groups that together make the corrections stage, by detector mode."""
+    if len(task.active_detectors()) == 1:
+        return [ASAXS_OUTPUTS_GROUP]
+    groups = [BACKGROUND_GROUP, ASAXS_OUTPUTS_GROUP]
+    if task.gc_group is not None:
+        groups.append(GC_GROUP)
+    return groups
+
+
+def _ensure_corrections(task: TaskSpec, warnings: _TaskWarnings, log: Callable[[str], None]) -> bool:
+    """Keep finished corrections or write them (with their XAnoS export); return True when written."""
+    combined = task.combined_h5_path()
+    active = task.active_detectors()
+    if len(active) == 1:
+        upstream_stage, upstream_group = "reduction", REDUCTION_GROUP
+    else:
+        upstream_stage, upstream_group = "stitching", STITCHING_GROUP
+    current = task_corrections_record(task, upstream_stage, read_input_record(combined, upstream_group))
+    groups = _corrections_groups(task)
+    if all(stage_state(combined, group) in _KEPT_STATES for group in groups):
+        log(f"{task.task_name}: corrections kept ({combined.name})")
+        warnings.note_kept(combined)
+        if stage_state(combined, ASAXS_OUTPUTS_GROUP) is StageState.DONE:
+            stored = read_input_record(combined, ASAXS_OUTPUTS_GROUP) or {}
+            warnings.extend(record_differences("corrections", stored, current))
+        return False
+
+    if len(active) == 1:
+        log(f"{task.task_name}: writing final ASAXS and XAnos outputs from {active[0]}")
+        _write_single_detector_asaxs_outputs(task, active[0])
+    else:
+        log(f"{task.task_name}: writing final ASAXS and XAnos outputs")
+        if not write_stitched_asaxs_outputs(combined, _stitched_asaxs_settings(task)):
+            raise RuntimeError("Stitched ASAXS output was not written.")
+    for group in groups:
+        mark_stage_done(combined, group, "corrections", current)
+    return True
+
+
+def _stitched_asaxs_settings(task: TaskSpec) -> StitchedAsaxsSettings:
+    return StitchedAsaxsSettings(
         num_groups=task.num_groups,
         sample_group=None,
         air_group=task.air_group,
@@ -293,7 +579,7 @@ def run_task(
         water_group=None,
         gc_group=task.gc_group,
         gc_reference_file=None,
-        gc_q_range=(0.03, 0.20),
+        gc_q_range=GC_Q_RANGE,
         capillary_thickness=task.capillary_thickness,
         gc_thickness=task.gc_thickness,
         subtract_fluorescence=False,
@@ -302,16 +588,22 @@ def run_task(
         fluorescence_q_range=(0.8, 1.0),
         asaxs_pairs=tuple(pair.cli_value() for pair in task.asaxs_pairs),
     )
-    if not write_stitched_asaxs_outputs(task.combined_h5_path(), settings):
-        raise RuntimeError("Stitched ASAXS output was not written.")
-    progress(1.0, "Complete")
-    log(f"{task.task_name}: complete -> {task.combined_h5_path()}")
+
+
+def _xanos_dat_missing(task: TaskSpec) -> bool:
+    """True when any of this task's XAnoS output folders has no .dat file."""
+    xanos_dir = task.output_path / XANOS_FOLDER_NAME
+    for name in _task_xanos_folder_names(task):
+        folder = xanos_dir / name
+        if not folder.is_dir() or not any(path.is_file() for path in folder.rglob("*.dat")):
+            return True
+    return False
 
 
 def record_task_run_timing(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> None:
     """Store the task description and latest full-task wall time in /entry/task."""
     path = task.combined_h5_path()
-    if not path.is_file():
+    if not path.is_file() or analysis_file_state(path) in (FileState.NEWER, FileState.UNREADABLE):
         return
     write_task_record(path, _task_summary(task, elapsed_seconds, finished_at))
 
@@ -354,41 +646,6 @@ def _task_summary(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> d
             "scope": "full task: preparation, detector reduction, QC, averaging, finalization, stitching, and export",
         },
     }
-
-
-def _finish_saxs_only_task(task: TaskSpec, log: Callable[[str], None], progress: Callable[[float, str], None]) -> None:
-    active = task.active_detectors()
-    if len(active) == 1:
-        detector = active[0]
-        detector_h5 = task.detector_analysis_h5_path(detector)
-        if not detector_h5.is_file():
-            raise RuntimeError(f"No {detector} analysis HDF5 was produced.")
-        combined_h5 = task.combined_h5_path()
-        if combined_h5.exists():
-            combined_h5.unlink()
-        shutil.copy2(detector_h5, combined_h5)
-        written = export_analysis_h5_to_xanos_format(combined_h5, saxs_output_name=task.xanos_output_name(), force_saxs=True)
-        if not written:
-            raise RuntimeError("No SAXS XAnos files were written.")
-        progress(1.0, "Complete")
-        log(f"{task.task_name}: SAXS-only {detector} reduction complete; XAnos files written -> {_xanos_written_dir(written)}")
-        return
-
-    progress(0.86, "Stitching SAXS/WAXS detector averages")
-    log(f"{task.task_name}: stitching detector outputs for SAXS-only reduction")
-    combined = update_live_stitched_averages(
-        task.detector_output_dir("Pil300K"),
-        task.detector_output_dir("Eig1M"),
-        combined_h5_path=task.combined_h5_path(),
-        sample_names=[task.task_name],
-    )
-    if combined is None and not task.combined_h5_path().exists():
-        raise RuntimeError("No stitched SAXS/WAXS output was produced.")
-    written = export_analysis_h5_to_xanos_format(task.combined_h5_path(), saxs_output_name=task.xanos_output_name(), force_saxs=True)
-    if not written:
-        raise RuntimeError("No stitched SAXS XAnos files were written.")
-    progress(1.0, "Complete")
-    log(f"{task.task_name}: SAXS-only reduction complete; XAnos files written -> {_xanos_written_dir(written)}")
 
 
 def _xanos_written_dir(written: list[Path]) -> Path | str:
@@ -452,7 +709,8 @@ def _clear_detector_output_records(task: TaskSpec, detector: str) -> int:
     return removed
 
 
-def _write_single_detector_asaxs_outputs(task: TaskSpec, detector: str) -> None:
+def _copy_detector_to_combined(task: TaskSpec, detector: str) -> None:
+    """One-detector tasks: the combined file starts as a copy of the detector file (markers included)."""
     detector_h5 = task.detector_analysis_h5_path(detector)
     if not detector_h5.is_file():
         raise RuntimeError(f"No {detector} analysis HDF5 was produced.")
@@ -461,6 +719,11 @@ def _write_single_detector_asaxs_outputs(task: TaskSpec, detector: str) -> None:
     if combined_h5.exists():
         combined_h5.unlink()
     shutil.copy2(detector_h5, combined_h5)
+
+
+def _write_single_detector_asaxs_outputs(task: TaskSpec, detector: str) -> None:
+    """Write corrections and the XAnoS export into the combined copy of a one-detector task."""
+    combined_h5 = task.combined_h5_path()
     averages = read_detector_group_averages(combined_h5, detector)
     if not averages:
         raise RuntimeError(f"No {detector} group-average curves were found for final ASAXS output.")
@@ -478,7 +741,7 @@ def _write_single_detector_asaxs_outputs(task: TaskSpec, detector: str) -> None:
         water_group=None,
         gc_group=task.gc_group,
         gc_reference_file=None,
-        gc_q_range=(0.03, 0.20),
+        gc_q_range=GC_Q_RANGE,
         capillary_thickness=task.capillary_thickness,
         gc_thickness=task.gc_thickness,
         subtract_fluorescence=False,
@@ -516,19 +779,22 @@ def _clear_task_output_records(task: TaskSpec) -> int:
 
 def _ensure_current_pair_xanos_outputs_writable(output_dir: Path, task: TaskSpec) -> None:
     """Verify existing XAnos .dat exports can be overwritten on restart."""
-    xanos_dir = output_dir / "XAnos format"
+    xanos_dir = output_dir / XANOS_FOLDER_NAME
     if not xanos_dir.exists() or not xanos_dir.is_dir():
         return
-    if task.is_asaxs_mode():
-        output_names = {_xanos_output_folder_name(pair.output_name) for pair in task.asaxs_pairs}
-    else:
-        output_names = {_xanos_output_folder_name(task.xanos_output_name() or task.task_name)}
-    if not output_names:
-        return
-    for output_name in sorted(output_names):
+    for output_name in _task_xanos_folder_names(task):
         folder = xanos_dir / output_name
         if folder.exists() and folder.is_dir():
             _check_dat_files_writable(folder)
+
+
+def _task_xanos_folder_names(task: TaskSpec) -> list[str]:
+    """This task's folders under ``XAnos format`` (sibling tasks may share the output folder)."""
+    if task.is_asaxs_mode():
+        names = {_xanos_output_folder_name(pair.output_name) for pair in task.asaxs_pairs}
+    else:
+        names = {_xanos_output_folder_name(task.xanos_output_name() or task.task_name)}
+    return sorted(names)
 
 
 def _check_dat_files_writable(folder: Path) -> None:
@@ -549,12 +815,10 @@ def _run_detector_reducers_parallel(
     log: Callable[[str], None],
     should_stop: Callable[[], bool],
     progress: Callable[[float, str], None],
+    detectors: Sequence[str],
 ) -> None:
-    all_detector_specs = {
-        "Pil300K": ("Pil300K", task.pil300k_poni, task.pil300k_mask),
-        "Eig1M": ("Eig1M", task.eig1m_poni, task.eig1m_mask),
-    }
-    detector_specs = [all_detector_specs[detector] for detector in task.active_detectors()]
+    """Run the batch reducer subprocess for each detector in ``detectors``, in parallel."""
+    detector_specs = [(detector, *_detector_calibration(task, detector)) for detector in detectors]
     total_jobs = max(1, min(int(task.cores), os.cpu_count() or 1))
     jobs_per_detector = max(1, total_jobs // len(detector_specs))
     processes: dict[str, subprocess.Popen[str]] = {}

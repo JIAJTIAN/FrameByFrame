@@ -161,7 +161,10 @@ def analysis_file_state(path: Path) -> FileState:
         return FileState.UNREADABLE
     if version is None:
         return FileState.OLDER
-    version = int(version)
+    try:
+        version = int(version)
+    except (TypeError, ValueError):
+        return FileState.UNREADABLE
     if version == ANALYSIS_FORMAT_VERSION:
         return FileState.CURRENT
     return FileState.NEWER if version > ANALYSIS_FORMAT_VERSION else FileState.OLDER
@@ -180,12 +183,15 @@ def stage_state(path: Path, group_path: str) -> StageState:
     file_state = analysis_file_state(path)
     if file_state in (FileState.MISSING, FileState.UNREADABLE):
         return StageState.NOT_DONE
-    with h5py.File(path, "r") as handle:
-        group = _resolve_group(handle, group_path)
-        if group is None:
-            return StageState.NOT_DONE
-        if _text(group.attrs.get(_STATUS_ATTR)) == "done":
-            return StageState.DONE
+    try:
+        with h5py.File(path, "r") as handle:
+            group = _resolve_group(handle, group_path)
+            if group is None:
+                return StageState.NOT_DONE
+            if _text(group.attrs.get(_STATUS_ATTR)) == "done":
+                return StageState.DONE
+    except Exception:
+        return StageState.NOT_DONE
     if file_state == FileState.OLDER:
         return StageState.DONE_UNKNOWN_INPUTS
     return StageState.NOT_DONE
