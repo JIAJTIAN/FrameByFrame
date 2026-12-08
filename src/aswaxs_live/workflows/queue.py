@@ -278,12 +278,21 @@ class _TaskWarnings:
         for text in texts:
             self.add(text)
 
-    def note_kept(self, path: Path) -> None:
-        """Add the older-file note once per file whose stages are kept."""
+    def note_kept(self, path: Path, label: str) -> None:
+        """Add the older-file note, prefixed with ``label``, once per file whose stages are kept."""
         if path in self._older_noted or analysis_file_state(path) is not FileState.OLDER:
             return
         self._older_noted.add(path)
-        self.add(OLDER_FILE_NOTE)
+        self.add(f"{label}: {OLDER_FILE_NOTE}")
+
+
+def _differences_except(stage: str, stored: Mapping, current: Mapping, skip: Sequence[str]) -> list[str]:
+    """``record_differences`` for every key except ``skip`` (handled with their own wording)."""
+    return record_differences(
+        stage,
+        {key: value for key, value in stored.items() if key not in skip},
+        {key: value for key, value in current.items() if key not in skip},
+    )
 
 
 def _newer_file_warning(label: str) -> str:
@@ -446,7 +455,7 @@ def _plan_detector_reductions(task: TaskSpec, warnings: _TaskWarnings) -> tuple[
             to_reduce.append(detector)
             continue
         warnings.log(f"{task.task_name}: {detector} reduction kept ({path.name})")
-        warnings.note_kept(path)
+        warnings.note_kept(path, detector)
         if state is StageState.DONE:
             warnings.extend(_reduction_differences(task, detector, read_input_record(path, REDUCTION_GROUP)))
     return to_reduce, blocked
@@ -456,8 +465,8 @@ def _reduction_differences(task: TaskSpec, detector: str, stored: Mapping | None
     try:
         current = detector_reduction_record(task, detector)
     except OSError as exc:
-        return [f"reduction: could not read {detector} raw or calibration files to compare ({exc}); stage kept"]
-    return record_differences("reduction", stored or {}, current)
+        return [f"{detector} reduction: could not read raw or calibration files to compare ({exc}); stage kept"]
+    return record_differences(f"{detector} reduction", stored or {}, current)
 
 
 def _ensure_stitched_combined(
@@ -476,14 +485,18 @@ def _ensure_stitched_combined(
     state = stage_state(combined, STITCHING_GROUP)
     if state in _KEPT_STATES:
         log(f"{task.task_name}: stitching kept ({combined.name})")
-        warnings.note_kept(combined)
-        for detector in rerun_detectors:
-            warnings.add(
-                f"stitching: kept from the earlier {detector} reduction; {detector} reduction was rerun this run; "
-                "redo analysis to apply"
-            )
+        warnings.note_kept(combined, "combined")
+        sha_keys = {detector: f"{detector}_reduction_sha256" for detector in ("Pil300K", "Eig1M")}
+        changed = set(rerun_detectors)
+        other_differences: list[str] = []
         if state is StageState.DONE:
-            warnings.extend(record_differences("stitching", read_input_record(combined, STITCHING_GROUP) or {}, current))
+            stored = read_input_record(combined, STITCHING_GROUP) or {}
+            changed.update(detector for detector, key in sha_keys.items() if stored.get(key) != current[key])
+            other_differences = _differences_except("stitching", stored, current, list(sha_keys.values()))
+        for detector in sha_keys:
+            if detector in changed:
+                warnings.add(f"stitching: {detector} reduction changed since stitching; redo analysis to apply")
+        warnings.extend(other_differences)
         return False
 
     log(f"{task.task_name}: stitching detector outputs")
@@ -514,16 +527,13 @@ def _ensure_single_detector_combined(
     state = stage_state(combined, REDUCTION_GROUP)
     if state in _KEPT_STATES:
         log(f"{task.task_name}: combined {detector} reduction kept ({combined.name}); stitching skipped")
-        warnings.note_kept(combined)
-        if detector in rerun_detectors:
-            warnings.add(
-                f"reduction: combined file kept from the earlier {detector} reduction; {detector} reduction was "
-                "rerun this run; redo analysis to apply"
-            )
+        warnings.note_kept(combined, "combined")
+        changed = detector in rerun_detectors
         detector_record = read_input_record(task.detector_analysis_h5_path(detector), REDUCTION_GROUP)
         if state is StageState.DONE and detector_record is not None:
-            stored = read_input_record(combined, REDUCTION_GROUP) or {}
-            warnings.extend(record_differences("reduction", stored, detector_record))
+            changed = changed or (read_input_record(combined, REDUCTION_GROUP) or {}) != detector_record
+        if changed:
+            warnings.add(f"combined: {detector} reduction changed since the combined copy; redo analysis to apply")
         return False
     log(f"{task.task_name}: copying {detector} reduction to the combined file; stitching skipped")
     _copy_detector_to_combined(task, detector)
@@ -552,10 +562,12 @@ def _ensure_corrections(task: TaskSpec, warnings: _TaskWarnings, log: Callable[[
     groups = _corrections_groups(task)
     if all(stage_state(combined, group) in _KEPT_STATES for group in groups):
         log(f"{task.task_name}: corrections kept ({combined.name})")
-        warnings.note_kept(combined)
+        warnings.note_kept(combined, "combined")
         if stage_state(combined, ASAXS_OUTPUTS_GROUP) is StageState.DONE:
             stored = read_input_record(combined, ASAXS_OUTPUTS_GROUP) or {}
-            warnings.extend(record_differences("corrections", stored, current))
+            if stored.get("upstream_sha256") != current["upstream_sha256"]:
+                warnings.add(f"corrections: {upstream_stage} changed since corrections; redo analysis to apply")
+            warnings.extend(_differences_except("corrections", stored, current, ["upstream_sha256"]))
         return False
 
     if len(active) == 1:

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import re
+
 import h5py
 import numpy as np
 import pytest
@@ -32,6 +34,7 @@ from aswaxs_live.workflows.queue import (
 )
 
 OLDER_NOTE = "older analysis file: stages kept, inputs not recorded"
+HASH = re.compile(r"[0-9a-f]{64}")
 NUM_GROUPS = 6
 EXPECTED = NUM_GROUPS  # 1 energy x 6 groups x 1 frame
 # Eig1M starts at 0.1 (not 0.2) so the real stitcher finds points inside DEFAULT_OVERLAP_Q_MAX = 0.2.
@@ -232,7 +235,7 @@ def test_unfinished_reduction_is_rerun(tmp_path, calls):
     assert calls.stitch == 0
     assert calls.corrections == 0
     assert task.combined_h5_path().read_bytes() == stitched_before
-    assert any(text.startswith("stitching:") and "Pil300K" in text for text in warnings)
+    assert warnings == ["stitching: Pil300K reduction changed since stitching; redo analysis to apply"]
 
 
 def test_unreadable_detector_file_is_rebuilt(tmp_path, calls):
@@ -244,7 +247,7 @@ def test_unreadable_detector_file_is_rebuilt(tmp_path, calls):
 
     assert calls.reducers == [("Eig1M",)]
     assert stage_state(task.detector_analysis_h5_path("Eig1M"), REDUCTION_GROUP) is StageState.DONE
-    assert any(text.startswith("stitching:") for text in warnings)
+    assert warnings == ["stitching: Eig1M reduction changed since stitching; redo analysis to apply"]
 
 
 def _strip_markers(path: Path) -> None:
@@ -269,9 +272,9 @@ def test_older_files_are_kept_with_one_note(tmp_path, calls):
 
     assert calls.reducers == []
     assert calls.stitch == 0 and calls.corrections == 0 and calls.export == 0
-    assert OLDER_NOTE in warnings
-    assert warnings.count(OLDER_NOTE) == len(files)
-    assert set(warnings) == {OLDER_NOTE}
+    assert sorted(warnings) == sorted(
+        [f"Pil300K: {OLDER_NOTE}", f"Eig1M: {OLDER_NOTE}", f"combined: {OLDER_NOTE}"]
+    )
 
 
 def test_newer_file_is_left_untouched(tmp_path, calls):
@@ -328,8 +331,64 @@ def test_changed_reduction_setting_is_warned_not_redone(tmp_path, calls):
     warnings = run_task(task, lambda _m: None)
 
     assert calls.reducers == []
-    assert "reduction: file used npt 1000, task says 500; redo analysis to apply" in warnings
-    assert warnings.count("reduction: file used npt 1000, task says 500; redo analysis to apply") == 2
+    assert warnings == [
+        "Pil300K reduction: file used npt 1000, task says 500; redo analysis to apply",
+        "Eig1M reduction: file used npt 1000, task says 500; redo analysis to apply",
+    ]
+
+
+def _remark(path: Path, group: str, stage: str, **changes) -> None:
+    from aswaxs_live.reduction.stage_markers import read_input_record
+
+    mark_stage_done(path, group, stage, {**read_input_record(path, group), **changes})
+
+
+def test_changed_detector_record_warns_stitching_without_hashes(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    _remark(task.detector_analysis_h5_path("Pil300K"), REDUCTION_GROUP, "reduction", npt=999)
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert calls.reducers == [] and calls.stitch == 0
+    assert warnings == [
+        "Pil300K reduction: file used npt 999, task says 1000; redo analysis to apply",
+        "stitching: Pil300K reduction changed since stitching; redo analysis to apply",
+    ]
+    assert not any(HASH.search(text) for text in warnings)
+
+
+def test_rerun_and_changed_detector_give_one_stitching_line(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    with h5py.File(task.detector_analysis_h5_path("Pil300K"), "a") as handle:
+        del handle[REDUCTION_GROUP].attrs["stage_status"]
+    task.npt = 999  # the rerun writes a different record, so the stored sha also differs
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert calls.reducers == [("Pil300K",)]
+    assert warnings == [
+        "Eig1M reduction: file used npt 1000, task says 999; redo analysis to apply",
+        "stitching: Pil300K reduction changed since stitching; redo analysis to apply",
+    ]
+
+
+def test_changed_stitching_record_warns_corrections_without_hashes(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    _remark(task.combined_h5_path(), STITCHING_GROUP, "stitching", overlap_q_max=0.15)
+    task.empty_group = 4
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert calls.stitch == 0 and calls.corrections == 0
+    assert warnings == [
+        "stitching: file used overlap_q_max 0.15, task says 0.2; redo analysis to apply",
+        "corrections: stitching changed since corrections; redo analysis to apply",
+        "corrections: file used empty_group 3, task says 4; redo analysis to apply",
+    ]
+    assert not any(HASH.search(text) for text in warnings)
 
 
 def test_folder_mode_record_matches_first_n_sorted_files(tmp_path):
@@ -415,3 +474,15 @@ def test_one_detector_asaxs_second_run_keeps_corrections(tmp_path, calls):
 
     assert calls.reducers == [] and calls.single_corrections == 0 and calls.export == 0
     assert combined.read_bytes() == before
+
+
+def test_one_detector_rerun_warns_combined_copy(tmp_path, calls):
+    task = _make_task(tmp_path, detector_mode="eig1m")
+    _first_run(task, calls)
+    with h5py.File(task.detector_analysis_h5_path("Eig1M"), "a") as handle:
+        del handle[REDUCTION_GROUP].attrs["stage_status"]
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert calls.reducers == [("Eig1M",)] and calls.single_corrections == 0
+    assert warnings == ["combined: Eig1M reduction changed since the combined copy; redo analysis to apply"]
