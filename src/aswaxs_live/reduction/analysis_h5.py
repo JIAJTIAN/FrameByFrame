@@ -311,6 +311,17 @@ def write_asaxs_components_to_analysis_h5(
     return group_path
 
 
+def write_task_record(analysis_h5_path: str | Path, summary: Mapping[str, Any]) -> None:
+    """Replace /entry/task with the task description shared by the offline queue and online reducer."""
+    with h5py.File(analysis_h5_path, "a") as handle:
+        entry = handle.require_group("entry")
+        if "task" in entry:
+            del entry["task"]
+        group = entry.create_group("task")
+        group.attrs["NX_class"] = "NXcollection"
+        _write_mapping(group, summary)
+
+
 def validate_analysis_h5(analysis_h5_path: str | Path) -> list[str]:
     errors: list[str] = []
     with h5py.File(analysis_h5_path, "r") as handle:

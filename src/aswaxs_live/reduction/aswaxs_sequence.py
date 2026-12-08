@@ -42,6 +42,7 @@ from aswaxs_live.reduction.analysis_h5 import (
     write_glassy_carbon_normalization_to_analysis_h5,
     write_reduction_to_analysis_h5,
 )
+from aswaxs_live.reduction.frame_curves import FrameCurveLookup, energies_match, frame_curve_lookup_for_args
 from .sequence import (
     build_sequence_map,
     collect_files,
@@ -224,6 +225,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--dataset-path", default=DEFAULT_DATASET_PATH, help="HDF5 detector image dataset path.")
     parser.add_argument("--npt", type=int, default=DEFAULT_NPT, help="Number of q bins.")
     parser.add_argument("--unit", default="q_A^-1", help="pyFAI radial unit.")
+    parser.add_argument(
+        "--no-reuse-online-curves",
+        dest="reuse_online_curves",
+        action="store_false",
+        help="Always integrate raw images, even when the online reducer saved a matching 1-D curve.",
+    )
     parser.add_argument(
         "--delta-energy-percent",
         type=float,
@@ -638,6 +645,47 @@ def stack_ragged_rows(rows: list[np.ndarray], fill_value: float = np.nan) -> np.
     return stacked
 
 
+def _reuse_online_curve(
+    lookup: FrameCurveLookup | None,
+    item: ManifestItem,
+    previous_energy_kev: float | None,
+    delta_energy_percent: float,
+    frame_start: float,
+) -> FrameCurve | None:
+    """Return the online curve for *item*, with q at the energy this reducer would use.
+
+    The energy stabilizer here runs on the row's measured readback. When it picks
+    the energy the online integrator used, the curve is identical; within
+    ``ENERGY_TOLERANCE_PERCENT`` of it, q is scaled; larger differences are
+    integrated from the raw image instead (see ``frame_curves``).
+    """
+    if lookup is None:
+        return None
+    row = lookup.get(item.path)
+    if row is None or row.raw_energy_kev is None or row.q_grid_energy_kev is None:
+        return None
+    energy_kev = stabilize_energy_kev(row.raw_energy_kev, previous_energy_kev, delta_energy_percent)
+    if not energies_match(energy_kev, row.q_grid_energy_kev):
+        return None
+    if not np.isfinite(row.monitor_value) or row.monitor_value == 0:
+        return None
+    q = row.q_at(energy_kev)
+    return FrameCurve(
+        item=item,
+        energy_kev=energy_kev,
+        monitor_value=row.monitor_value,
+        q=q,
+        intensity=row.intensity,
+        intensity_error=row.sigma,
+        total_intensity=_integrated_intensity(q, row.intensity),
+        normalized_intensity=row.intensity / row.monitor_value,
+        normalized_error=row.sigma / abs(row.monitor_value),
+        timing_seconds={"total": time.perf_counter() - frame_start, "reused_online": 1.0},
+        image_shape=row.image_shape,
+        source_file_bytes=None,
+    )
+
+
 def reduce_manifest_frames(
     items: list[ManifestItem],
     args: argparse.Namespace,
@@ -652,9 +700,20 @@ def reduce_manifest_frames(
     curves: list[FrameCurve] = []
     ai = integrator if integrator is not None else load_poni(str(Path(args.poni).expanduser().resolve()))
     mask = loaded_mask if loaded_mask is not None else _load_mask(Path(args.mask).expanduser().resolve())
+    online_curves = frame_curve_lookup_for_args(args, monitor_key)
+    reused_online = 0
+    # Energy of the last reused frame; applied to the integrator only if a later
+    # integrated frame has no energy of its own (as if it had been integrated).
+    deferred_energy_kev: float | None = None
     previous_energy_kev: float | None = None
     for idx, item in enumerate(items, start=1):
         frame_start = time.perf_counter()
+        reused = _reuse_online_curve(online_curves, item, previous_energy_kev, args.delta_energy_percent, frame_start)
+        if reused is not None:
+            curves.append(reused)
+            previous_energy_kev = deferred_energy_kev = reused.energy_kev
+            reused_online += 1
+            continue
         raw_energy_kev, image, monitor_value, input_timings = read_frame_inputs(item.path, args.dataset_path, monitor_key)
         if callable(image_callback):
             image_callback(item, image)
@@ -662,6 +721,10 @@ def reduce_manifest_frames(
         if energy_kev is not None:
             ai.wavelength = energy_kev_to_wavelength_m(energy_kev)
             previous_energy_kev = energy_kev
+            deferred_energy_kev = None
+        elif deferred_energy_kev is not None:
+            ai.wavelength = energy_kev_to_wavelength_m(deferred_energy_kev)
+            deferred_energy_kev = None
         integrate_start = time.perf_counter()
         q, intensity, intensity_error = integrate_image_with_counting_error(ai, image, mask, args.npt, args.unit)
         integrate_seconds = time.perf_counter() - integrate_start
@@ -707,6 +770,8 @@ def reduce_manifest_frames(
             else:
                 print(message)
     summary = reduction_timing_summary(curves)
+    if reused_online:
+        summary = f"{summary}; reused {reused_online}/{len(items)} online 1-D curve(s)"
     if summary:
         prefix = f"[{progress_label}] " if progress_label else ""
         if progress_queue is not None:

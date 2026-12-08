@@ -2,10 +2,7 @@ from __future__ import annotations
 
 import time
 from pathlib import Path
-import re
-import shutil
 import sys
-import tempfile
 
 from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets, Signal, Slot
 
@@ -23,36 +20,6 @@ SETTINGS_PATH = APP_ROOT / "online_reducer_settings.json"
 WINDOW_SETTINGS_GROUP = "online_reducer_window"
 
 
-def export_temporary_analysis_h5(session_dir: Path, destination: Path, sample_name: str) -> Path:
-    session_dir = Path(session_dir).resolve()
-    sources = sorted(path for path in session_dir.rglob("*.h5") if path.is_file())
-    if not sources:
-        raise FileNotFoundError("No temporary analysis HDF5 files are available yet.")
-    safe_name = re.sub(r"[^A-Za-z0-9_.-]+", "_", sample_name).strip("._") or "online_1d"
-    export_root = Path(destination).expanduser().resolve() / f"{safe_name}_online_1d"
-    for source in sources:
-        target = export_root / source.relative_to(session_dir)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(source, target)
-    return export_root
-
-
-def export_experiments_to_canonical(
-    session_dir: Path, experiments: list[dict[str, str]]
-) -> list[Path]:
-    session_dir = Path(session_dir).resolve()
-    written: list[Path] = []
-    for values in experiments:
-        source_root = session_dir / values["storage_name"]
-        destination_root = Path(values["canonical_output_root"]).expanduser().resolve()
-        for source in sorted(source_root.rglob("*.h5")):
-            target = destination_root / source.relative_to(source_root)
-            target.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copy2(source, target)
-            written.append(target)
-    return written
-
-
 class MainWindow(QtWidgets.QMainWindow):
     enqueue_file = Signal(str, str, object)
     # Both forwarded through the main-thread event queue so they arrive at
@@ -64,9 +31,6 @@ class MainWindow(QtWidgets.QMainWindow):
         super().__init__(parent)
         self.setWindowTitle("FrameByFrame Online 1-D Reducer")
         self.config = OnlineConfig.load(SETTINGS_PATH)
-        self._temporary_session = tempfile.TemporaryDirectory(prefix="framebyframe_online_1d_")
-        self.session_dir = Path(self._temporary_session.name).resolve()
-        self._experiments: dict[str, dict[str, str]] = {}
         self.receiver_thread = None
         self.receiver = None
         self.engine_thread = None
@@ -114,10 +78,13 @@ class MainWindow(QtWidgets.QMainWindow):
         run_form = QtWidgets.QFormLayout(self.run_group)
         self.sample = QtWidgets.QLineEdit()
         run_form.addRow("Fallback title", self.sample)
-        temporary_note = QtWidgets.QLabel("Derived 1-D HDF5 data stays in temporary session storage until exported.")
-        temporary_note.setWordWrap(True)
-        temporary_note.setStyleSheet("color: #536273;")
-        run_form.addRow(temporary_note)
+        output_note = QtWidgets.QLabel(
+            "Each plan's 1-D curves are appended to Extracted/<experiment>/<detector>/*_frames_1d.h5; "
+            "the offline queue reuses them instead of integrating the raw images again."
+        )
+        output_note.setWordWrap(True)
+        output_note.setStyleSheet("color: #536273;")
+        run_form.addRow(output_note)
         form_root.addWidget(self.run_group)
 
         zmq_group = QtWidgets.QGroupBox("ZMQ source (Bluesky RunEngine SUB)")
@@ -167,17 +134,15 @@ class MainWindow(QtWidgets.QMainWindow):
 
         seq_group = QtWidgets.QGroupBox("Sequence and 1-D integration")
         seq_form = QtWidgets.QFormLayout(seq_group)
-        self.frames = self._spin(1, 100000)
-        self.frames.setToolTip("Number of repeated detector frames in one measurement. Set to 1 to keep every frame separate.")
         self.npt = self._spin(10, 100000)
         self.dataset = QtWidgets.QLineEdit()
-        self.settle = QtWidgets.QDoubleSpinBox(); self.settle.setRange(0, 30); self.settle.setDecimals(2); self.settle.setSuffix(" s")
-        self.settle.setToolTip(
-            "Wait between two file-size checks before opening the raw HDF5 read-only. "
-            "This avoids reading a detector file while it is still being written."
+        self.ready_timeout = QtWidgets.QDoubleSpinBox(); self.ready_timeout.setRange(0, 30); self.ready_timeout.setDecimals(1); self.ready_timeout.setSuffix(" s")
+        self.ready_timeout.setToolTip(
+            "Finished raw files are read immediately. If a file cannot be opened yet because the detector "
+            "is still writing it, retry for up to this long before reporting it."
         )
-        seq_form.addRow("Frames per measurement", self.frames); seq_form.addRow("q bins", self.npt)
-        seq_form.addRow("HDF5 dataset", self.dataset); seq_form.addRow("File stability wait", self.settle)
+        seq_form.addRow("q bins", self.npt)
+        seq_form.addRow("HDF5 dataset", self.dataset); seq_form.addRow("Max wait for unfinished file", self.ready_timeout)
         form_root.addWidget(seq_group)
 
         form_root.addStretch()
@@ -307,9 +272,8 @@ class MainWindow(QtWidgets.QMainWindow):
                    (self.pil_poni,c.pil300k_poni),(self.pil_mask,c.pil300k_mask),(self.eig_poni,c.eig1m_poni),(self.eig_mask,c.eig1m_mask),
                    (self.pil_monitor,c.pil300k_monitor_key),(self.eig_monitor,c.eig1m_monitor_key),(self.dataset,c.dataset_path)]
         for widget, value in mapping: widget.setText(str(value))
-        for widget, value in [(self.frames,c.num_frames),(self.npt,c.npt)]:
-            widget.setValue(value)
-        self.settle.setValue(c.settle_seconds)
+        self.npt.setValue(c.npt)
+        self.ready_timeout.setValue(c.file_ready_timeout_seconds)
 
     def _config_from_ui(self) -> OnlineConfig:
         return OnlineConfig(
@@ -321,9 +285,8 @@ class MainWindow(QtWidgets.QMainWindow):
             local_path_prefix=self.local_path_prefix.text().strip(),
             pil300k_poni=self.pil_poni.text().strip(), pil300k_mask=self.pil_mask.text().strip(),
             eig1m_poni=self.eig_poni.text().strip(), eig1m_mask=self.eig_mask.text().strip(),
-            num_frames=self.frames.value(),
             dataset_path=self.dataset.text().strip(), pil300k_monitor_key=self.pil_monitor.text().strip(), eig1m_monitor_key=self.eig_monitor.text().strip(),
-            npt=self.npt.value(), settle_seconds=self.settle.value())
+            npt=self.npt.value(), file_ready_timeout_seconds=self.ready_timeout.value())
 
     def _validate(self, c: OnlineConfig) -> None:
         if not c.sample_name: raise ValueError("Sample / task name is required")
@@ -338,14 +301,14 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "Cannot start", str(exc)); return
         self.setup_action.setChecked(False)
         self._append_log("Starting online 1-D reduction engine...")
-        self.engine_thread = QtCore.QThread(self); self.engine = OnlineReductionEngine(self.config, self.session_dir)
+        self.engine_thread = QtCore.QThread(self); self.engine = OnlineReductionEngine(self.config)
         self.engine.moveToThread(self.engine_thread); self.engine_thread.started.connect(self.engine.initialize)
         self.engine.log.connect(self._append_log); self.engine.error.connect(self._on_error); self.engine.progress.connect(self._on_progress)
         self.engine.curve_ready.connect(self.analysis_workspace.add_curve)
         self.engine.image_ready.connect(self.analysis_workspace.update_detector_image)
-        self.engine.experiment_discovered.connect(self._on_experiment_discovered)
         self.engine.plan_exported.connect(self._on_plan_exported)
         self.engine.detector_reset.connect(self.analysis_workspace.clear_detector)
+        self.engine.frame_failed.connect(self.analysis_workspace.mark_failed)
         self.engine.ready.connect(self._start_receiver); self.enqueue_file.connect(self.engine.process_file)
         self._forward_plan_started.connect(self.engine.reset_detector)
         self._forward_plan_stopped.connect(self.engine.finalize_plan)
@@ -388,8 +351,12 @@ class MainWindow(QtWidgets.QMainWindow):
     def stop(self) -> None:
         self._status_refresh_timer.stop()
         if self.receiver: self.receiver.stop()
-        if self.engine: QtCore.QMetaObject.invokeMethod(self.engine, "shutdown", QtCore.Qt.ConnectionType.QueuedConnection)
-        self._append_log("Stop requested; finalizing V6 HDF5 outputs")
+        if self.engine:
+            # Files still queued for the engine are skipped (their raw data is
+            # untouched; the offline queue integrates any file without a 1-D row).
+            self.engine.request_stop()
+            QtCore.QMetaObject.invokeMethod(self.engine, "shutdown", QtCore.Qt.ConnectionType.QueuedConnection)
+        self._append_log("Stop requested; closing the plan's 1-D files")
         self.stop_button.setEnabled(False)
         self.status_label.setText("Stopping and finalizing outputs...")
 
@@ -408,23 +375,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _on_plan_exported(self, detector: str, paths: list) -> None:
         label = "SAXS" if detector == "Pil300K" else "WAXS"
-        destinations = sorted({str(Path(p).parent) for p in paths})
-        self.status_label.setText(
-            f"{label} plan saved — {len(paths)} HDF5 file(s) exported to Extracted."
-        )
-        self._append_log(
-            f"[{label}] Plan auto-exported to Extracted:\n" + "\n".join(destinations)
-        )
-
-    def _on_experiment_discovered(self, metadata: object) -> None:
-        values = {str(key): str(value) for key, value in dict(metadata).items()}
-        self._experiments[values["experiment_uid"]] = values
-        self.status_label.setText(
-            f"Experiment detected: {values['experiment_title']} [{values['experiment_uid'][:8]}]"
-        )
-
-    def export_session_h5_to(self, destination: Path) -> Path:
-        return export_temporary_analysis_h5(self.session_dir, destination, self.config.sample_name)
+        self.status_label.setText(f"{label} plan saved — 1-D curves: {Path(paths[0]).name}")
+        self._append_log(f"[{label}] Plan 1-D curves saved:\n" + "\n".join(str(p) for p in paths))
 
     def _log_received_message(self, detector: str, path_str: str, payload: object) -> None:
         if not self.log_box.isVisible():
@@ -475,7 +427,7 @@ class MainWindow(QtWidgets.QMainWindow):
         label = self.progress_labels.get(detector)
         if label is not None:
             age = "just now" if last is not None and (time.monotonic() - last) < 5 else ""
-            suffix = f" | last: {age}" if age else f" | M{group} F{frame}"
+            suffix = f" | last: {age}" if age else ""
             label.setText(f"{display_name}: {count} received{suffix}")
 
     def _restore_window_layout(self) -> None:
@@ -510,10 +462,10 @@ class MainWindow(QtWidgets.QMainWindow):
         if self.receiver_thread is not None and self.receiver_thread.isRunning():
             self.receiver_thread.wait(2000)
         if self.engine is not None and self.engine_thread is not None and self.engine_thread.isRunning():
+            self.engine.request_stop()  # queued files return at once instead of being reduced
             QtCore.QMetaObject.invokeMethod(self.engine, "shutdown", QtCore.Qt.ConnectionType.BlockingQueuedConnection)
             self.engine_thread.quit()
             self.engine_thread.wait(5000)
-        self._temporary_session.cleanup()
         event.accept()
 
 

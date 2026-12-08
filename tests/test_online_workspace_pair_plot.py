@@ -1,0 +1,181 @@
+import os
+
+os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+
+import numpy as np
+
+from aswaxs_live.app.qt import QtCore, QtWidgets
+from aswaxs_live.tools.online_reducer.session import curve_file_label, pair_key
+from aswaxs_live.tools.online_reducer.workspace import OnlineAnalysisWorkspace
+
+
+_APP: QtWidgets.QApplication | None = None
+Q_RANGE = {"Pil300K": (0.005, 0.3), "Eig1M": (0.2, 3.0)}
+
+
+def _app() -> QtWidgets.QApplication:
+    global _APP
+    _APP = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    return _APP
+
+
+def _payload(detector: str, number: int) -> dict:
+    """Beamline naming: both detectors write the same file name in their own folder."""
+    q = np.geomspace(*Q_RANGE[detector], 40)
+    return {
+        "detector": detector,
+        "experiment_title": "P5W30",
+        "sequence_index": 1,
+        "energy_index": 1,
+        "group_index": 1,
+        "frame_index": 1,
+        "source_path": f"/data/ASWAXS/User/P5W30/{detector}/P5W30_S_0140_{number:04d}.h5",
+        "q": q,
+        "intensity": 1.0 / q,
+        "sigma": 0.01 / q,
+    }
+
+
+def _plotted(workspace: OnlineAnalysisWorkspace) -> list[str]:
+    workspace.flush_display()  # what the coalescing timer does after DISPLAY_INTERVAL_MS
+    return [line.get_label() for line in workspace.curve_axis.get_lines()]
+
+
+def _pair(number: int) -> list[str]:
+    return [f"Pil300K | P5W30_S_0140_{number:04d}.h5", f"Eig1M | P5W30_S_0140_{number:04d}.h5"]
+
+
+def test_pair_is_plotted_only_when_both_detectors_have_the_same_file() -> None:
+    _app()
+    workspace = OnlineAnalysisWorkspace()
+
+    workspace.add_curve(_payload("Pil300K", 1))
+    assert _plotted(workspace) == []  # WAXS 0001 not reduced yet
+
+    workspace.add_curve(_payload("Eig1M", 1))
+    assert _plotted(workspace) == _pair(1)
+
+    # SAXS 0002 arrives first: the 0001 pair stays on screen until WAXS 0002 is in.
+    workspace.add_curve(_payload("Pil300K", 2))
+    assert _plotted(workspace) == _pair(1)
+
+    workspace.add_curve(_payload("Eig1M", 2))
+    assert _plotted(workspace) == _pair(2)
+    assert workspace.selected_rows() == [1]  # row of exposure 0002
+    colors = [line.get_color() for line in workspace.curve_axis.get_lines()]
+    assert colors[0] != colors[1]
+
+
+def test_out_of_order_arrival_still_pairs_by_file_number() -> None:
+    _app()
+    workspace = OnlineAnalysisWorkspace()
+    workspace.add_curve(_payload("Pil300K", 1))
+    workspace.add_curve(_payload("Pil300K", 2))
+    workspace.add_curve(_payload("Eig1M", 1))
+    assert _plotted(workspace) == _pair(1)  # not SAXS 0002 with WAXS 0001
+    workspace.add_curve(_payload("Eig1M", 2))
+    assert _plotted(workspace) == _pair(2)
+
+
+def test_plan_start_clears_only_that_detectors_curves() -> None:
+    _app()
+    workspace = OnlineAnalysisWorkspace()
+    workspace.add_curve(_payload("Pil300K", 1))
+    workspace.add_curve(_payload("Eig1M", 1))
+
+    # New plan: SAXS start arrives, SAXS reduces its first file, then the WAXS start arrives.
+    workspace.clear_detector("Pil300K")
+    workspace.add_curve(_payload("Pil300K", 1))
+    workspace.clear_detector("Eig1M")
+
+    assert [r.detector for r in workspace.store.records] == ["Pil300K"]
+    assert workspace.curve_table.rowCount() == 1
+    workspace.add_curve(_payload("Eig1M", 1))
+    assert _plotted(workspace) == _pair(1)
+
+
+def test_pair_key_ignores_folder_and_detector_token() -> None:
+    assert pair_key("/d/Pil300K/X_S_0140_0001.h5") == pair_key(r"Y:\d\Eig1M\X_S_0140_0001.h5")
+    assert pair_key("/d/Pil300K_Sim_0001.h5") == pair_key("/d/Eig1M_Sim_0001.h5")
+    assert pair_key("/d/Pil300K_Sim_0001.h5") != pair_key("/d/Eig1M_Sim_0002.h5")
+
+
+def test_label_is_file_name_with_detector_prefix_only_when_missing() -> None:
+    assert curve_file_label("/data/P5W30/Pil300K/P5W30_Pil300K_00012.h5", "Pil300K") == "P5W30_Pil300K_00012.h5"
+    assert curve_file_label(r"Y:\ASWAXS\User\scan_00012.h5", "Eig1M") == "Eig1M | scan_00012.h5"
+
+
+def test_burst_of_frames_draws_only_the_newest_pair_once() -> None:
+    _app()
+    workspace = OnlineAnalysisWorkspace()
+    draws = []
+    original = workspace.plot_selected
+    workspace.plot_selected = lambda **kw: (draws.append(1), original(**kw))
+    for number in range(1, 21):  # 20 pairs arrive before the display timer fires
+        workspace.add_curve(_payload("Pil300K", number))
+        workspace.add_curve(_payload("Eig1M", number))
+    assert draws == []
+    assert workspace._display_timer.isActive()
+    assert _plotted(workspace) == _pair(20)
+    assert draws == [1]
+    assert workspace.curve_table.rowCount() == 20  # one row per exposure
+
+
+def test_detector_image_updates_in_place_when_its_tab_is_shown() -> None:
+    _app()
+    workspace = OnlineAnalysisWorkspace()
+    meta = {"source_path": "/d/Pil300K/X_S_0140_0001.h5"}
+    workspace.update_detector_image("Pil300K", np.ones((8, 6)), meta)
+    workspace.flush_display()
+    assert "Pil300K" not in workspace._image_artists  # images tab hidden: nothing drawn yet
+    workspace.tabs.setCurrentIndex(1)  # switching tab draws the pending image
+    first = workspace._image_artists["Pil300K"]
+    workspace.update_detector_image("Pil300K", np.full((8, 6), 5.0), {"source_path": "/d/Pil300K/X_S_0140_0002.h5"})
+    workspace.flush_display()
+    assert workspace._image_artists["Pil300K"] is first  # same artist, new data
+    assert float(first.get_array().max()) == float(np.log1p(5.0))
+
+
+def _cell(workspace: OnlineAnalysisWorkspace, row: int, column: int) -> str:
+    return workspace.curve_table.item(row, column).text()
+
+
+def test_table_has_one_row_per_exposure_with_waiting_and_failed_cells() -> None:
+    _app()
+    workspace = OnlineAnalysisWorkspace()
+    workspace.add_curve(_payload("Pil300K", 1))
+    workspace.add_curve(_payload("Eig1M", 1))
+    workspace.add_curve(_payload("Pil300K", 2))
+    workspace.mark_failed("Eig1M", "/data/ASWAXS/User/P5W30/Eig1M/P5W30_S_0140_0002.h5", "source file is not ready")
+
+    assert workspace.curve_table.rowCount() == 2
+    assert [_cell(workspace, 0, c) for c in range(3)] == ["P5W30_S_0140_0001.h5", "✓", "✓"]
+    assert [_cell(workspace, 1, c) for c in range(3)] == ["P5W30_S_0140_0002.h5", "✓", "failed"]
+    assert "not ready" in workspace.curve_table.item(1, 2).toolTip()
+
+    workspace.add_curve(_payload("Pil300K", 3))
+    assert _cell(workspace, 2, 2) == "waiting"
+
+
+def test_qc_buttons_use_only_their_detector_from_selected_rows() -> None:
+    _app()
+    workspace = OnlineAnalysisWorkspace()
+    for number in (1, 2, 3):
+        workspace.add_curve(_payload("Pil300K", number))
+        workspace.add_curve(_payload("Eig1M", number))
+    workspace.flush_display()
+    workspace.curve_table.clearSelection()
+    for row in (0, 2):
+        workspace.curve_table.selectionModel().select(
+            workspace.curve_table.model().index(row, 0),
+            QtCore.QItemSelectionModel.SelectionFlag.Select | QtCore.QItemSelectionModel.SelectionFlag.Rows,
+        )
+
+    saxs = [workspace.store.records[i] for i in workspace.selected_indices(("Pil300K",))]
+    assert [(r.detector, r.source_path[-8:]) for r in saxs] == [("Pil300K", "_0001.h5"), ("Pil300K", "_0003.h5")]
+    workspace.qc_buttons["Eig1M"].click()
+    assert workspace.tabs.currentIndex() == 2
+    assert workspace.selection_status.text().startswith("QC calculated from 2 ")
+
+    workspace.plot_selected()
+    assert len(workspace.curve_axis.get_lines()) == 4  # SAXS + WAXS of both rows

@@ -17,8 +17,6 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 
-import h5py
-
 from aswaxs_live.workflows.task import AsaxsPair, TaskSpec, safe_name
 from aswaxs_live.paths import PROJECT_DIR
 from aswaxs_live.reduction.stitching import (
@@ -27,7 +25,7 @@ from aswaxs_live.reduction.stitching import (
     update_live_stitched_averages,
     write_stitched_asaxs_outputs,
 )
-from aswaxs_live.reduction.analysis_h5 import _write_mapping
+from aswaxs_live.reduction.analysis_h5 import write_task_record
 from aswaxs_live.reduction.xanos_export import export_analysis_h5_to_xanos_format
 
 
@@ -315,17 +313,12 @@ def record_task_run_timing(task: TaskSpec, elapsed_seconds: float, finished_at: 
     path = task.combined_h5_path()
     if not path.is_file():
         return
-    with h5py.File(path, "a") as handle:
-        entry = handle.require_group("entry")
-        if "task" in entry:
-            del entry["task"]
-        group = entry.create_group("task")
-        group.attrs["NX_class"] = "NXcollection"
-        _write_mapping(group, _task_summary(task, elapsed_seconds, finished_at))
+    write_task_record(path, _task_summary(task, elapsed_seconds, finished_at))
 
 
 def _task_summary(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> dict[str, object]:
     return {
+        "workflow": "offline_queue",
         "task_name": task.task_name,
         "reduction_mode": task.reduction_mode,
         "detector_mode": task.detector_mode,

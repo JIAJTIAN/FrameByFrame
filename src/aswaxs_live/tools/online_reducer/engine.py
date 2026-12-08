@@ -1,37 +1,45 @@
+"""Online 1-D reduction: integrate each detector file, show it, append it, forget it.
+
+Nothing is kept on disk except one ``*_frames_1d.h5`` per plan and detector in
+``Extracted/<experiment>/<detector folder>/``: one appended row per raw file,
+written with the same integration the offline queue uses, so the offline queue
+can reuse those rows instead of integrating the raw images again
+(see :mod:`aswaxs_live.reduction.frame_curves`).
+"""
+
 from __future__ import annotations
 
-import argparse
-from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import os
 from pathlib import Path
-import shutil
 import sys
-from typing import TextIO
+import time
 
-import numpy as np
 import h5py
-from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets, Signal, Slot
+import numpy as np
+from aswaxs_live.app.qt import QtCore, Signal, Slot
 
-from aswaxs_live.reduction.analysis_h5 import file_sha256
+from aswaxs_live.reduction.analysis_h5 import write_task_record
+from aswaxs_live.reduction.frame_curves import (
+    FRAME_CURVES_SUFFIX,
+    CalibrationFingerprint,
+    FrameCurveWriter,
+    energies_match,
+    frame_curve_dir_for_raw,
+)
 
-from .checkpoints import read_checkpoint_uid, write_experiment_metadata, write_stage_checkpoint
 from .config import OnlineConfig
-from .identity import ExperimentIdentity, resolve_experiment_identity
 
 
 DEFAULT_V6_ROOT = Path(__file__).resolve().parents[4]
-ONLINE_MAX_MEASUREMENTS = 1_000_000
-
-
-def _azim_avg_filename(title: str, detector: str, scan_id: str) -> str:
-    """Build the canonical Extracted filename for an online-reduced HDF5."""
-    parts = [p for p in (title, f"S{scan_id}" if scan_id else "", detector) if p]
-    return "_".join(parts) + "_azim_avg.h5"
+ONLINE_UNIT = "q_A^-1"
+READY_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4)
 
 
 def ensure_v6_importable(v6_root: Path = DEFAULT_V6_ROOT) -> Path:
     src = v6_root.resolve() / "src"
-    engine_path = src / "aswaxs_live" / "reduction" / "live.py"
+    engine_path = src / "aswaxs_live" / "reduction" / "aswaxs_sequence.py"
     if not engine_path.is_file():
         raise FileNotFoundError(f"FrameByFrame-ASWAXS source was not found at {src}")
     if str(src) not in sys.path:
@@ -39,16 +47,84 @@ def ensure_v6_importable(v6_root: Path = DEFAULT_V6_ROOT) -> Path:
     return src
 
 
+def online_task_summary(
+    config: OnlineConfig,
+    title: str,
+    scan_id: str,
+    detectors: tuple[str, ...],
+    frames_recorded: int,
+    started_at: datetime,
+    finished_at: datetime,
+) -> dict[str, object]:
+    """Online counterpart of the offline queue's /entry/task record (same top-level layout)."""
+    return {
+        "workflow": "online_1d",
+        "task_name": title,
+        "reduction_mode": "saxs",
+        "detector_mode": "both" if len(detectors) > 1 else detectors[0].lower(),
+        "detectors": list(detectors),
+        "sequence": {
+            # Online rows are per raw file; energy/group assignment is left to the offline task.
+            "num_energies": None,
+            "num_groups": int(frames_recorded),
+            "num_frames": 1,
+        },
+        "sample_roles": {
+            "gc_group": None,
+            "air_group": None,
+            "empty_group": None,
+            "asaxs_pairs": [],
+        },
+        "thickness": {
+            "capillary_thickness": None,
+            "gc_thickness": None,
+        },
+        "calibration": {
+            "pil300k_poni": config.pil300k_poni,
+            "pil300k_mask": config.pil300k_mask,
+            "pil300k_monitor_key": config.pil300k_monitor_key,
+            "eig1m_poni": config.eig1m_poni,
+            "eig1m_mask": config.eig1m_mask,
+            "eig1m_monitor_key": config.eig1m_monitor_key,
+            "npt": int(config.npt),
+            "unit": ONLINE_UNIT,
+        },
+        "timing": {
+            "last_run_seconds": max(0.0, (finished_at - started_at).total_seconds()),
+            "last_run_finished_at": finished_at.isoformat(),
+            "scope": "online plan: per-file 1-D integration from plan start (or first frame) to plan stop",
+        },
+        "acquisition": {
+            "scan_id": scan_id,
+            "saxs_endpoint": config.saxs_endpoint,
+            "waxs_endpoint": config.waxs_endpoint,
+            "saxs_detector_name": config.saxs_detector_name,
+            "waxs_detector_name": config.waxs_detector_name,
+            "dataset_path": config.dataset_path,
+            "file_ready_timeout_seconds": float(config.file_ready_timeout_seconds),
+        },
+    }
+
+
 @dataclass
-class DetectorRuntime:
-    identity: ExperimentIdentity
+class _Calibration:
+    integrator: object
+    mask: np.ndarray
+    monitor_key: str
+    fingerprint: CalibrationFingerprint
+    energy_kev: float | None = None
+
+
+@dataclass
+class _Plan:
     detector: str
-    detector_dir: Path
-    assigner: object
-    state: object
-    event_log: TextIO
-    seen_paths: set[Path]
-    checkpoint_parameters: dict[str, object]
+    scan_id: str
+    started_at: datetime
+    writer: FrameCurveWriter | None = None
+    frames: int = 0
+    seen: set[Path] = field(default_factory=set)
+    title: str = ""
+    write_failed: bool = False
 
 
 class OnlineReductionEngine(QtCore.QObject):
@@ -56,128 +132,71 @@ class OnlineReductionEngine(QtCore.QObject):
     progress = Signal(str, int, int, int, int)
     curve_ready = Signal(object)
     image_ready = Signal(str, object, object)
-    experiment_discovered = Signal(object)
-    output_updated = Signal(str)
-    plan_exported = Signal(str, list)  # detector, list[str] of canonical paths written
+    plan_exported = Signal(str, list)  # detector, [frames_1d file]
     detector_reset = Signal(str)       # detector key — emitted when a new plan clears old frames
+    frame_failed = Signal(str, str, str)  # detector, raw path, reason
     error = Signal(str)
     ready = Signal()
     stopped = Signal()
 
-    def __init__(self, config: OnlineConfig, session_dir: Path, v6_root: Path = DEFAULT_V6_ROOT) -> None:
+    def __init__(self, config: OnlineConfig, v6_root: Path = DEFAULT_V6_ROOT) -> None:
         super().__init__()
         self.config = config
-        self.session_dir = Path(session_dir).expanduser().resolve()
         self.v6_root = v6_root
-        self._runtimes: dict[tuple[str, str], DetectorRuntime] = {}
-        self._announced_experiments: set[str] = set()
-        self._current_scan_ids: dict[str, str] = {}
+        self._plans: dict[str, _Plan] = {}
+        self._calibrations: dict[str, _Calibration] = {}
         self._active = False
-        self._reducer = None
         self._core = None
 
     @Slot()
     def initialize(self) -> None:
         try:
             ensure_v6_importable(self.v6_root)
-            from aswaxs_live.reduction import live as reducer
+            from aswaxs_live.reduction import aswaxs_sequence
 
-            self._reducer = reducer
-            self._core = reducer.load_reduction_core()
-            self.session_dir.mkdir(parents=True, exist_ok=True)
+            self._core = aswaxs_sequence
             self._active = True
             self.log.emit("FrameByFrame online 1-D reduction engine is ready")
             self.ready.emit()
         except Exception as exc:
-            self.error.emit(f"Could not initialize V6 engine: {exc}")
+            self.error.emit(f"Could not initialize reduction engine: {exc}")
 
-    def _make_runtime(self, identity: ExperimentIdentity, detector: str) -> DetectorRuntime:
-        reducer = self._reducer
-        experiment_dir = self.session_dir / identity.storage_name
-        scan_id = self._current_scan_ids.get(detector, "")
-        plan_subdir = f"S{scan_id}" if scan_id else "current"
-        detector_dir = experiment_dir / plan_subdir / detector
-        detector_dir.mkdir(parents=True, exist_ok=True)
-        args = self._runtime_args(detector, detector_dir, identity.safe_title)
-        analysis_path = reducer.prepare_output_records_for_run(args, detector_dir)
-        event_path = detector_dir / "live_events.jsonl"
-        event_log = event_path.open("a" if args.resume and event_path.exists() else "w", encoding="utf-8")
-        assigner = reducer.SequenceAssigner(
-            ONLINE_MAX_MEASUREMENTS,
-            self.config.num_frames,
-            1,
-        )
-        expected_counts = defaultdict(lambda: self.config.num_frames)
-        # Online acquisition is open-ended. This sentinel prevents the shared
-        # batch state from treating an arbitrary measurement as a finished
-        # energy block; every completed measurement is persisted separately.
-        expected_groups = {1: {ONLINE_MAX_MEASUREMENTS + 1}}
-        state = reducer.LivePipelineState(
-            args=args,
-            output_dir=detector_dir,
-            event_log=event_log,
-            core=self._core,
-            expected_frame_counts=expected_counts,
-            expected_energy_groups=expected_groups,
-            monitor_key=args.monitor_key,
-            detector=detector,
-        )
-        state.geometry_metadata.update(identity.metadata())
-        state.image_callback = lambda item, image, name=detector, experiment=identity: self._emit_image_preview(
-            name, item, image, experiment
-        )
-        # Restore V6's pending curves, completed averages, and sequence position.
-        # Advancing the counter alone would lose unfinished group state.
-        resume_items = reducer.compatible_resume_items_or_quarantine(analysis_path, self._core, args)
-        seen: set[Path] = set()
-        if resume_items:
-            seen = reducer.restore_state_from_analysis_h5(state)
-            max_sequence = max(item.sequence_index for item in resume_items)
-            assigner.advance_to_sequence_index(max_sequence + 1)
-            self.log.emit(f"{detector}: restored {len(seen)} frame(s); next sequence is {max_sequence + 1}")
-        checkpoint_parameters = {
-            "detector": detector,
-            "poni_file": str(args.poni),
-            "poni_file_hash": file_sha256(args.poni),
-            "mask_file": str(args.mask),
-            "mask_file_hash": file_sha256(args.mask),
-            "dataset_path": str(args.dataset_path),
-            "monitor_key": str(args.monitor_key),
-            "npt": int(args.npt),
-            "unit": str(args.unit),
-            "expected_frames_per_group": int(self.config.num_frames),
-            "sequence_mode": "open-ended measurements; energy read from raw HDF5 metadata",
-        }
-        return DetectorRuntime(identity, detector, detector_dir, assigner, state, event_log, set(seen), checkpoint_parameters)
+    def request_stop(self) -> None:
+        """Thread-safe: skip files still queued for the engine thread."""
+        self._active = False
 
-    def _runtime_args(self, detector: str, output_dir: Path, sample_name: str) -> argparse.Namespace:
-        cfg = self.config
-        poni = cfg.pil300k_poni if detector == "Pil300K" else cfg.eig1m_poni
-        mask = cfg.pil300k_mask if detector == "Pil300K" else cfg.eig1m_mask
-        monitor = cfg.pil300k_monitor_key if detector == "Pil300K" else cfg.eig1m_monitor_key
-        parser = self._reducer.build_parser()
-        args = parser.parse_args([
-            "--watch-dir", str(output_dir),
-            "--sample-name", f"{sample_name}_{detector}",
-            "--output-dir", str(output_dir),
-            "--analysis-h5", str(output_dir / f"{sample_name}_{detector}_analysis.h5"),
-            "--analysis-mode", "saxs",  # dual-detector correction happens after stitching
-            "--poni", poni,
-            "--mask", mask,
-            "--detector", detector,
-            "--monitor-key", monitor,
-            "--dataset-path", cfg.dataset_path,
-            "--num-energies", "1",
-            "--num-groups", str(ONLINE_MAX_MEASUREMENTS),
-            "--num-frames", str(cfg.num_frames),
-            "--npt", str(cfg.npt),
-            "--quiet",
-        ])
-        args.resume = True
-        args.write_text_output = False
-        args.export_xanos = False
-        args.analysis_write_interval_groups = 1
-        return args
+    def _calibration(self, detector: str) -> _Calibration:
+        calibration = self._calibrations.get(detector)
+        if calibration is None:
+            cfg = self.config
+            poni = cfg.pil300k_poni if detector == "Pil300K" else cfg.eig1m_poni
+            mask = cfg.pil300k_mask if detector == "Pil300K" else cfg.eig1m_mask
+            monitor = cfg.pil300k_monitor_key if detector == "Pil300K" else cfg.eig1m_monitor_key
+            poni_path = str(Path(poni).expanduser().resolve())
+            mask_path = Path(mask).expanduser().resolve()
+            calibration = _Calibration(
+                integrator=self._core.load_poni(poni_path),
+                mask=self._core._load_mask(mask_path),
+                monitor_key=monitor,
+                fingerprint=CalibrationFingerprint.from_files(
+                    poni_path, mask_path, cfg.npt, ONLINE_UNIT, monitor, cfg.dataset_path
+                ),
+            )
+            self._calibrations[detector] = calibration
+        return calibration
+
+    def _wait_until_readable(self, path: Path) -> None:
+        """Read at once; wait and retry only while the detector is still writing the file."""
+        deadline = time.monotonic() + max(0.0, float(self.config.file_ready_timeout_seconds))
+        delays = iter(READY_RETRY_DELAYS)
+        while True:
+            reason = _readable_reason(path, self.config.dataset_path)
+            if reason is None:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise RuntimeError(f"source file is not ready ({reason}): {path}")
+            time.sleep(min(next(delays, READY_RETRY_DELAYS[-1]), remaining))
 
     @Slot(str, str, object)
     def process_file(self, detector: str, path_text: str, _payload: object = None) -> None:
@@ -185,268 +204,186 @@ class OnlineReductionEngine(QtCore.QObject):
             return
         try:
             path = Path(path_text).expanduser().resolve()
-            payload = dict(_payload) if isinstance(_payload, dict) else {}
-            identity = resolve_experiment_identity(
-                path,
-                payload,
-                detector=detector,
-                fallback_title=self.config.sample_name,
-            )
-            runtime_key = (identity.experiment_uid, detector)
-            runtime = self._runtimes.get(runtime_key)
-            if runtime is None:
-                runtime = self._make_runtime(identity, detector)
-                self._runtimes[runtime_key] = runtime
-                if identity.experiment_uid not in self._announced_experiments:
-                    self._announced_experiments.add(identity.experiment_uid)
-                    self.experiment_discovered.emit(
-                        {**identity.metadata(), "storage_name": identity.storage_name, "safe_title": identity.safe_title}
-                    )
-                self.log.emit(
-                    f"Experiment {identity.title} [{identity.experiment_uid[:8]}]: opened {detector} checkpoint"
-                )
-            if path in runtime.seen_paths:
-                self.log.emit(f"{detector}: duplicate ignored: {path.name}")
+            plan = self._plans.get(detector)
+            if plan is None:
+                plan = self._plans[detector] = _Plan(detector, "", datetime.now(timezone.utc))
+            if path in plan.seen:
                 return
-            ready, reason = self._reducer.file_is_ready(path, self.config.dataset_path, self.config.settle_seconds)
-            if not ready:
-                raise RuntimeError(f"source file is not ready ({reason}): {path}")
-            position = runtime.assigner.next_position()
-            item = self._core.ManifestItem(
-                sequence_index=position.sequence_index,
-                energy_index=position.energy_index,
-                group_index=position.group_index,
-                frame_index=position.frame_index,
-                path=path,
+            calibration = self._calibration(detector)
+            self._wait_until_readable(path)
+            raw_energy_kev, image, monitor_value, _ = self._core.read_frame_inputs(
+                path, self.config.dataset_path, calibration.monitor_key
             )
-            self.log.emit(
-                f"{detector}: E{position.energy_index:03d} G{position.group_index:03d} "
-                f"F{position.frame_index:03d} <- {path.name}"
+            if monitor_value is None:
+                raise KeyError(f"monitor {calibration.monitor_key} not found in {path.name}")
+            if monitor_value == 0:
+                raise ValueError(f"monitor {calibration.monitor_key} is zero in {path.name}")
+            # Hold the energy through readback jitter, as the offline stabilizer does;
+            # changing the wavelength rebuilds pyFAI's lookup tables (~100 ms).
+            if raw_energy_kev is not None and not energies_match(raw_energy_kev, calibration.energy_kev):
+                calibration.integrator.wavelength = self._core.energy_kev_to_wavelength_m(raw_energy_kev)
+                calibration.energy_kev = raw_energy_kev
+            integration_energy = calibration.energy_kev if raw_energy_kev is not None else None
+            q, intensity, sigma = self._core.integrate_image_with_counting_error(
+                calibration.integrator, image, calibration.mask, self.config.npt, ONLINE_UNIT
             )
-            curves = runtime.state.process_item(item)
-            runtime.seen_paths.add(path)
-            for curve in curves:
-                self.curve_ready.emit(self._curve_payload(detector, curve, identity))
-            self.progress.emit(
-                detector,
-                position.sequence_index,
-                position.energy_index,
-                position.group_index,
-                position.frame_index,
+            plan.seen.add(path)
+            plan.frames += 1
+            self._record(plan, calibration, path, raw_energy_kev, integration_energy, monitor_value, q, intensity, sigma, image.shape)
+            self._emit_image_preview(detector, image, path, plan)
+            self.curve_ready.emit(
+                {
+                    "detector": detector,
+                    "sequence_index": plan.frames,
+                    "energy_index": 1,
+                    "group_index": plan.frames,
+                    "frame_index": 1,
+                    "energy_kev": np.nan if raw_energy_kev is None else float(raw_energy_kev),
+                    "monitor_value": float(monitor_value),
+                    "source_path": str(path),
+                    "experiment_title": plan.title,
+                    "q": np.asarray(q, dtype=np.float32),
+                    "intensity": np.asarray(intensity / monitor_value, dtype=np.float32),
+                    "sigma": np.asarray(sigma / abs(monitor_value), dtype=np.float32),
+                }
             )
-            self._write_detector_checkpoints(runtime)
-            self.output_updated.emit(str(runtime.state.analysis_path))
-            self._update_stitching(identity)
-        except StopIteration:
-            self.error.emit(f"{detector}: configured sequence is complete; message ignored")
+            self.progress.emit(detector, plan.frames, 1, plan.frames, 1)
         except Exception as exc:
             self.error.emit(f"{detector}: reduction failed: {exc}")
+            self.frame_failed.emit(detector, str(path_text), str(exc))
 
-    def _emit_image_preview(
-        self, detector: str, item: object, image: np.ndarray, identity: ExperimentIdentity
+    def _record(
+        self,
+        plan: _Plan,
+        calibration: _Calibration,
+        path: Path,
+        raw_energy_kev: float | None,
+        energy_kev: float | None,
+        monitor_value: float,
+        q: np.ndarray,
+        intensity: np.ndarray,
+        sigma: np.ndarray,
+        image_shape: tuple[int, ...],
     ) -> None:
+        if plan.write_failed:
+            return
+        try:
+            if plan.writer is None:
+                plan.title = path.parent.parent.name
+                plan.writer = FrameCurveWriter(
+                    _unique_plan_path(path, plan.scan_id),
+                    calibration.fingerprint,
+                    {
+                        "detector": plan.detector,
+                        "scan_id": plan.scan_id,
+                        "experiment": plan.title,
+                        "poni_file": self.config.pil300k_poni if plan.detector == "Pil300K" else self.config.eig1m_poni,
+                        "mask_file": self.config.pil300k_mask if plan.detector == "Pil300K" else self.config.eig1m_mask,
+                        "started_at": plan.started_at.isoformat(),
+                    },
+                )
+                self.log.emit(f"{plan.detector}: recording 1-D curves to {plan.writer.path}")
+            plan.writer.append(
+                source_path=path,
+                source_size=os.stat(path).st_size,
+                raw_energy_kev=raw_energy_kev,
+                energy_kev=energy_kev,
+                monitor_value=monitor_value,
+                q=q,
+                intensity=intensity,
+                sigma=sigma,
+                image_shape=image_shape,
+            )
+        except Exception as exc:
+            plan.write_failed = True
+            self.error.emit(f"{plan.detector}: cannot record 1-D curves, display continues without saving: {exc}")
+
+    def _emit_image_preview(self, detector: str, image: np.ndarray, path: Path, plan: _Plan) -> None:
         values = np.asarray(image)
         row_step = max(1, int(np.ceil(values.shape[0] / 700)))
         column_step = max(1, int(np.ceil(values.shape[1] / 700)))
         preview = np.asarray(values[::row_step, ::column_step], dtype=np.float32)
         metadata = {
-            "sequence_index": int(item.sequence_index),
-            "energy_index": int(item.energy_index),
-            "group_index": int(item.group_index),
-            "frame_index": int(item.frame_index),
-            "experiment_title": identity.title,
-            "experiment_uid": identity.experiment_uid,
+            "sequence_index": plan.frames,
+            "energy_index": 1,
+            "group_index": plan.frames,
+            "frame_index": 1,
+            "source_path": str(path),
+            "experiment_title": plan.title,
         }
         self.image_ready.emit(detector, preview, metadata)
 
-    @staticmethod
-    def _curve_payload(
-        detector: str, curve: object, identity: ExperimentIdentity
-    ) -> dict[str, object]:
-        item = curve.item
-        return {
-            "detector": detector,
-            "sequence_index": int(item.sequence_index),
-            "energy_index": int(item.energy_index),
-            "group_index": int(item.group_index),
-            "frame_index": int(item.frame_index),
-            "energy_kev": np.nan if curve.energy_kev is None else float(curve.energy_kev),
-            "monitor_value": float(curve.monitor_value),
-            "source_path": str(item.path),
-            "experiment_title": identity.title,
-            "experiment_uid": identity.experiment_uid,
-            "q": np.asarray(curve.q, dtype=np.float32),
-            "intensity": np.asarray(curve.normalized_intensity, dtype=np.float32),
-            "sigma": np.asarray(curve.normalized_error, dtype=np.float32),
-        }
-
-    def _write_detector_checkpoints(self, runtime: DetectorRuntime, *, final: bool = False) -> None:
-        analysis_path = runtime.state.analysis_path
-        write_experiment_metadata(analysis_path, runtime.identity)
-        written_frames = len(runtime.state.items)
-        expected_frames = written_frames if final else 0
-        integration_uid = write_stage_checkpoint(
-            analysis_path,
-            "detector_integration",
-            identity=runtime.identity,
-            status="complete" if final else "partial",
-            output_group_path="/entry/realtime/process_01_reduction/frames",
-            expected_items=expected_frames,
-            written_items=written_frames,
-            parameters=runtime.checkpoint_parameters,
-        )
-        written_groups = len(runtime.state.completed_averages)
-        pending_groups = sum(bool(curves) for curves in runtime.state.pending_group_curves.values())
-        expected_groups = written_groups + pending_groups if final else 0
-        averaging_complete = final and pending_groups == 0
-        write_stage_checkpoint(
-            analysis_path,
-            "group_averaging",
-            identity=runtime.identity,
-            status="complete" if averaging_complete else "partial",
-            output_group_path="/entry/process_01_reduction/data",
-            expected_items=expected_groups,
-            written_items=written_groups,
-            parameters={
-                "outlier_zmax": float(runtime.state.runtime_args.outlier_zmax),
-                "expected_frames_per_group": int(self.config.num_frames),
-                "averaging_method": "monitor-normalized mean after total-intensity outlier rejection",
-            },
-            input_checkpoint_ids=[integration_uid],
-            validation_message=(
-                "All received measurements contain the configured frame count."
-                if averaging_complete
-                else f"{pending_groups} measurement(s) do not yet contain {self.config.num_frames} frames."
-            ),
-        )
-
-    def _update_stitching(self, identity: ExperimentIdentity, *, final: bool = False) -> None:
-        from aswaxs_live.reduction.stitching import update_live_stitched_averages
-
-        if any((identity.experiment_uid, detector) not in self._runtimes for detector in ("Pil300K", "Eig1M")):
-            return
-        root = self.session_dir / identity.storage_name
-        combined = root / f"{identity.safe_title}_analysis.h5"
-        pil_dir = self._runtimes[(identity.experiment_uid, "Pil300K")].detector_dir
-        eig_dir = self._runtimes[(identity.experiment_uid, "Eig1M")].detector_dir
-        updated = update_live_stitched_averages(
-            pil_dir,
-            eig_dir,
-            combined_h5_path=combined,
-            sample_names=[identity.safe_title],
-        )
-        if updated is None and (not final or not combined.exists()):
-            return
-        write_experiment_metadata(combined, identity)
-        with h5py.File(combined, "r") as handle:
-            curves = handle.get("/entry/stitched_averages/curves")
-            written_rows = len(curves) if isinstance(curves, h5py.Group) else 0
-        detector_group_counts = [
-            len(self._runtimes[(identity.experiment_uid, detector)].state.completed_averages)
-            for detector in ("Pil300K", "Eig1M")
-        ]
-        expected_rows = min(detector_group_counts) if final else 0
-        source_ids = [
-            read_checkpoint_uid(self._runtimes[(identity.experiment_uid, detector)].state.analysis_path, "group_averaging")
-            for detector in ("Pil300K", "Eig1M")
-        ]
-        write_stage_checkpoint(
-            combined,
-            "detector_stitching",
-            identity=identity,
-            status="complete" if final and written_rows == expected_rows else "partial",
-            output_group_path="/entry/stitched_averages/curves",
-            expected_items=expected_rows,
-            written_items=written_rows,
-            parameters={
-                "detectors": ["Pil300K", "Eig1M"],
-                "scaling": "robust detector overlap scale or nearest-edge estimate without synthetic q points",
-            },
-            input_checkpoint_ids=[value for value in source_ids if value],
-        )
-        self.log.emit(f"{identity.title}: updated stitched 1-D detector averages -> {combined.name}")
-        self.output_updated.emit(str(combined))
+    def _close_plan(self, detector: str) -> Path | None:
+        """Write the plan's task record once and drop it from memory."""
+        plan = self._plans.pop(detector, None)
+        if plan is None or plan.writer is None or plan.write_failed:
+            return None
+        try:
+            write_task_record(
+                plan.writer.path,
+                online_task_summary(
+                    self.config,
+                    plan.title,
+                    plan.scan_id,
+                    (detector,),
+                    plan.writer.rows,
+                    plan.started_at,
+                    datetime.now(timezone.utc),
+                ),
+            )
+        except Exception as exc:
+            self.error.emit(f"{detector}: could not write task record: {exc}")
+        return plan.writer.path
 
     @Slot(str, str)
     def reset_detector(self, detector: str, scan_id: str = "") -> None:
-        """Drop all runtimes for *detector* and record the new scan_id.
-
-        Called when the Bluesky ZMQ stream emits a ``start`` document so that
-        each plan begins with a clean frame list in its own session subdirectory.
-        """
-        self._current_scan_ids[detector] = scan_id
-        stale = [key for key in self._runtimes if key[1] == detector]
-        for key in stale:
-            runtime = self._runtimes.pop(key)
-            try:
-                runtime.state.write_analysis_h5(force=True)
-            except Exception:
-                pass
-            runtime.event_log.close()
-        if stale:
-            self.log.emit(f"{detector}: new plan S{scan_id} — previous frame list cleared")
+        """New Bluesky plan (``start`` document): close the previous plan's file and start fresh."""
+        self._close_plan(detector)
+        self._plans[detector] = _Plan(detector, str(scan_id or ""), datetime.now(timezone.utc))
+        self.log.emit(f"{detector}: new plan S{scan_id}")
         self.detector_reset.emit(detector)
 
     @Slot(str, str)
     def finalize_plan(self, detector: str, scan_id: str = "") -> None:
-        """Flush all open runtimes for *detector*, write final checkpoints, and
-        copy the analysis HDF5 files to each experiment's canonical Extracted folder.
-
-        Called automatically when the Bluesky ZMQ stream emits a ``stop`` document.
-        By the time this slot fires (via a queued Qt connection) all prior
-        ``process_file`` calls from the same stream will have completed.
-        """
-        written: list[str] = []
-        identities_to_stitch: dict[str, ExperimentIdentity] = {}
-        for (exp_uid, det), runtime in list(self._runtimes.items()):
-            if det != detector:
-                continue
-            try:
-                runtime.state.write_analysis_h5(force=True)
-                self._write_detector_checkpoints(runtime, final=True)
-                src = runtime.state.analysis_path
-                dst_dir = runtime.identity.canonical_output_root / detector
-                dst_dir.mkdir(parents=True, exist_ok=True)
-                dst_name = _azim_avg_filename(runtime.identity.safe_title, detector, scan_id)
-                dst = dst_dir / dst_name
-                shutil.copy2(src, dst)
-                written.append(str(dst))
-                self.log.emit(
-                    f"{detector}: plan complete — exported to {dst}"
-                )
-                identities_to_stitch[exp_uid] = runtime.identity
-            except Exception as exc:
-                self.error.emit(f"{detector}: auto-export failed: {exc}")
-
-        for identity in identities_to_stitch.values():
-            try:
-                # Update the in-session combined file for live display only.
-                # It is intentionally NOT exported to Extracted so the offline
-                # pipeline performs its own authoritative stitch after proper
-                # frame averaging.
-                self._update_stitching(identity, final=True)
-            except Exception as exc:
-                self.error.emit(f"{identity.title}: stitching update failed: {exc}")
-
-        if written:
-            self.plan_exported.emit(detector, written)
+        """Bluesky ``stop`` document: finish the plan's 1-D file."""
+        path = self._close_plan(detector)
+        if path is not None:
+            self.log.emit(f"{detector}: plan complete — 1-D curves in {path}")
+            self.plan_exported.emit(detector, [str(path)])
 
     @Slot()
     def shutdown(self) -> None:
         self._active = False
-        identities = {runtime.identity.experiment_uid: runtime.identity for runtime in self._runtimes.values()}
-        for runtime in self._runtimes.values():
-            try:
-                runtime.state.write_analysis_h5(force=True)
-                self._write_detector_checkpoints(runtime, final=True)
-            except Exception as exc:
-                self.error.emit(f"{runtime.detector}: final HDF5 write failed: {exc}")
-        for identity in identities.values():
-            try:
-                self._update_stitching(identity, final=True)
-            except Exception as exc:
-                self.error.emit(f"{identity.title}: final stitching checkpoint failed: {exc}")
-        for runtime in self._runtimes.values():
-            runtime.event_log.close()
-        self._runtimes.clear()
+        for detector in list(self._plans):
+            self._close_plan(detector)
+        self._calibrations.clear()
         self.stopped.emit()
+
+
+def _readable_reason(path: Path, dataset_path: str) -> str | None:
+    """None when the raw file opens read-only with a non-empty image dataset."""
+    if not path.is_file():
+        return "missing"
+    try:
+        with h5py.File(path, "r") as handle:
+            dataset = handle.get(dataset_path)
+            if dataset is None:
+                return f"missing dataset {dataset_path}"
+            if dataset.size == 0:
+                return f"empty dataset {dataset_path}"
+    except OSError as exc:
+        return f"hdf5 not readable yet: {exc}"
+    return None
+
+
+def _unique_plan_path(first_raw: Path, scan_id: str) -> Path:
+    directory = frame_curve_dir_for_raw(first_raw)
+    experiment = first_raw.parent.parent.name
+    plan = f"S{scan_id}" if scan_id else datetime.now().strftime("%Y%m%d_%H%M%S")
+    stem = f"{experiment}_{plan}_{first_raw.parent.name}"
+    candidate = directory / f"{stem}{FRAME_CURVES_SUFFIX}"
+    number = 2
+    while candidate.exists():
+        candidate = directory / f"{stem}_{number:03d}{FRAME_CURVES_SUFFIX}"
+        number += 1
+    return candidate

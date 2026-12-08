@@ -18,12 +18,12 @@ class OnlineConfig:
     pil300k_mask: str = ""
     eig1m_poni: str = ""
     eig1m_mask: str = ""
-    num_frames: int = 1
     dataset_path: str = "entry/data/data"
     pil300k_monitor_key: str = "SPDS"
     eig1m_monitor_key: str = "WPDS"
     npt: int = 1000
-    settle_seconds: float = 0.2
+    # Longest wait for a raw file the detector is still writing; finished files are read at once.
+    file_ready_timeout_seconds: float = 2.0
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)

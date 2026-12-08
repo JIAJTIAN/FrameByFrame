@@ -1,10 +1,32 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import PureWindowsPath
+import re
 
 import numpy as np
 
 from aswaxs_live.reduction.frame_qc import FrameSeries
+
+
+def curve_file_label(source_path: str, detector: str) -> str:
+    """Raw file name, prefixed with the detector only when the name lacks it."""
+    name = PureWindowsPath(source_path).name or detector
+    return name if detector.lower() in name.lower() else f"{detector} | {name}"
+
+
+_DETECTOR_TOKENS = re.compile(r"pil300k|eig1m|saxs|waxs", re.IGNORECASE)
+
+
+def pair_key(source_path: str) -> str:
+    """Key shared by the SAXS and WAXS files of one exposure.
+
+    Beamline files from both detectors carry the same name in different
+    detector folders (``.../Pil300K/X_S_0140_0001.h5`` and
+    ``.../Eig1M/X_S_0140_0001.h5``); names that embed the detector
+    (``Pil300K_Sim_0001.h5``) match once the detector token is removed.
+    """
+    return _DETECTOR_TOKENS.sub("", PureWindowsPath(source_path).name).lower()
 
 
 @dataclass(frozen=True)
@@ -26,10 +48,7 @@ class OnlineCurveRecord:
     @property
     def label(self) -> str:
         energy = f" | {self.energy_kev:.4f} keV" if np.isfinite(self.energy_kev) else ""
-        return (
-            f"{self.experiment_title} | {self.detector} | "
-            f"M{self.group_index:04d} F{self.frame_index:03d}{energy}"
-        )
+        return f"{curve_file_label(self.source_path, self.detector)}{energy}"
 
 
 class OnlineCurveStore:
@@ -64,6 +83,22 @@ class OnlineCurveStore:
         )
         self.records.append(record)
         return record
+
+    def clear_detector(self, detector: str) -> None:
+        """Drop one detector's records; the other detector's curves stay."""
+        self.records = [record for record in self.records if record.detector != detector]
+        for key in [key for key in self._q_grids if key[0] == detector]:
+            del self._q_grids[key]
+
+    def partner_index(self, index: int) -> int | None:
+        """Newest record from the other detector with the same file key, if reduced yet."""
+        record = self.records[index]
+        key = pair_key(record.source_path)
+        for other in range(len(self.records) - 1, -1, -1):
+            candidate = self.records[other]
+            if candidate.detector != record.detector and pair_key(candidate.source_path) == key:
+                return other
+        return None
 
     def _shared_q(self, detector: str, energy_index: int, q: np.ndarray) -> np.ndarray:
         key = (detector, energy_index, q.size)
