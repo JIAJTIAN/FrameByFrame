@@ -1618,8 +1618,14 @@ def _write_sequence_analysis_h5(
     detector: str,
     summary_path: Path,
     geometry_metadata: Mapping[str, object] | None = None,
+    *,
+    mark_done: bool = True,
 ) -> None:
-    """Mirror the sequence reduction products into the structured analysis HDF5."""
+    """Mirror the sequence reduction products into the structured analysis HDF5.
+
+    ``mark_done`` writes the reduction stage-done marker; live snapshots of partial
+    data pass False so an unfinished reduction is never marked complete.
+    """
     raw_paths = [item.path for item in items]
     data_reference_metadata = {
         "data_detector_path": args.dataset_path,
@@ -1683,7 +1689,8 @@ def _write_sequence_analysis_h5(
         frame_filter_log=frame_log,
     )
     write_frame_stability_results(analysis_path, reduction_process_path, detector, averages)
-    _mark_reduction_done(Path(analysis_path), items, args, monitor_key)
+    if mark_done:
+        _mark_reduction_done(Path(analysis_path), items, args, monitor_key)
 
     if not final_outputs:
         return

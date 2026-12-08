@@ -226,7 +226,60 @@ def test_reducer_record_matches_queue_inputs(tmp_path):
         num_energies=1,
         num_groups=1,
         num_frames=2,
-        outlier_zmax=3.5,
+        outlier_zmax=build_parser().get_default("outlier_zmax"),
         delta_energy_percent=build_parser().get_default("delta_energy_percent"),
     )
     assert got == expected
+
+
+def _run_write_sequence(tmp_path, monkeypatch, **kwargs):
+    """Call the real _write_sequence_analysis_h5 with heavy collaborators stubbed.
+
+    Stubbed: create_analysis_h5_from_data (makes an empty file), write_reduction_to_analysis_h5
+    (creates the reduction group) and write_frame_stability_results (no-op).
+    """
+    from aswaxs_live.reduction import aswaxs_sequence as seq
+
+    def fake_create(raw_paths, analysis_path, **kw):
+        with h5py.File(analysis_path, "w") as f:
+            f.create_group("entry/data_reference")
+
+    def fake_write_reduction(analysis_path, *a, **kw):
+        with h5py.File(analysis_path, "a") as f:
+            f.create_group(REDUCTION_GROUP)
+        return REDUCTION_GROUP
+
+    monkeypatch.setattr(seq, "create_analysis_h5_from_data", fake_create)
+    monkeypatch.setattr(seq, "write_reduction_to_analysis_h5", fake_write_reduction)
+    monkeypatch.setattr(seq, "write_frame_stability_results", lambda *a, **kw: None)
+
+    raw = tmp_path / "raw.h5"
+    raw.write_bytes(b"raw")
+    poni = tmp_path / "cal.poni"
+    poni.write_text("poni")
+    mask = tmp_path / "mask.npy"
+    mask.write_bytes(b"mask")
+    manifest = tmp_path / "manifest.csv"
+    manifest.write_text("")
+    args = seq.build_parser().parse_args(
+        ["--manifest", str(manifest), "--poni", str(poni), "--mask", str(mask),
+         "--num-energies", "1", "--num-groups", "1", "--num-frames", "1"]
+    )
+    analysis = tmp_path / "analysis.h5"
+    seq._write_sequence_analysis_h5(
+        analysis, manifest, [seq.ManifestItem(0, 0, 0, 0, raw)], [], [], args, "SPDS", "PIL300K",
+        tmp_path / "summary.csv", **kwargs,
+    )
+    return analysis
+
+
+def test_write_sequence_marks_done_by_default(tmp_path, monkeypatch):
+    analysis = _run_write_sequence(tmp_path, monkeypatch)
+    assert stage_state(analysis, REDUCTION_GROUP) == StageState.DONE
+    assert read_input_record(analysis, REDUCTION_GROUP) is not None
+
+
+def test_write_sequence_mark_done_false_leaves_unmarked(tmp_path, monkeypatch):
+    analysis = _run_write_sequence(tmp_path, monkeypatch, mark_done=False)
+    assert read_input_record(analysis, REDUCTION_GROUP) is None
+    assert stage_state(analysis, REDUCTION_GROUP) == StageState.NOT_DONE

@@ -1475,6 +1475,7 @@ class LivePipelineState:
                     detector=self.detector,
                     summary_path=summary_path,
                     geometry_metadata=self.geometry_metadata,
+                    mark_done=False,
                 )
             )
             if getattr(self.args, "export_xanos", True):
@@ -1497,6 +1498,7 @@ class LivePipelineState:
                     detector=self.detector,
                     summary_path=summary_path,
                     geometry_metadata=self.geometry_metadata,
+                    mark_done=False,
                 )
             )
         self.analysis_dirty = False
