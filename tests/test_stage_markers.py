@@ -131,3 +131,55 @@ def test_record_differences_messages(tmp_path):
 
 def test_record_sha256_ignores_key_order():
     assert record_sha256({"a": 1, "b": [1, 2]}) == record_sha256({"b": [1, 2], "a": 1})
+
+
+def _raw_file(tmp_path):
+    path = tmp_path / "raw" / "scan.h5"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(path, "w") as f:
+        f.create_dataset("entry/data/data", data=[[1.0, 2.0], [3.0, 4.0]])
+    return path
+
+
+def test_rewriting_a_stage_replaces_the_group(tmp_path):
+    from aswaxs_live.reduction.analysis_h5 import write_process_group
+
+    out = tmp_path / "analysis.h5"
+    with h5py.File(out, "w") as f:
+        f.create_group("entry")
+    for value in (1.0, 2.0):
+        name = write_process_group(
+            out, "background_subtraction", "background_subtraction",
+            {}, {}, {"x": value},
+        )
+        assert name == "/entry/process_02_background_subtraction"
+    with h5py.File(out, "r") as f:
+        assert list(f["entry"]) == ["process_02_background_subtraction"]
+        assert f["entry/process_02_background_subtraction/data/x"][()] == 2.0
+
+
+def test_rewriting_a_stage_removes_old_versioned_siblings(tmp_path):
+    from aswaxs_live.reduction.analysis_h5 import write_process_group
+
+    out = _make(tmp_path / "a.h5", "entry/process_02_background_subtraction",
+                "entry/process_02_background_subtraction_v002")
+    write_process_group(out, "background_subtraction", "background_subtraction", {}, {}, {})
+    with h5py.File(out, "r") as f:
+        assert list(f["entry"]) == ["process_02_background_subtraction"]
+
+
+def test_new_analysis_file_is_current_format(tmp_path):
+    from aswaxs_live.reduction.analysis_h5 import create_analysis_h5_from_data
+
+    out = tmp_path / "analysis.h5"
+    create_analysis_h5_from_data([_raw_file(tmp_path)], out)
+    assert analysis_file_state(out) == FileState.CURRENT
+
+
+def test_existing_older_file_is_not_upgraded_by_data_reference_refresh(tmp_path):
+    from aswaxs_live.reduction.analysis_h5 import create_analysis_h5_from_data
+
+    out = _make(tmp_path / "analysis.h5", "entry")
+    assert analysis_file_state(out) == FileState.OLDER
+    create_analysis_h5_from_data([_raw_file(tmp_path)], out, overwrite=False)
+    assert analysis_file_state(out) == FileState.OLDER

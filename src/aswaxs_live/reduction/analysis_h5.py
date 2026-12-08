@@ -104,6 +104,8 @@ def create_analysis_h5_from_data(
 
     mode = "w" if overwrite or not analysis_path.exists() else "a"
     with h5py.File(analysis_path, mode) as handle:
+        if mode == "w":
+            handle.attrs["analysis_format_version"] = ANALYSIS_FORMAT_VERSION
         entry = handle.require_group("entry")
         data_ref = _replace_group(entry, "data_reference")
         metadata = _data_reference_defaults(raw_paths, data_reference_metadata)
@@ -141,12 +143,16 @@ def write_process_group(
     input_paths: Mapping[str, Any] | None = None,
     output_path: str | None = None,
 ) -> str:
-    """Write one versioned NXprocess group without overwriting previous runs."""
+    """Write one NXprocess group per stage, replacing any earlier run of that stage."""
     analysis_path = Path(analysis_h5_path).expanduser().resolve()
     with h5py.File(analysis_path, "a") as handle:
         entry = handle.require_group("entry")
         base_name = PROCESS_GROUPS.get(process_stage, process_name)
-        group_name = _next_versioned_name(entry, base_name)
+        group_name = base_name
+        for stale in [n for n in entry if n.startswith(f"{base_name}_v")]:
+            del entry[stale]
+        if base_name in entry:
+            del entry[base_name]
         process_group = entry.create_group(group_name)
         process_group.attrs["NX_class"] = "NXprocess"
 
@@ -617,15 +623,6 @@ def _replace_group(parent: h5py.Group, name: str) -> h5py.Group:
     if name in parent:
         del parent[name]
     return parent.create_group(name)
-
-
-def _next_versioned_name(parent: h5py.Group, base_name: str) -> str:
-    if base_name not in parent:
-        return base_name
-    version = 2
-    while f"{base_name}_v{version:03d}" in parent:
-        version += 1
-    return f"{base_name}_v{version:03d}"
 
 
 def latest_versioned_name(parent: h5py.Group, base_name: str) -> str | None:
