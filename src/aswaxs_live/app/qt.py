@@ -16,6 +16,40 @@ import sys
 os.environ["QT_API"] = "pyside6"
 
 
+def _plugin_dir_candidates(package_dir: Path) -> list[Path]:
+    """Known PySide6 plugin layouts, most common first.
+
+    Windows wheels ship ``PySide6/plugins``; Linux and macOS wheels ship
+    ``PySide6/Qt/plugins``.
+    """
+    return [package_dir / "plugins", package_dir / "Qt" / "plugins"]
+
+
+def _qt_reported_plugin_dir() -> Path | None:
+    """Ask Qt itself (covers conda and other non-wheel layouts)."""
+    try:
+        from PySide6.QtCore import QLibraryInfo
+    except ImportError:
+        return None
+    try:
+        location = QLibraryInfo.path(QLibraryInfo.LibraryPath.PluginsPath)
+    except AttributeError:  # very old PySide6
+        location = QLibraryInfo.location(QLibraryInfo.PluginsPath)
+    return Path(location) if location else None
+
+
+def find_pyside6_plugin_dir(package_dir: Path, qt_reported: Path | None = None) -> Path:
+    """Return the first plugin directory that contains ``platforms``."""
+    candidates = _plugin_dir_candidates(package_dir)
+    if qt_reported is not None:
+        candidates.append(qt_reported)
+    for candidate in candidates:
+        if (candidate / "platforms").is_dir():
+            return candidate.resolve()
+    tried = "\n  ".join(str(candidate / "platforms") for candidate in candidates)
+    raise RuntimeError(f"PySide6 platform plugins were not found. Looked in:\n  {tried}")
+
+
 def _configure_pyside6_plugins() -> tuple[Path, Path]:
     """Pin Qt's plugin lookup to this interpreter's PySide6 installation."""
     spec = importlib.util.find_spec("PySide6")
@@ -23,10 +57,11 @@ def _configure_pyside6_plugins() -> tuple[Path, Path]:
     if not locations:
         raise RuntimeError("PySide6 is not installed in the active Python environment.")
     package_dir = Path(next(iter(locations))).resolve()
-    plugin_dir = package_dir / "plugins"
+    try:
+        plugin_dir = find_pyside6_plugin_dir(package_dir)
+    except RuntimeError:
+        plugin_dir = find_pyside6_plugin_dir(package_dir, _qt_reported_plugin_dir())
     platform_dir = plugin_dir / "platforms"
-    if not platform_dir.is_dir():
-        raise RuntimeError(f"PySide6 platform plugins were not found at: {platform_dir}")
     os.environ["QT_PLUGIN_PATH"] = str(plugin_dir)
     os.environ["QT_QPA_PLATFORM_PLUGIN_PATH"] = str(platform_dir)
     return plugin_dir, platform_dir

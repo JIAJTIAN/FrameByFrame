@@ -35,6 +35,42 @@ def test_pyside6_platform_plugin_path_is_explicit_and_valid() -> None:
         assert (PYSIDE6_PLATFORM_PLUGIN_PATH / "qwindows.dll").is_file()
 
 
+def test_plugin_dir_found_in_windows_wheel_layout(tmp_path: Path) -> None:
+    from aswaxs_live.app.qt import find_pyside6_plugin_dir
+
+    (tmp_path / "plugins" / "platforms").mkdir(parents=True)
+    assert find_pyside6_plugin_dir(tmp_path) == (tmp_path / "plugins").resolve()
+
+
+def test_plugin_dir_found_in_linux_mac_wheel_layout(tmp_path: Path) -> None:
+    from aswaxs_live.app.qt import find_pyside6_plugin_dir
+
+    (tmp_path / "Qt" / "plugins" / "platforms").mkdir(parents=True)
+    assert find_pyside6_plugin_dir(tmp_path) == (tmp_path / "Qt" / "plugins").resolve()
+
+
+def test_plugin_dir_falls_back_to_qt_reported_location(tmp_path: Path) -> None:
+    from aswaxs_live.app.qt import find_pyside6_plugin_dir
+
+    package_dir = tmp_path / "PySide6"
+    package_dir.mkdir()
+    conda_plugins = tmp_path / "Library" / "lib" / "qt6" / "plugins"
+    (conda_plugins / "platforms").mkdir(parents=True)
+    assert find_pyside6_plugin_dir(package_dir, conda_plugins) == conda_plugins.resolve()
+
+
+def test_missing_plugin_dir_error_lists_every_location_tried(tmp_path: Path) -> None:
+    import pytest
+
+    from aswaxs_live.app.qt import find_pyside6_plugin_dir
+
+    with pytest.raises(RuntimeError) as error:
+        find_pyside6_plugin_dir(tmp_path)
+    message = str(error.value)
+    assert str(tmp_path / "plugins" / "platforms") in message
+    assert str(tmp_path / "Qt" / "plugins" / "platforms") in message
+
+
 def test_qt_boundary_rejects_preloaded_pyqt5() -> None:
     environment = os.environ.copy()
     environment["PYTHONPATH"] = os.pathsep.join(
