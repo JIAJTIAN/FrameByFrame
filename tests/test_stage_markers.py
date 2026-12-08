@@ -282,4 +282,5 @@ def test_write_sequence_marks_done_by_default(tmp_path, monkeypatch):
 def test_write_sequence_mark_done_false_leaves_unmarked(tmp_path, monkeypatch):
     analysis = _run_write_sequence(tmp_path, monkeypatch, mark_done=False)
     assert read_input_record(analysis, REDUCTION_GROUP) is None
-    assert stage_state(analysis, REDUCTION_GROUP) == StageState.NOT_DONE
+    # The stub file carries no format version, so it reads as a legacy file: never DONE.
+    assert stage_state(analysis, REDUCTION_GROUP) != StageState.DONE
