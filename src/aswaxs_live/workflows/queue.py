@@ -31,6 +31,7 @@ from aswaxs_live.reduction.stage_markers import (
     corrections_input_record,
     mark_stage_done,
     read_input_record,
+    read_stage_parameter,
     record_differences,
     reduction_input_record,
     stage_state,
@@ -44,7 +45,7 @@ from aswaxs_live.reduction.stitching import (
     update_live_stitched_averages,
     write_stitched_asaxs_outputs,
 )
-from aswaxs_live.reduction.analysis_h5 import write_task_record
+from aswaxs_live.reduction.analysis_h5 import create_empty_analysis_h5, write_task_record
 from aswaxs_live.reduction.xanos_export import XANOS_FOLDER_NAME, export_analysis_h5_to_xanos_format
 
 
@@ -53,6 +54,8 @@ GC_Q_RANGE = (0.03, 0.20)
 GC_REFERENCE = "NIST_SRM3600_builtin"
 OLDER_FILE_NOTE = "older analysis file: stages kept, inputs not recorded"
 _KEPT_STATES = (StageState.DONE, StageState.DONE_UNKNOWN_INPUTS)
+_DETECTORS = ("Pil300K", "Eig1M")
+_ALL_CORRECTIONS_GROUPS = (BACKGROUND_GROUP, GC_GROUP, ASAXS_OUTPUTS_GROUP)
 REDUCED_FRAME_RE = re.compile(r"(?:\[(?P<label>[^\]]+)\]\s*)?Reduced frame\s+(?P<done>\d+)/(?P<total>\d+)")
 
 
@@ -320,7 +323,9 @@ def run_task(
     stage's input record and today's task settings becomes a warning. Only
     ``redo=True`` deletes the task's outputs first and rebuilds from raw.
     Only files that are not HDF5 at all are rebuilt; an HDF5 file that cannot be
-    opened stops the task (``AnalysisFileError``) with nothing deleted.
+    opened stops the task (``AnalysisFileError``) with nothing deleted. A finished
+    combined file made with another detector set, or with ASAXS corrections for a
+    SAXS-only task, is kept untouched with a warning and the task stops there.
     """
     should_stop = should_stop or (lambda: False)
     progress = progress or (lambda _fraction, _label: None)
@@ -334,6 +339,16 @@ def run_task(
         _prepare_restart_outputs(task, log)
 
     to_reduce, blocked = _plan_detector_reductions(task, warnings)
+    combined = task.combined_h5_path()
+    layout_differences = combined_layout_differences(task)
+    if layout_differences:
+        warnings.extend(layout_differences)
+        log(
+            f"{task.task_name}: {combined.name} kept as it is; detector reductions, "
+            "combined stages and the XAnoS export skipped"
+        )
+        progress(1.0, "Skipped: combined file made with other settings")
+        return warnings.items
     if to_reduce:
         label = " + ".join(to_reduce)
         progress(0.05, f"Reducing {label}")
@@ -349,7 +364,6 @@ def run_task(
         progress(1.0, "Skipped: newer analysis file")
         return warnings.items
 
-    combined = task.combined_h5_path()
     if analysis_file_state(combined) is FileState.NEWER:
         warnings.add(_newer_file_warning("combined"))
         log(f"{task.task_name}: combined stages skipped; {combined} was written by newer FrameByFrame")
@@ -488,6 +502,69 @@ def _reduction_differences(task: TaskSpec, detector: str, stored: Mapping | None
     return lines + _differences_except(label, stored, current, list(_CALIBRATION_HASH_KEYS))
 
 
+def _layout_warning(made_with: str, task_says: str) -> str:
+    return f"combined: file was made with {made_with}, task says {task_says}; redo analysis to apply"
+
+
+def combined_layout_differences(task: TaskSpec) -> list[str]:
+    """Warnings when the finished combined file was made with another detector set, or
+    with ASAXS corrections while the task is SAXS-only; such a file is kept untouched.
+
+    Empty when there is no finished combined result to protect (missing, not HDF5,
+    newer, or only stages the task can add, e.g. corrections for a SAXS-only file).
+    """
+    combined = task.combined_h5_path()
+    if analysis_file_state(combined) not in (FileState.CURRENT, FileState.OLDER):
+        return []
+    lines: list[str] = []
+    made_with = _combined_detectors(task, combined)
+    if made_with is not None and made_with != task.detector_label:
+        lines.append(_layout_warning(made_with, task.detector_label))
+    if not task.is_asaxs_mode() and any(stage_state(combined, group) in _KEPT_STATES for group in _ALL_CORRECTIONS_GROUPS):
+        lines.append(_layout_warning("ASAXS corrections", "SAXS-only"))
+    return lines
+
+
+def _combined_detectors(task: TaskSpec, combined: Path) -> str | None:
+    """The detector set of the combined file's finished result, or None when it holds none."""
+    if stage_state(combined, STITCHING_GROUP) in _KEPT_STATES:
+        return " + ".join(_DETECTORS)
+    if stage_state(combined, REDUCTION_GROUP) not in _KEPT_STATES:
+        return None
+    detector = _combined_single_detector(task, combined)
+    if detector is None:  # not recorded: it can only be said to differ from a two-detector task
+        return "one detector" if len(task.active_detectors()) > 1 else None
+    return detector
+
+
+def _combined_single_detector(task: TaskSpec, combined: Path) -> str | None:
+    """The detector a one-detector combined file was copied from.
+
+    The reducer records its detector in the reduction parameters; files without it
+    are matched to the detector analysis file whose reduction record they carry.
+    """
+    recorded = read_stage_parameter(combined, REDUCTION_GROUP, "detector")
+    if recorded in _DETECTORS:
+        return recorded
+    stored = read_input_record(combined, REDUCTION_GROUP)
+    if stored is None:
+        return None
+    matches = [
+        detector
+        for detector in _DETECTORS
+        if read_input_record(task.detector_analysis_h5_path(detector), REDUCTION_GROUP) == stored
+    ]
+    return matches[0] if len(matches) == 1 else None
+
+
+def _remove_partial_file(path: Path) -> None:
+    """Remove a file this run created and could not finish (it reads unfinished if this fails)."""
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        pass
+
+
 def _ensure_stitched_combined(
     task: TaskSpec,
     rerun_detectors: Sequence[str],
@@ -524,14 +601,22 @@ def _ensure_stitched_combined(
     log(f"{task.task_name}: stitching detector outputs")
     if combined.exists():
         combined.unlink()
-    result = update_live_stitched_averages(
-        task.detector_output_dir("Pil300K"),
-        task.detector_output_dir("Eig1M"),
-        combined_h5_path=combined,
-        overlap_q_max=DEFAULT_OVERLAP_Q_MAX,
-        sample_names=[task.task_name],
-    )
+    # The fresh file carries the format version before any stitched data, so a stitch
+    # that stops halfway reads "stitching not done", never an older file's kept stage.
+    create_empty_analysis_h5(combined)
+    try:
+        result = update_live_stitched_averages(
+            task.detector_output_dir("Pil300K"),
+            task.detector_output_dir("Eig1M"),
+            combined_h5_path=combined,
+            overlap_q_max=DEFAULT_OVERLAP_Q_MAX,
+            sample_names=[task.task_name],
+        )
+    except BaseException:
+        _remove_partial_file(combined)
+        raise
     if result is None:
+        _remove_partial_file(combined)
         raise RuntimeError("No stitched output was produced.")
     mark_stage_done(combined, STITCHING_GROUP, "stitching", current)
     return True
@@ -548,7 +633,8 @@ def _ensure_single_detector_combined(
     combined = task.combined_h5_path()
     state = stage_state(combined, REDUCTION_GROUP)
     if state in _KEPT_STATES:
-        log(f"{task.task_name}: combined {detector} reduction kept ({combined.name}); stitching skipped")
+        made_from = _combined_single_detector(task, combined) or detector
+        log(f"{task.task_name}: combined {made_from} reduction kept ({combined.name}); stitching skipped")
         warnings.note_kept(combined, "combined")
         changed = detector in rerun_detectors
         stored_unreadable = False
@@ -558,7 +644,7 @@ def _ensure_single_detector_combined(
             stored_unreadable = stored is None
             changed = changed or (stored is not None and detector_record is not None and stored != detector_record)
         if changed:
-            warnings.add(f"combined: {detector} reduction changed since the combined copy; redo analysis to apply")
+            warnings.add(f"combined: {made_from} reduction changed since the combined copy; redo analysis to apply")
         if stored_unreadable:
             warnings.add(_stored_inputs_unreadable("combined"))
         return False
@@ -607,8 +693,8 @@ def _ensure_corrections(task: TaskSpec, warnings: _TaskWarnings, log: Callable[[
         log(f"{task.task_name}: writing final ASAXS and XAnos outputs")
         if not write_stitched_asaxs_outputs(combined, _stitched_asaxs_settings(task)):
             raise RuntimeError("Stitched ASAXS output was not written.")
-    for group in groups:
-        mark_stage_done(combined, group, "corrections", current)
+    for group in groups:  # one history line for the stage, written with its last marker
+        mark_stage_done(combined, group, "corrections", current, history=group == groups[-1])
     return True
 
 
@@ -646,6 +732,8 @@ def record_task_run_timing(task: TaskSpec, elapsed_seconds: float, finished_at: 
     """Store the task description and latest full-task wall time in /entry/task."""
     path = task.combined_h5_path()
     if not path.is_file() or analysis_file_state(path) in (FileState.NEWER, FileState.UNREADABLE):
+        return
+    if combined_layout_differences(task):  # made with other settings: kept untouched until a redo
         return
     write_task_record(path, _task_summary(task, elapsed_seconds, finished_at))
 

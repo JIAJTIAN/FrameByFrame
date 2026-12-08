@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import shutil
 from pathlib import Path
 
 import re
@@ -16,9 +17,12 @@ from aswaxs_live.reduction.stage_markers import (
     ASAXS_OUTPUTS_GROUP,
     BACKGROUND_GROUP,
     GC_GROUP,
+    HISTORY_DATASET,
     REDUCTION_GROUP,
     STITCHING_GROUP,
+    FileState,
     StageState,
+    analysis_file_state,
     mark_stage_done,
     stage_state,
 )
@@ -112,7 +116,7 @@ def _write_detector_file(task: TaskSpec, detector: str) -> None:
             "n_accepted_frames": EXPECTED,
             "n_rejected_frames": 0,
         },
-        {"integration_method": "pyFAI.integrate1d"},
+        {"integration_method": "pyFAI.integrate1d", "detector": detector},  # the real reducer records its detector
     )
     mark_stage_done(path, REDUCTION_GROUP, "reduction", detector_reduction_record(task, detector))
 
@@ -596,6 +600,177 @@ def test_one_detector_rerun_warns_combined_copy(tmp_path, calls):
 
     assert calls.reducers == [("Eig1M",)] and calls.single_corrections == 0
     assert warnings == ["combined: Eig1M reduction changed since the combined copy; redo analysis to apply"]
+
+
+# ---- a crash while stitching never looks finished ----
+
+def _failing_stitch(seen: dict, failure: str, leftover: Path):
+    """Write part of the stitched result, note how the file reads at that moment, then fail."""
+
+    def fake(*_args, **kwargs):
+        combined = Path(kwargs["combined_h5_path"])
+        with h5py.File(combined, "a") as handle:
+            handle.require_group("entry/stitched_averages/curves/demo_curve_001")
+        seen["file"] = analysis_file_state(combined)
+        seen["stitching"] = stage_state(combined, STITCHING_GROUP)
+        shutil.copy2(combined, leftover)  # what a killed process would leave behind
+        if failure == "raise":
+            raise RuntimeError("simulated crash mid-stitch")
+        return None
+
+    return fake
+
+
+@pytest.mark.parametrize("failure", ["raise", "none"])
+def test_failed_stitching_leaves_no_file_that_reads_finished(tmp_path, calls, monkeypatch, failure):
+    task = _make_task(tmp_path)
+    combined = task.combined_h5_path()
+    seen: dict = {}
+    spy = queue.update_live_stitched_averages
+    monkeypatch.setattr(queue, "update_live_stitched_averages", _failing_stitch(seen, failure, tmp_path / "leftover.h5"))
+    expected_error = "simulated crash mid-stitch" if failure == "raise" else "No stitched output was produced"
+
+    with pytest.raises(RuntimeError, match=expected_error):
+        run_task(task, lambda _m: None)
+
+    # Halfway through stitching the file already reads as a current file with stitching unfinished.
+    assert seen == {"file": FileState.CURRENT, "stitching": StageState.NOT_DONE}
+    assert not combined.exists()  # the half-written file this run created is removed
+    monkeypatch.setattr(queue, "update_live_stitched_averages", spy)
+    calls.__init__()
+
+    assert run_task(task, lambda _m: None) == []
+
+    assert calls.reducers == [] and calls.stitch == 1 and calls.corrections == 1
+    assert stage_state(combined, STITCHING_GROUP) is StageState.DONE
+
+
+def test_file_left_by_a_killed_stitching_run_is_stitched_again(tmp_path, calls, monkeypatch):
+    task = _make_task(tmp_path)
+    combined = task.combined_h5_path()
+    leftover = tmp_path / "leftover.h5"
+    spy = queue.update_live_stitched_averages
+    monkeypatch.setattr(queue, "update_live_stitched_averages", _failing_stitch({}, "raise", leftover))
+    with pytest.raises(RuntimeError):
+        run_task(task, lambda _m: None)
+    shutil.copy2(leftover, combined)  # the process died before it could clean up
+    monkeypatch.setattr(queue, "update_live_stitched_averages", spy)
+    calls.__init__()
+
+    warnings = run_task(task, lambda _m: None)
+
+    assert warnings == []  # no "older analysis file" note: the leftover is not an older file
+    assert calls.stitch == 1 and calls.corrections == 1
+    assert stage_state(combined, STITCHING_GROUP) is StageState.DONE
+
+
+# ---- a combined file made with another detector set or reduction mode is kept ----
+
+def _assert_combined_kept(task: TaskSpec, calls: Calls, before: bytes, warnings: list[str], expected: list[str]) -> None:
+    record_task_run_timing(task, 1.0, "2026-12-08T00:00:00+00:00")
+    assert warnings == expected
+    assert task.combined_h5_path().read_bytes() == before
+    assert calls.reducers == [] and calls.stitch == 0
+    assert calls.corrections == 0 and calls.single_corrections == 0 and calls.export == 0
+
+
+def _layout_warning(old: str, new: str) -> str:
+    return f"combined: file was made with {old}, task says {new}; redo analysis to apply"
+
+
+@pytest.mark.parametrize(
+    ("old_mode", "new_mode", "old_label", "new_label"),
+    [
+        ("both", "pil300k", "Pil300K + Eig1M", "Pil300K"),
+        ("pil300k", "both", "Pil300K", "Pil300K + Eig1M"),
+        ("pil300k", "eig1m", "Pil300K", "Eig1M"),
+    ],
+)
+def test_changed_detector_mode_keeps_the_combined_file(tmp_path, calls, old_mode, new_mode, old_label, new_label):
+    task = _make_task(tmp_path, detector_mode=old_mode)
+    _first_run(task, calls)
+    before = task.combined_h5_path().read_bytes()
+    task.detector_mode = new_mode
+    messages: list[str] = []
+
+    warnings = run_task(task, messages.append)
+
+    expected = _layout_warning(old_label, new_label)
+    _assert_combined_kept(task, calls, before, warnings, [expected])
+    assert f"demo: warning: {expected}" in messages
+
+
+@pytest.mark.parametrize("detector_mode", ["both", "pil300k"])
+def test_asaxs_file_is_kept_when_task_becomes_saxs_only(tmp_path, calls, detector_mode):
+    task = _make_task(tmp_path, detector_mode=detector_mode)
+    _first_run(task, calls)
+    before = task.combined_h5_path().read_bytes()
+    task.reduction_mode = "saxs"
+
+    warnings = run_task(task, lambda _m: None)
+
+    _assert_combined_kept(task, calls, before, warnings, [_layout_warning("ASAXS corrections", "SAXS-only")])
+
+
+def test_detector_and_mode_change_are_both_reported(tmp_path, calls):
+    task = _make_task(tmp_path)
+    _first_run(task, calls)
+    before = task.combined_h5_path().read_bytes()
+    task.detector_mode = "eig1m"
+    task.reduction_mode = "saxs"
+
+    warnings = run_task(task, lambda _m: None)
+
+    _assert_combined_kept(
+        task,
+        calls,
+        before,
+        warnings,
+        [_layout_warning("Pil300K + Eig1M", "Eig1M"), _layout_warning("ASAXS corrections", "SAXS-only")],
+    )
+
+
+def test_combined_detector_found_from_detector_file_when_parameters_lack_it(tmp_path, calls):
+    task = _make_task(tmp_path, detector_mode="pil300k")
+    _first_run(task, calls)
+    combined = task.combined_h5_path()
+    with h5py.File(combined, "a") as handle:
+        del handle[f"{REDUCTION_GROUP}/parameters/detector"]
+    before = combined.read_bytes()
+    task.detector_mode = "eig1m"
+
+    warnings = run_task(task, lambda _m: None)
+
+    _assert_combined_kept(task, calls, before, warnings, [_layout_warning("Pil300K", "Eig1M")])
+
+
+@pytest.mark.parametrize("detector_mode", ["both", "pil300k"])
+def test_saxs_only_file_gets_corrections_when_task_becomes_asaxs(tmp_path, calls, detector_mode):
+    task = _make_task(tmp_path, detector_mode=detector_mode, reduction_mode="saxs")
+    _first_run(task, calls)
+    combined = task.combined_h5_path()
+    upstream = STITCHING_GROUP if detector_mode == "both" else REDUCTION_GROUP
+    with h5py.File(combined, "r") as handle:
+        upstream_record = handle[upstream].attrs["input_record"]
+    task.reduction_mode = "asaxs"
+
+    assert run_task(task, lambda _m: None) == []
+
+    assert calls.reducers == [] and calls.stitch == 0
+    assert calls.corrections + calls.single_corrections == 1
+    assert stage_state(combined, ASAXS_OUTPUTS_GROUP) is StageState.DONE
+    with h5py.File(combined, "r") as handle:
+        assert handle[upstream].attrs["input_record"] == upstream_record
+
+
+def test_corrections_add_one_history_line(tmp_path, calls):
+    task = _make_task(tmp_path)
+    assert run_task(task, lambda _m: None) == []
+
+    with h5py.File(task.combined_h5_path(), "r") as handle:
+        history = [line.decode() if isinstance(line, bytes) else line for line in handle[HISTORY_DATASET][()]]
+
+    assert [line.split(" | ")[1] for line in history] == ["stitching", "corrections"]
 
 
 # ---- dashboard: Redo Analysis, continue by default, warning count ----

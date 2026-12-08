@@ -118,6 +118,16 @@ def create_analysis_h5_from_data(
     return analysis_path
 
 
+def create_empty_analysis_h5(analysis_h5_path: str | Path) -> Path:
+    """Create a new, empty analysis file that carries the format version from the start,
+    so a write that stops halfway leaves unfinished (unmarked) stages, never an older file."""
+    analysis_path = Path(analysis_h5_path)
+    analysis_path.parent.mkdir(parents=True, exist_ok=True)
+    with h5py.File(analysis_path, "w") as handle:
+        handle.attrs["analysis_format_version"] = ANALYSIS_FORMAT_VERSION
+    return analysis_path
+
+
 def create_analysis_h5_from_raw(
     raw_h5_path: str | Path | list[str | Path] | tuple[str | Path, ...],
     analysis_h5_path: str | Path,
