@@ -9,15 +9,25 @@ from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets, Signal, Slot
 from aswaxs_live.app.qt_runtime import suppress_glx_warning
 from aswaxs_live.app.theme import apply_tool_theme, fit_window_to_available_screen
 
+from aswaxs_live.paths import legacy_settings_file, settings_file
+
 from .config import OnlineConfig
-from .engine import DEFAULT_V6_ROOT, OnlineReductionEngine, ensure_v6_importable
+from .engine import OnlineReductionEngine, ensure_v6_importable
 from .workspace import OnlineAnalysisWorkspace
 from .zmq_receiver import ZmqReceiver
 
 
-APP_ROOT = Path(__file__).resolve().parents[4]
-SETTINGS_PATH = APP_ROOT / "online_reducer_settings.json"
+SETTINGS_NAME = "online_reducer_settings.json"
+# Per-user, so it works from a pip install (site-packages is not a settings folder).
+SETTINGS_PATH = settings_file(SETTINGS_NAME)
 WINDOW_SETTINGS_GROUP = "online_reducer_window"
+
+
+def load_online_settings(path: Path | None = None, legacy: Path | None = None) -> OnlineConfig:
+    """Saved settings; falls back once to the pre-6.2.1 file in the clone root."""
+    path = path or SETTINGS_PATH
+    legacy = legacy or legacy_settings_file(SETTINGS_NAME)
+    return OnlineConfig.load(path if path.is_file() or not legacy.is_file() else legacy)
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -30,7 +40,7 @@ class MainWindow(QtWidgets.QMainWindow):
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self.setWindowTitle("FrameByFrame Online 1-D Reducer")
-        self.config = OnlineConfig.load(SETTINGS_PATH)
+        self.config = load_online_settings()
         self.receiver_thread = None
         self.receiver = None
         self.engine_thread = None

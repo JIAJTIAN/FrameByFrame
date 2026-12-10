@@ -11,6 +11,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import importlib.util
 import os
 from pathlib import Path
 import sys
@@ -32,16 +33,30 @@ from aswaxs_live.reduction.frame_curves import (
 from .config import OnlineConfig
 
 
+# Root of a source checkout (only meaningful when running from a clone).
 DEFAULT_V6_ROOT = Path(__file__).resolve().parents[4]
 ONLINE_UNIT = "q_A^-1"
 READY_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4)
+_REDUCTION_MODULE = "aswaxs_live.reduction.aswaxs_sequence"
 
 
-def ensure_v6_importable(v6_root: Path = DEFAULT_V6_ROOT) -> Path:
-    src = v6_root.resolve() / "src"
-    engine_path = src / "aswaxs_live" / "reduction" / "aswaxs_sequence.py"
-    if not engine_path.is_file():
-        raise FileNotFoundError(f"FrameByFrame-ASWAXS source was not found at {src}")
+def ensure_v6_importable(v6_root: Path | None = None) -> Path:
+    """Make sure the offline integration code can be imported; return the folder holding ``aswaxs_live``.
+
+    The online reducer lives inside the same package as that code, so it is
+    normally importable already, from a clone or from a pip install. Only when
+    it is not (an unusual sys.path) is *v6_root*/src (default: the clone root)
+    added to sys.path.
+    """
+    spec = importlib.util.find_spec(_REDUCTION_MODULE)
+    if spec is not None and spec.origin:
+        return Path(spec.origin).resolve().parents[2]
+    src = (v6_root or DEFAULT_V6_ROOT).resolve() / "src"
+    if not (src / "aswaxs_live" / "reduction" / "aswaxs_sequence.py").is_file():
+        raise FileNotFoundError(
+            f"The FrameByFrame reduction code ({_REDUCTION_MODULE}) could not be imported "
+            f"and was not found under {src}. Reinstall FrameByFrame."
+        )
     if str(src) not in sys.path:
         sys.path.insert(0, str(src))
     return src
@@ -139,7 +154,7 @@ class OnlineReductionEngine(QtCore.QObject):
     ready = Signal()
     stopped = Signal()
 
-    def __init__(self, config: OnlineConfig, v6_root: Path = DEFAULT_V6_ROOT) -> None:
+    def __init__(self, config: OnlineConfig, v6_root: Path | None = None) -> None:
         super().__init__()
         self.config = config
         self.v6_root = v6_root

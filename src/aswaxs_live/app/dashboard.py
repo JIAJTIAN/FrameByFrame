@@ -38,7 +38,7 @@ from aswaxs_live.tools.linkers.sample_position import SamplePositionBridgeError,
 from aswaxs_live.tools.linkers.xanos import XAnoSLinkerError as XAnoSBridgeError, open_xanos_components_window
 from aswaxs_live.tools.linkers.xmodfit import XModFitLinkerError, launch_xmodfit
 from aswaxs_live.app.setup_dialog import ExternalToolsSetupDialog, load_external_tool_paths
-from aswaxs_live.paths import PROJECT_DIR
+from aswaxs_live.paths import PROJECT_DIR, legacy_settings_file, settings_file
 from aswaxs_live.reduction.stage_markers import AnalysisFileError
 from aswaxs_live.workflows.queue import (
     DEFAULT_QUEUE_PATH,
@@ -81,7 +81,10 @@ except ImportError:
     _SVG_WIDGETS_OK = False
 
 
-BUILDER_SETTINGS_PATH = PROJECT_DIR / "aswaxs_v6_builder_settings.json"
+BUILDER_SETTINGS_NAME = "aswaxs_v6_builder_settings.json"
+# Per-user, so it works from a pip install; the pre-6.2.1 file in the clone root is read once.
+BUILDER_SETTINGS_PATH = settings_file(BUILDER_SETTINGS_NAME)
+LEGACY_BUILDER_SETTINGS_PATH = legacy_settings_file(BUILDER_SETTINGS_NAME)
 DETECTOR_PROGRESS_RE = re.compile(r"\b(Pil300K|Eig1M)\s+(\d+)/(\d+)\b")
 FRAME_STABILITY_HELP_PATH = PROJECT_DIR / "docs" / "frame_stability_qc.md"
 MONITOR_NAME_HINTS = ("pds", "pd", "i0", "ion", "monitor", "current", "diode", "counter", "ic")
@@ -2092,15 +2095,19 @@ class DashboardWindow(QtWidgets.QMainWindow):
     def save_builder_settings(self) -> None:
         if self._loading_builder_settings:
             return
+        BUILDER_SETTINGS_PATH.parent.mkdir(parents=True, exist_ok=True)
         tmp = BUILDER_SETTINGS_PATH.with_suffix(".tmp")
         tmp.write_text(json.dumps(self.builder_settings_payload(), indent=2), encoding="utf-8")
         tmp.replace(BUILDER_SETTINGS_PATH)
 
     def load_builder_settings(self) -> None:
-        if not BUILDER_SETTINGS_PATH.exists():
-            return
+        path = BUILDER_SETTINGS_PATH
+        if not path.exists():
+            path = LEGACY_BUILDER_SETTINGS_PATH
+            if not path.exists():
+                return
         try:
-            payload = json.loads(BUILDER_SETTINGS_PATH.read_text(encoding="utf-8"))
+            payload = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             self.log(f"Could not load builder settings: {exc}")
             return
