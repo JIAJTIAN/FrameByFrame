@@ -746,6 +746,7 @@ def _stitched_asaxs_settings(task: TaskSpec) -> StitchedAsaxsSettings:
         fluorescence_reference="latest",
         fluorescence_q_range=(0.8, 1.0),
         asaxs_pairs=tuple(pair.cli_value() for pair in task.asaxs_pairs),
+        energy_offset_ev=float(task.energy_offset_ev or 0.0),
     )
 
 
@@ -794,6 +795,12 @@ def _task_summary(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> d
         "energy": {
             "source": "Mono_Energy metadata of each raw frame",
             "energy_offset_ev": float(task.energy_offset_ev or 0.0),
+            # Pairs with their own total offset (applied to the sample and its solvent/Air/GC/Empty).
+            "sample_energy_offsets_ev": {
+                pair.output_name: float(pair.energy_offset_ev)
+                for pair in task.asaxs_pairs
+                if pair.energy_offset_ev is not None
+            },
         },
         "calibration": {
             "pil300k_poni": task.pil300k_poni,
@@ -914,6 +921,7 @@ def _write_single_detector_asaxs_outputs(task: TaskSpec, detector: str) -> None:
         fluorescence_reference="latest",
         fluorescence_q_range=(0.8, 1.0),
         asaxs_pair=[pair.cli_value() for pair in task.asaxs_pairs],
+        energy_offset_ev=float(task.energy_offset_ev or 0.0),
         asaxs_extraction_plan=None,
         asaxs_output_name="sample",
         write_text_output=False,

@@ -30,9 +30,15 @@ class AsaxsPair:
     output_name: str
     sample_group: int
     solvent_group: int
+    # Total energy offset (eV, added to Mono_Energy) for this sample and the Air/GC/Empty/solvent
+    # curves it is corrected with. None = use the task's Energy offset.
+    energy_offset_ev: float | None = None
 
     def cli_value(self) -> str:
-        return f"{self.output_name}:{self.sample_group}:{self.solvent_group}"
+        base = f"{self.output_name}:{self.sample_group}:{self.solvent_group}"
+        if self.energy_offset_ev is None:
+            return base
+        return f"{base}:{float(self.energy_offset_ev)!r}"
 
 
 @dataclass

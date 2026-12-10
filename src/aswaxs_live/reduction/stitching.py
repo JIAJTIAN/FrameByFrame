@@ -54,6 +54,8 @@ class StitchedAsaxsSettings:
     fluorescence_reference: str
     fluorescence_q_range: tuple[float, float]
     asaxs_pairs: tuple[str, ...] = ()
+    # Task offset already applied when the detector curves were integrated; per-pair offsets add to it.
+    energy_offset_ev: float = 0.0
 
 
 def find_analysis_h5(output_dir: Path) -> Path | None:
@@ -140,6 +142,7 @@ def write_stitched_asaxs_outputs(combined_h5_path: Path, settings: StitchedAsaxs
         fluorescence_reference=settings.fluorescence_reference,
         fluorescence_q_range=list(settings.fluorescence_q_range),
         asaxs_pair=list(settings.asaxs_pairs),
+        energy_offset_ev=float(settings.energy_offset_ev or 0.0),
         asaxs_extraction_plan=None,
         asaxs_output_name="sample",
         write_text_output=False,

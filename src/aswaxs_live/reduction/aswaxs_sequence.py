@@ -20,7 +20,7 @@ import shutil
 import tempfile
 import time
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import h5py
@@ -162,6 +162,8 @@ class ExtractionRecipe:
     empty_group: int | None
     water_group: int | None
     gc_group: int | None
+    # Total offset from Mono_Energy for this sample (eV); None = the task offset applied at integration.
+    energy_offset_ev: float | None = None
 
 
 def offset_energy_kev(energy_kev: float | None, offset_ev: float) -> float | None:
@@ -273,10 +275,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--asaxs-pair",
         action="append",
         default=[],
-        metavar="NAME:SAMPLE_GROUP:SOLVENT_GROUP",
+        metavar="NAME:SAMPLE_GROUP:SOLVENT_GROUP[:ENERGY_OFFSET_EV]",
         help=(
             "Named ASAXS extraction. May be repeated. GC/air/empty groups are shared; "
-            "sample and solvent are specified per output, for example Pt_mesh:5:4."
+            "sample and solvent are specified per output, for example Pt_mesh:5:4. "
+            "An optional 4th part is this sample's total energy offset in eV (Pt_mesh:5:4:-2.5); "
+            "it replaces --energy-offset-ev for the sample and its solvent/air/empty/GC curves."
         ),
     )
     parser.add_argument(
@@ -462,6 +466,7 @@ def extraction_recipes(args: argparse.Namespace) -> list[ExtractionRecipe]:
                 empty_group=args.empty_group,
                 water_group=None if recipe.water_group in {None, 0} else int(recipe.water_group),
                 gc_group=args.gc_group,
+                energy_offset_ev=recipe.energy_offset_ev,
             )
         )
     return shared
@@ -469,9 +474,10 @@ def extraction_recipes(args: argparse.Namespace) -> list[ExtractionRecipe]:
 
 def _parse_extraction_pair(text: str) -> ExtractionRecipe:
     parts = [part.strip() for part in str(text).replace(",", ":").split(":")]
-    if len(parts) != 3:
-        raise ValueError("--asaxs-pair must use NAME:SAMPLE_GROUP:SOLVENT_GROUP")
-    name, sample_group, solvent_group = parts
+    if len(parts) not in {3, 4}:
+        raise ValueError("--asaxs-pair must use NAME:SAMPLE_GROUP:SOLVENT_GROUP[:ENERGY_OFFSET_EV]")
+    name, sample_group, solvent_group = parts[:3]
+    offset_text = parts[3] if len(parts) == 4 else ""
     return ExtractionRecipe(
         output_name=safe_output_name(name),
         sample_group=int(sample_group),
@@ -479,6 +485,7 @@ def _parse_extraction_pair(text: str) -> ExtractionRecipe:
         empty_group=None,
         water_group=int(solvent_group) if solvent_group else None,
         gc_group=None,
+        energy_offset_ev=float(offset_text) if offset_text else None,
     )
 
 
@@ -500,6 +507,7 @@ def _recipe_from_mapping(row: object) -> ExtractionRecipe:
     name = row.get("output_name") or row.get("name") or row.get("sample_name")
     sample_group = row.get("sample_group")
     water_group = row.get("water_group", row.get("solvent_group"))
+    offset = row.get("energy_offset_ev")
     if name in {None, ""} or sample_group in {None, ""}:
         raise ValueError("Extraction plan rows require output_name and sample_group.")
     return ExtractionRecipe(
@@ -509,6 +517,7 @@ def _recipe_from_mapping(row: object) -> ExtractionRecipe:
         empty_group=None,
         water_group=None if water_group in {None, ""} else int(water_group),
         gc_group=None,
+        energy_offset_ev=None if offset in {None, ""} else float(offset),
     )
 
 
@@ -1412,6 +1421,35 @@ def build_final_record(
     )
 
 
+def recipe_energy_shift_ev(args: argparse.Namespace, recipe: ExtractionRecipe) -> float:
+    """Extra offset (eV) this sample needs on top of the task offset already applied at integration."""
+    if recipe.energy_offset_ev is None:
+        return 0.0
+    return float(recipe.energy_offset_ev) - float(getattr(args, "energy_offset_ev", 0.0) or 0.0)
+
+
+def shift_group_averages(averages: list[GroupAverage], shift_ev: float) -> list[GroupAverage]:
+    """Re-evaluate group averages at E + shift.
+
+    Only q depends on the beam energy for a fixed detector geometry: q = 4*pi*sin(theta)/lambda
+    scales with E, so q_new = q * (E + shift) / E. Intensities and errors are unchanged.
+    """
+    if not shift_ev:
+        return averages
+    shifted: list[GroupAverage] = []
+    for avg in averages:
+        if avg.energy_kev is None or not np.isfinite(avg.energy_kev) or avg.energy_kev <= 0:
+            raise ValueError(
+                f"Cannot apply a per-sample energy offset: group {avg.group_index} at energy index "
+                f"{avg.energy_index} has no recorded energy."
+            )
+        new_energy = float(avg.energy_kev) + float(shift_ev) / 1000.0
+        shifted.append(
+            replace(avg, q=np.asarray(avg.q, dtype=float) * (new_energy / float(avg.energy_kev)), energy_kev=new_energy)
+        )
+    return shifted
+
+
 def _args_for_recipe(args: argparse.Namespace, recipe: ExtractionRecipe) -> argparse.Namespace:
     recipe_args = argparse.Namespace(**vars(args))
     recipe_args.sample_group = recipe.sample_group
@@ -1435,7 +1473,15 @@ def final_outputs_for_recipe(
     recipe_args = _args_for_recipe(args, recipe)
     if recipe_args.sample_group is None:
         return []
-    lookup = group_lookup(averages)
+    task_offset_ev = float(getattr(args, "energy_offset_ev", 0.0) or 0.0)
+    shift_ev = recipe_energy_shift_ev(args, recipe)
+    used_groups = {
+        group
+        for group in (recipe.sample_group, recipe.water_group, recipe.air_group, recipe.empty_group, recipe.gc_group)
+        if group is not None
+    }
+    # Sample, solvent, Air, Empty and GC are all evaluated at this sample's energy.
+    lookup = group_lookup(shift_group_averages([avg for avg in averages if avg.group_index in used_groups], shift_ev))
     energy_indices = sorted({avg.energy_index for avg in averages})
     outputs: list[FinalOutput] = []
     gc_reference_file = Path(recipe_args.gc_reference_file).expanduser().resolve() if recipe_args.gc_reference_file else None
@@ -1443,6 +1489,9 @@ def final_outputs_for_recipe(
         build_final_record(energy_index, lookup, recipe_args, gc_reference_file, geometry_metadata)
         for energy_index in energy_indices
     ]
+    for record in records:
+        record.metadata["energy_offset_ev"] = task_offset_ev + shift_ev
+        record.metadata["energy_offset_source"] = "sample" if recipe.energy_offset_ev is not None else "task"
 
     fluorescence_level = None
     fluorescence_reference_energy_index = None

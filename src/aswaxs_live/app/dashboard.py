@@ -89,6 +89,22 @@ DETECTOR_PROGRESS_RE = re.compile(r"\b(Pil300K|Eig1M)\s+(\d+)/(\d+)\b")
 FRAME_STABILITY_HELP_PATH = PROJECT_DIR / "docs" / "frame_stability_qc.md"
 MONITOR_NAME_HINTS = ("pds", "pd", "i0", "ion", "monitor", "current", "diode", "counter", "ic")
 WINDOW_SETTINGS_GROUP = "framebyframe_main_window"
+PAIR_OFFSET_COLUMN = 3  # "Energy offset (eV)" column of the ASAXS pair table
+MAX_ENERGY_OFFSET_EV = 1000.0
+
+
+def parse_pair_offset(text: str, row: int) -> float | None:
+    """A pair row's energy offset in eV; blank means 'use the task Energy offset'."""
+    text = str(text or "").strip().replace("eV", "").strip()
+    if not text:
+        return None
+    try:
+        value = float(text)
+    except ValueError:
+        raise ValueError(f"ASAXS pair row {row}: energy offset {text!r} is not a number (eV).") from None
+    if not abs(value) <= MAX_ENERGY_OFFSET_EV:
+        raise ValueError(f"ASAXS pair row {row}: energy offset {value:g} eV is outside \u00b1{MAX_ENERGY_OFFSET_EV:g} eV.")
+    return value
 
 
 def recovered_result_task(analysis_h5: Path) -> TaskSpec:
@@ -1737,6 +1753,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "Correction to the energy in the raw-file metadata (Mono_Energy), the same for every frame:\n"
             "E used = E metadata + offset. Positive if the metadata reads too low.\n"
             "It sets the wavelength used to compute q and the energy written to the outputs (XAnoS).\n"
+            "A sample with its own offset: fill the 'Offset (eV)' column of its pair row;\n"
+            "that value replaces this one for the sample and its solvent, Air, GC and Empty.\n"
             "Changing it on a finished task needs Redo Analysis."
         )
         self.capillary_spin.setToolTip(
@@ -1762,7 +1780,9 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "intensity here. For a solid sample, enter the solid's own thickness, not a capillary's. "
             "GC thickness is used when fitting the glassy-carbon calibration factor. "
             "Energy offset corrects the energy in the raw-file metadata (Mono_Energy): E = E metadata + offset, "
-            "for every frame; it changes q and the energy written to XAnoS."
+            "for every frame; it changes q and the energy written to XAnoS. A sample whose energy is off by a "
+            "different amount gets its own value in the pair table's 'Offset (eV)' column; that value is "
+            "also used for the Air, GC, Empty and solvent curves it is corrected with."
         )
         calibration_help.setWordWrap(True)
         calibration_help.setObjectName("BuilderReview")
@@ -1837,20 +1857,31 @@ class DashboardWindow(QtWidgets.QMainWindow):
         cal_main_row.setAlignment(cal_illus_frame, QtCore.Qt.AlignmentFlag.AlignVCenter)
         calibration_layout.addLayout(cal_main_row, 1)
 
-        self.pair_table = QtWidgets.QTableWidget(0, 3)
-        self.pair_table.setHorizontalHeaderLabels(["Output name", "Sample group", "Solvent group"])
+        self.pair_table = QtWidgets.QTableWidget(0, 4)
+        self.pair_table.setHorizontalHeaderLabels(["Output name", "Sample grp", "Solvent grp", "Offset (eV)"])
+        offset_header = self.pair_table.horizontalHeaderItem(PAIR_OFFSET_COLUMN)
+        if offset_header is not None:
+            offset_header.setToolTip(
+                "Total energy offset for this sample, added to Mono_Energy (E = Mono_Energy + offset).\n"
+                "Blank = use the Energy offset in Shared Reduction Settings.\n"
+                "The same offset is used for this sample's solvent, Air, GC and Empty curves:\n"
+                "q is rescaled by E_new / E at the corrections step; intensities do not change."
+            )
         solvent_header = self.pair_table.horizontalHeaderItem(2)
         if solvent_header is not None:
             solvent_header.setToolTip(
                 "Group subtracted from the sample: the matched solvent/buffer.\n"
                 "Solid sample: its background, i.e. the empty holder group, or the Air group if free-standing."
             )
-        self.pair_table.horizontalHeader().setStretchLastSection(True)
+        pair_header = self.pair_table.horizontalHeader()
+        pair_header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        for column in (1, 2, PAIR_OFFSET_COLUMN):
+            pair_header.setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
         pair_buttons = QtWidgets.QHBoxLayout()
         rack_helper = QtWidgets.QPushButton("Visual Rack Builder")
         rack_helper.clicked.connect(self.open_rack_builder)
         add_pair = QtWidgets.QPushButton("Add Pair")
-        add_pair.clicked.connect(lambda: self._append_pair_row("", "", ""))
+        add_pair.clicked.connect(lambda: self._append_pair_row("", "", "", ""))
         remove_pair = QtWidgets.QPushButton("Remove Pair")
         remove_pair.clicked.connect(self.remove_selected_pair)
         clear_pair = QtWidgets.QPushButton("Clear Pairs")
@@ -2070,10 +2101,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
         layout.addWidget(browse)
         return row
 
-    def _append_pair_row(self, name: str, sample: str, solvent: str) -> None:
+    def _append_pair_row(self, name: str, sample: str, solvent: str, offset: str = "") -> None:
         row = self.pair_table.rowCount()
         self.pair_table.insertRow(row)
-        for column, value in enumerate([name, sample, solvent]):
+        for column, value in enumerate([name, sample, solvent, offset]):
             self.pair_table.setItem(row, column, QtWidgets.QTableWidgetItem(str(value)))
         self.schedule_save_builder_settings()
 
@@ -2124,6 +2155,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
                     "output_name": self._table_text(self.pair_table, row, 0),
                     "sample_group": self._table_text(self.pair_table, row, 1),
                     "solvent_group": self._table_text(self.pair_table, row, 2),
+                    "energy_offset_ev": self._table_text(self.pair_table, row, PAIR_OFFSET_COLUMN),
                 }
             )
         return {
@@ -2220,6 +2252,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
                         str(pair.get("output_name", "")),
                         str(pair.get("sample_group", "")),
                         str(pair.get("solvent_group", "")),
+                        str(pair.get("energy_offset_ev", "") or ""),
                     )
             saxs_name = payload.get("saxs_output_name")
             if saxs_name is None and payload.get("reduction_mode") == "saxs" and isinstance(pairs, list):
@@ -2325,9 +2358,14 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.gc_group_spin.setValue(result.gc_group or 0)
         self.air_group_spin.setValue(result.air_group or 0)
         self.empty_group_spin.setValue(result.empty_group or 0)
+        # The rack builder has no offset column: keep each sample group's offset.
+        offsets = {
+            self._table_text(self.pair_table, row, 1).strip(): self._table_text(self.pair_table, row, PAIR_OFFSET_COLUMN).strip()
+            for row in range(self.pair_table.rowCount())
+        }
         self.pair_table.setRowCount(0)
         for output_name, sample_group, solvent_group in result.pairs:
-            self._append_pair_row(output_name, str(sample_group), str(solvent_group))
+            self._append_pair_row(output_name, str(sample_group), str(solvent_group), offsets.get(str(sample_group), ""))
         self.save_builder_settings()
 
     def _current_pair_rows(self) -> list[tuple[str, int, int]]:
@@ -2604,13 +2642,21 @@ class DashboardWindow(QtWidgets.QMainWindow):
             name = name_item.text().strip() if name_item else ""
             sample = sample_item.text().strip() if sample_item else ""
             solvent = solvent_item.text().strip() if solvent_item else ""
+            offset_text = self._table_text(self.pair_table, row, PAIR_OFFSET_COLUMN).strip()
             if not name and not sample and not solvent:
                 continue
             if not is_asaxs:
                 continue  # SAXS only: the name comes from the Sample name field below
             if not sample.isdigit() or not solvent.isdigit():
                 raise ValueError(f"ASAXS pair row {row + 1} needs numeric sample and solvent groups.")
-            pairs.append(AsaxsPair(name or f"sample_{sample}", int(sample), int(solvent)))
+            pairs.append(
+                AsaxsPair(
+                    name or f"sample_{sample}",
+                    int(sample),
+                    int(solvent),
+                    parse_pair_offset(offset_text, row + 1),
+                )
+            )
         if not is_asaxs and self.saxs_name_edit.text().strip():
             pairs = [AsaxsPair(self.saxs_name_edit.text().strip(), 0, 0)]
         pil_files = self._files_from_edit(self.pil_files_edit)
@@ -2948,6 +2994,11 @@ class DashboardWindow(QtWidgets.QMainWindow):
             f"Energy offset: {task.energy_offset_ev:+g} eV (added to Mono_Energy)",
             f"Groups: GC={task.gc_group}, air={task.air_group}, empty={task.empty_group}",
             f"Pairs: {task.pair_label}",
+            *[
+                f"  {pair.output_name}: energy offset {pair.energy_offset_ev:+g} eV (Air/GC/Empty/solvent too)"
+                for pair in task.asaxs_pairs
+                if pair.energy_offset_ev is not None
+            ],
         ])
         return "\n".join(lines)
 
@@ -3294,7 +3345,12 @@ class DashboardWindow(QtWidgets.QMainWindow):
             if task.is_asaxs_mode():
                 self.pair_table.setRowCount(0)
                 for pair in task.asaxs_pairs:
-                    self._append_pair_row(pair.output_name, str(pair.sample_group), str(pair.solvent_group))
+                    self._append_pair_row(
+                        pair.output_name,
+                        str(pair.sample_group),
+                        str(pair.solvent_group),
+                        "" if pair.energy_offset_ev is None else f"{pair.energy_offset_ev:g}",
+                    )
             else:
                 self.saxs_name_edit.setText(task.xanos_output_name())
             self.pil_count_label.setText(f"Pil300K: {task.pil300k_count}")

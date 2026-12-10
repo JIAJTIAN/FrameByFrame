@@ -98,6 +98,7 @@ def online_task_summary(
             # Online curves are integrated at the metadata energy; an offset is applied offline.
             "source": "Mono_Energy metadata of each raw frame",
             "energy_offset_ev": 0.0,
+            "sample_energy_offsets_ev": {},
         },
         "calibration": {
             "pil300k_poni": config.pil300k_poni,
