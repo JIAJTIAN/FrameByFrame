@@ -14,7 +14,7 @@ from aswaxs_live.paths import legacy_settings_file, settings_file
 from .config import OnlineConfig
 from .engine import OnlineReductionEngine, ensure_v6_importable
 from .workspace import OnlineAnalysisWorkspace
-from .zmq_receiver import ZmqReceiver
+from .zmq_receiver import ZmqReceiver, translate_server_path
 
 
 SETTINGS_NAME = "online_reducer_settings.json"
@@ -28,6 +28,20 @@ def load_online_settings(path: Path | None = None, legacy: Path | None = None) -
     path = path or SETTINGS_PATH
     legacy = legacy or legacy_settings_file(SETTINGS_NAME)
     return OnlineConfig.load(path if path.is_file() or not legacy.is_file() else legacy)
+
+
+def path_preview_text(remote: str, local: str) -> str:
+    """One-line example of how a server file path is translated (shown under the folder fields)."""
+    remote, local = remote.strip(), local.strip()
+    if not remote and not local:
+        return "Paths from the server are opened as they are."
+    if not remote or not local:
+        return "\u26a0 Fill in both folders, or leave both empty."
+    if ":" in remote or "\\" in remote:
+        return "\u26a0 The server data folder is a Linux path starting with /, e.g. /home/chem_epics/chemmat-c51/data."
+    example = remote.rstrip("/") + "/ASWAXS/<user>/<sample>/Eig1M/<sample>_S_0001_0000.h5"
+    opened = translate_server_path(example, remote, local)
+    return f"Example: server file {example}\n\u2192 opened on this PC as {opened}"
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -106,17 +120,32 @@ class MainWindow(QtWidgets.QMainWindow):
         self.waxs_det_name = QtWidgets.QLineEdit()
         self.waxs_det_name.setPlaceholderText("Eig1M")
         self.remote_path_prefix = QtWidgets.QLineEdit()
-        self.remote_path_prefix.setPlaceholderText("/home/chem_epics/.../data/ASWAXS/User")
+        self.remote_path_prefix.setPlaceholderText("/home/chem_epics/chemmat-c51/data")
         self.remote_path_prefix.setToolTip(
-            "Server-side path prefix in the Bluesky stream (posix). "
-            "Replaced by the local path prefix below when assembling file paths."
+            "The data folder as the beamline server writes it (a Linux path).\n"
+            "Copy the start of a raw-file path from the scan, e.g. /home/chem_epics/chemmat-c51/data.\n"
+            "Every file path that starts with this folder is looked up in the folder below instead."
         )
         self.local_path_prefix = QtWidgets.QLineEdit()
-        self.local_path_prefix.setPlaceholderText(r"Y:\ASWAXS\User")
+        self.local_path_prefix.setPlaceholderText("Y:/")
         self.local_path_prefix.setToolTip(
-            "Local Windows path where the beamline data directory is mounted. "
-            "Replaces the remote prefix above."
+            "The same folder as this PC sees it: the mapped network drive or share, e.g. Y:/.\n"
+            "Below it, the folders must look exactly as on the server (ASWAXS/<user>/...)."
         )
+        self.path_help = QtWidgets.QLabel(
+            "<b>Where the raw files are.</b> Each scan reports the <i>server</i> path of every file the "
+            "detector writes. If this PC reaches the same files through a mapped drive, enter the "
+            "server's data folder and the same folder on this PC; the rest of the path stays the same. "
+            "Leave both empty if the paths are the same on both computers."
+        )
+        self.path_help.setWordWrap(True)
+        self.path_help.setStyleSheet("color: #536273;")
+        self.path_preview = QtWidgets.QLabel()
+        self.path_preview.setWordWrap(True)
+        self.path_preview.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.path_preview.setToolTip("How a raw-file path from the server is turned into the path this PC opens.")
+        self.remote_path_prefix.textChanged.connect(self._update_path_preview)
+        self.local_path_prefix.textChanged.connect(self._update_path_preview)
         self.zmq_debug = QtWidgets.QCheckBox("Log raw ZMQ frames")
         self.zmq_debug.setToolTip(
             "Print every raw ZMQ frame to the Messages log before parsing. "
@@ -126,8 +155,10 @@ class MainWindow(QtWidgets.QMainWindow):
         zmq_form.addRow("WAXS endpoint", self.waxs_endpoint)
         zmq_form.addRow("SAXS detector name", self.saxs_det_name)
         zmq_form.addRow("WAXS detector name", self.waxs_det_name)
-        zmq_form.addRow("Remote path prefix", self.remote_path_prefix)
-        zmq_form.addRow("Local path prefix", self.local_path_prefix)
+        zmq_form.addRow(self.path_help)
+        zmq_form.addRow("Server data folder", self.remote_path_prefix)
+        zmq_form.addRow("Same folder on this PC", self.local_path_prefix)
+        zmq_form.addRow("", self.path_preview)
         zmq_form.addRow("", self.zmq_debug)
         form_root.addWidget(zmq_group)
 
@@ -282,8 +313,12 @@ class MainWindow(QtWidgets.QMainWindow):
                    (self.pil_poni,c.pil300k_poni),(self.pil_mask,c.pil300k_mask),(self.eig_poni,c.eig1m_poni),(self.eig_mask,c.eig1m_mask),
                    (self.pil_monitor,c.pil300k_monitor_key),(self.eig_monitor,c.eig1m_monitor_key),(self.dataset,c.dataset_path)]
         for widget, value in mapping: widget.setText(str(value))
+        self._update_path_preview()
         self.npt.setValue(c.npt)
         self.ready_timeout.setValue(c.file_ready_timeout_seconds)
+
+    def _update_path_preview(self, *_args) -> None:
+        self.path_preview.setText(path_preview_text(self.remote_path_prefix.text(), self.local_path_prefix.text()))
 
     def _config_from_ui(self) -> OnlineConfig:
         return OnlineConfig(

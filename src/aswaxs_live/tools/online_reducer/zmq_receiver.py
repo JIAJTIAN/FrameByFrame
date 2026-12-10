@@ -61,6 +61,21 @@ def _detector_matches(hdf5_path: Path, detector: str) -> bool:
     return detector.lower() in hdf5_path.name.lower()
 
 
+def translate_server_path(path_str: str, remote_prefix: str, local_prefix: str) -> Path:
+    """Turn the server path of a raw file into the path this PC opens.
+
+    If *path_str* starts with *remote_prefix* (the server's data folder), that
+    start is replaced by *local_prefix* (the same folder as this PC sees it);
+    the rest of the path is kept. Otherwise the path is used unchanged.
+    """
+    remote = remote_prefix.rstrip("/\\")
+    local = local_prefix.rstrip("/\\")
+    if remote and local and path_str.startswith(remote) and path_str[len(remote):len(remote) + 1] in ("", "/", "\\"):
+        suffix = path_str[len(remote):].lstrip("/\\")
+        return Path(local + ("/" if local.endswith(":") else "")) / suffix
+    return Path(path_str)
+
+
 def parse_zmq_message(raw: bytes | str) -> tuple[str, dict] | None:
     """
     Parse a ZMQ message from either Bluesky or legacy format.
@@ -125,11 +140,7 @@ class ZmqReceiver(QtCore.QObject):
 
     def _apply_path_prefix(self, path_str: str) -> Path:
         """Replace a server-side posix prefix with the local mount path."""
-        if self.remote_path_prefix and self.local_path_prefix:
-            if path_str.startswith(self.remote_path_prefix):
-                suffix = path_str[len(self.remote_path_prefix):].lstrip("/\\")
-                return Path(self.local_path_prefix) / suffix
-        return Path(path_str)
+        return translate_server_path(path_str, self.remote_path_prefix, self.local_path_prefix)
 
     @Slot()
     def run(self) -> None:

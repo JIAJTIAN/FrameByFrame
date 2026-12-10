@@ -484,3 +484,28 @@ def test_zmq_receiver_uses_last_frame_of_multipart_message() -> None:
 
     assert len(received) == 1
     assert "multipart.h5" in received[0][1]
+
+
+def test_translate_server_path_maps_the_beamline_data_folder_to_the_drive() -> None:
+    from pathlib import Path
+
+    from aswaxs_live.tools.online_reducer.zmq_receiver import translate_server_path
+
+    server = "/home/chem_epics/chemmat-c51/data/ASWAXS/Jiajun/S1/Eig1M/S1_S_0001_0000.h5"
+    for local in ("Y:/", "Y:", "Y:\\"):
+        assert translate_server_path(server, "/home/chem_epics/chemmat-c51/data/", local) == Path(
+            "Y:/ASWAXS/Jiajun/S1/Eig1M/S1_S_0001_0000.h5"
+        )
+    # Only whole folder names match: .../data2 is not inside .../data.
+    other = "/home/chem_epics/chemmat-c51/data2/x.h5"
+    assert translate_server_path(other, "/home/chem_epics/chemmat-c51/data", "Y:/") == Path(other)
+
+
+def test_path_preview_explains_the_folder_settings() -> None:
+    from aswaxs_live.tools.online_reducer.app import path_preview_text
+
+    assert "as they are" in path_preview_text("", "")
+    assert "both" in path_preview_text("/home/chem_epics/chemmat-c51/data", "")
+    assert "Linux path" in path_preview_text(r"Y:\ASWAXS", "Y:/")
+    text = path_preview_text("/home/chem_epics/chemmat-c51/data", "Y:/")
+    assert "/home/chem_epics/chemmat-c51/data/ASWAXS/<user>" in text and "Y:" in text
