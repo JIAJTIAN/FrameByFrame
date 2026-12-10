@@ -1255,7 +1255,9 @@ def build_final_record(
         water_minus_background = water_curve - sample_background_curve
         water_minus_background_error = quadrature(water_error, sample_background_error)
         sample_minus_water = sample_minus_background - water_minus_background
-        sample_minus_water_error = quadrature(sample_minus_background_error, water_minus_background_error)
+        # (S - E) - (W - E) = S - W: the same Empty curve cancels, so its error must not be counted
+        # (twice, or three times when the solvent group is the Empty group itself).
+        sample_minus_water_error = quadrature(sample_error, water_error)
 
     gc_background_curve = np.zeros_like(sample_curve)
     gc_background_error_terms: list[np.ndarray] = []

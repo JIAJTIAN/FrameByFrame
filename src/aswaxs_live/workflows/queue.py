@@ -195,6 +195,12 @@ def preflight_task(task: TaskSpec) -> tuple[bool, str]:
         problems.append("SAXS sample name missing; enter it on the Samples & Finish page")
     if task.is_asaxs_mode():
         problems.extend(_group_role_problems(task))
+        problems.extend(_pair_name_problems(task))
+    if task.is_saxs_mode() and int(task.num_energies) != 1:
+        problems.append(
+            f"SAXS only uses 1 energy but this task has {task.num_energies}; "
+            "open it in the Task Builder and save it again"
+        )
     if problems:
         return False, "; ".join(problems)
     return True, "Ready"
@@ -234,6 +240,23 @@ def _file_count_problem(detector: str, count: int, task: TaskSpec, *, selected: 
         if inferred_frames != task.num_frames:
             base += f"; set Frames to {inferred_frames}"
     return base
+
+
+def _pair_name_problems(task: TaskSpec) -> list[str]:
+    """Output names that would only fail at the corrections step, after the whole reduction."""
+    problems: list[str] = []
+    cleaned: dict[str, str] = {}
+    for pair in task.asaxs_pairs:
+        name = str(pair.output_name)
+        if ":" in name or "," in name:
+            problems.append(f"ASAXS pair {name!r}: output name cannot contain ':' or ','")
+            continue
+        key = safe_name(name)  # same cleaning as aswaxs_sequence.safe_output_name
+        if key in cleaned:
+            problems.append(f"ASAXS pairs {cleaned[key]!r} and {name!r} give the same output name {key!r}")
+        else:
+            cleaned[key] = name
+    return problems
 
 
 # Roles whose group may also be a pair's solvent group (solid sample: no solvent, background = air/holder).
@@ -615,7 +638,9 @@ def _ensure_stitched_combined(
             task.detector_output_dir("Eig1M"),
             combined_h5_path=combined,
             overlap_q_max=DEFAULT_OVERLAP_Q_MAX,
-            sample_names=[task.task_name],
+            # Detector files are named with safe_name(task_name); filter by that same name
+            # (the raw task name can differ after cleaning, e.g. "AuNP (5 nm)").
+            sample_names=[safe_name(task.task_name)],
         )
     except BaseException:
         _remove_partial_file(combined)

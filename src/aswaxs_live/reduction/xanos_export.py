@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import csv
 from pathlib import Path
 
@@ -157,7 +158,8 @@ def _write_xanos_payload(
         cf = _header_float(header_info.get("CF"), 1.0)
         thickness = _header_float(header_info.get("Thickness"), 1.0)
         xrf_bkg = _header_float(header_info.get("xrf_bkg"), 0.0)
-        out_path = output_dir / _xanos_curve_filename(output_name, row, intensity.shape[0], use_energy_prefix)
+        file_row = header_info.get("row_index") or row
+        out_path = output_dir / _xanos_curve_filename(output_name, file_row, intensity.shape[0], use_energy_prefix)
         write_xanos_curve_file(
             out_path,
             q_row,
@@ -166,7 +168,7 @@ def _write_xanos_payload(
             analysis_h5=analysis_h5,
             h5_data_path=h5_data_path,
             output_name=output_name,
-            energy_index=row,
+            energy_index=file_row,
             energy_kev=energy_value,
             cf=cf,
             thickness=thickness,
@@ -330,7 +332,12 @@ def _stitched_saxs_payload(
         intensity_rows.append(intensity)
         sigma_rows.append(sigma)
         energy_rows.append(_curve_attr_float(curve, "energy_kev", np.nan))
-        header_rows.append({"CF": 1.0, "Thickness": 1.0, "xrf_bkg": 0.0})
+        # Number files by the curve's own index, so a curve missing from the stitched set
+        # does not shift the next group's data into its file name.
+        index_match = re.search(r"_curve_(\d+)$", str(name))
+        header_rows.append(
+            {"CF": 1.0, "Thickness": 1.0, "xrf_bkg": 0.0, "row_index": int(index_match.group(1)) if index_match else None}
+        )
     if not q_rows:
         return None
     output_name = output_name or _analysis_output_name(analysis_h5)
@@ -385,12 +392,19 @@ def _curve_attr_float(group: h5py.Group, name: str, default: float) -> float:
 
 
 def _stack_rows(rows: list[np.ndarray]) -> np.ndarray:
+    """Stack curves of different lengths, padding with NaN (dropped per row when written).
+
+    Cutting every curve to the shortest one would throw away high-q data of all
+    curves because of one short curve.
+    """
     if not rows:
         return np.empty((0, 0), dtype=float)
-    min_width = min(row.size for row in rows)
-    if min_width <= 0:
-        return np.empty((len(rows), 0), dtype=float)
-    return np.vstack([np.asarray(row, dtype=float).reshape(-1)[:min_width] for row in rows])
+    width = max(row.size for row in rows)
+    stacked = np.full((len(rows), width), np.nan, dtype=float)
+    for index, row in enumerate(rows):
+        values = np.asarray(row, dtype=float).reshape(-1)
+        stacked[index, : values.size] = values
+    return stacked
 
 
 def _group_summary_sigma_details(output_dir: Path) -> str:
