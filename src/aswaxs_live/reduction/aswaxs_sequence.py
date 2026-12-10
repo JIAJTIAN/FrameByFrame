@@ -164,6 +164,13 @@ class ExtractionRecipe:
     gc_group: int | None
 
 
+def offset_energy_kev(energy_kev: float | None, offset_ev: float) -> float | None:
+    """Metadata (Mono_Energy) energy corrected by the user's offset: E = E_metadata + offset."""
+    if energy_kev is None or not offset_ev:
+        return energy_kev
+    return float(energy_kev) + float(offset_ev) / 1000.0
+
+
 def stabilize_energy_kev(
     energy_kev: float | None,
     previous_energy_kev: float | None,
@@ -241,6 +248,13 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=1e-3,
         help="Accept consecutive Mono_Energy fluctuations within this percent as the same previous energy. Default: 1e-3",
+    )
+    parser.add_argument(
+        "--energy-offset-ev",
+        type=float,
+        default=0.0,
+        help="Added to the Mono_Energy metadata of every frame (E = E_metadata + offset, in eV). "
+        "Changes the wavelength used for q and the energy written to the outputs. Default: 0",
     )
     parser.add_argument(
         "--detector",
@@ -667,6 +681,7 @@ def _reuse_online_curve(
     previous_energy_kev: float | None,
     delta_energy_percent: float,
     frame_start: float,
+    energy_offset_ev: float = 0.0,
 ) -> FrameCurve | None:
     """Return the online curve for *item*, with q at the energy this reducer would use.
 
@@ -680,8 +695,12 @@ def _reuse_online_curve(
     row = lookup.get(item.path)
     if row is None or row.raw_energy_kev is None or row.q_grid_energy_kev is None:
         return None
-    energy_kev = stabilize_energy_kev(row.raw_energy_kev, previous_energy_kev, delta_energy_percent)
-    if not energies_match(energy_kev, row.q_grid_energy_kev):
+    energy_kev = stabilize_energy_kev(
+        offset_energy_kev(row.raw_energy_kev, energy_offset_ev), previous_energy_kev, delta_energy_percent
+    )
+    # The online curve was integrated at the uncorrected energy: compare there, then
+    # scale q to the corrected energy (q is proportional to E at fixed geometry).
+    if energy_kev is None or not energies_match(offset_energy_kev(energy_kev, -energy_offset_ev), row.q_grid_energy_kev):
         return None
     if not np.isfinite(row.monitor_value) or row.monitor_value == 0:
         return None
@@ -724,7 +743,10 @@ def reduce_manifest_frames(
     previous_energy_kev: float | None = None
     for idx, item in enumerate(items, start=1):
         frame_start = time.perf_counter()
-        reused = _reuse_online_curve(online_curves, item, previous_energy_kev, args.delta_energy_percent, frame_start)
+        energy_offset_ev = float(getattr(args, "energy_offset_ev", 0.0) or 0.0)
+        reused = _reuse_online_curve(
+            online_curves, item, previous_energy_kev, args.delta_energy_percent, frame_start, energy_offset_ev
+        )
         if reused is not None:
             curves.append(reused)
             previous_energy_kev = deferred_energy_kev = reused.energy_kev
@@ -733,7 +755,9 @@ def reduce_manifest_frames(
         raw_energy_kev, image, monitor_value, input_timings = read_frame_inputs(item.path, args.dataset_path, monitor_key)
         if callable(image_callback):
             image_callback(item, image)
-        energy_kev = stabilize_energy_kev(raw_energy_kev, previous_energy_kev, args.delta_energy_percent)
+        energy_kev = stabilize_energy_kev(
+            offset_energy_kev(raw_energy_kev, energy_offset_ev), previous_energy_kev, args.delta_energy_percent
+        )
         if energy_kev is not None:
             ai.wavelength = energy_kev_to_wavelength_m(energy_kev)
             previous_energy_kev = energy_kev
@@ -1618,6 +1642,7 @@ def reduction_record_from_args(items: list[ManifestItem], args: argparse.Namespa
         num_frames=int(args.num_frames),
         outlier_zmax=float(args.outlier_zmax),
         delta_energy_percent=float(args.delta_energy_percent),
+        energy_offset_ev=float(getattr(args, "energy_offset_ev", 0.0) or 0.0),
     )
 
 

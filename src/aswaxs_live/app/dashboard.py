@@ -1727,6 +1727,18 @@ class DashboardWindow(QtWidgets.QMainWindow):
         eig_mask_row = self._calibration_browse_row(self.eig_mask_edit, "Choose Eig1M mask", "Mask files (*.msk *.edf *.npy);;All files (*)")
         self.capillary_spin = self._double_spin(0.0001, 100.0, 0.15)
         self.gc_thickness_spin = self._double_spin(0.0001, 100.0, 0.1055)
+        self.energy_offset_spin = QtWidgets.QDoubleSpinBox()
+        self.energy_offset_spin.setRange(-1000.0, 1000.0)
+        self.energy_offset_spin.setDecimals(2)
+        self.energy_offset_spin.setSingleStep(0.5)
+        self.energy_offset_spin.setSuffix(" eV")
+        self.energy_offset_spin.setFixedWidth(118)
+        self.energy_offset_spin.setToolTip(
+            "Correction to the energy in the raw-file metadata (Mono_Energy), the same for every frame:\n"
+            "E used = E metadata + offset. Positive if the metadata reads too low.\n"
+            "It sets the wavelength used to compute q and the energy written to the outputs (XAnoS).\n"
+            "Changing it on a finished task needs Redo Analysis."
+        )
         self.capillary_spin.setToolTip(
             "Sample/tube path thickness stored in XAnoS output for downstream CF/thickness scaling.\n"
             "Solution in a capillary: the capillary's inner diameter. Solid sample: the solid's own thickness."
@@ -1748,7 +1760,9 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "PONI defines detector geometry; masks exclude invalid pixels. Sample thickness is the sample/tube "
             "path length stored for downstream XAnoS CF/thickness scaling; it is not applied to the exported "
             "intensity here. For a solid sample, enter the solid's own thickness, not a capillary's. "
-            "GC thickness is used when fitting the glassy-carbon calibration factor."
+            "GC thickness is used when fitting the glassy-carbon calibration factor. "
+            "Energy offset corrects the energy in the raw-file metadata (Mono_Energy): E = E metadata + offset, "
+            "for every frame; it changes q and the energy written to XAnoS."
         )
         calibration_help.setWordWrap(True)
         calibration_help.setObjectName("BuilderReview")
@@ -1782,6 +1796,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         common_form = QtWidgets.QFormLayout(common_group)
         common_form.addRow("Sample thickness", self.capillary_spin)
         common_form.addRow("GC thickness", self.gc_thickness_spin)
+        common_form.addRow("Energy offset", self.energy_offset_spin)
         core_row = QtWidgets.QHBoxLayout()
         core_row.addWidget(self.core_spin)
         core_row.addWidget(self.core_limit_label)
@@ -2091,7 +2106,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.core_spin,
         ]:
             spin.valueChanged.connect(self.schedule_save_builder_settings)
-        for spin in [self.capillary_spin, self.gc_thickness_spin]:
+        for spin in [self.capillary_spin, self.gc_thickness_spin, self.energy_offset_spin]:
             spin.valueChanged.connect(self.schedule_save_builder_settings)
         self.pair_table.itemChanged.connect(self.schedule_save_builder_settings)
         self.saxs_name_edit.textChanged.connect(self.schedule_save_builder_settings)
@@ -2131,6 +2146,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "eig1m_monitor_key": self.eig_monitor_combo.currentText(),
             "capillary_thickness": self.capillary_spin.value(),
             "gc_thickness": self.gc_thickness_spin.value(),
+            "energy_offset_ev": self.energy_offset_spin.value(),
             "gc_group": self.gc_group_spin.value(),
             "air_group": self.air_group_spin.value(),
             "empty_group": self.empty_group_spin.value(),
@@ -2186,6 +2202,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self._set_combo_text(self.eig_monitor_combo, str(payload.get("eig1m_monitor_key", "WPDS")))
             self.capillary_spin.setValue(float(payload.get("capillary_thickness", self.capillary_spin.value())))
             self.gc_thickness_spin.setValue(float(payload.get("gc_thickness", self.gc_thickness_spin.value())))
+            self.energy_offset_spin.setValue(float(payload.get("energy_offset_ev", 0.0)))
             self.gc_group_spin.setValue(int(payload.get("gc_group", self.gc_group_spin.value())))
             self.air_group_spin.setValue(int(payload.get("air_group", self.air_group_spin.value())))
             self.empty_group_spin.setValue(int(payload.get("empty_group", self.empty_group_spin.value())))
@@ -2621,6 +2638,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             reduction_mode=str(self.reduction_mode_combo.currentData() or "asaxs"),
             capillary_thickness=self.capillary_spin.value(),
             gc_thickness=self.gc_thickness_spin.value(),
+            energy_offset_ev=self.energy_offset_spin.value(),
             gc_group=self._optional_group(self.gc_group_spin.value()),
             air_group=self._optional_group(self.air_group_spin.value()),
             empty_group=self._optional_group(self.empty_group_spin.value()),
@@ -2711,6 +2729,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.eig_mask_edit.clear()
             self.capillary_spin.setValue(0.15)
             self.gc_thickness_spin.setValue(0.1055)
+            self.energy_offset_spin.setValue(0.0)
             self.gc_group_spin.setValue(1)
             self.air_group_spin.setValue(2)
             self.empty_group_spin.setValue(3)
@@ -2926,6 +2945,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             f"PONI/mask: {task.detector_label} configured",
             f"Monitor PVs: Pil300K={task.pil300k_monitor_key}, Eig1M={task.eig1m_monitor_key}",
             f"Thickness: sample={task.capillary_thickness}, GC={task.gc_thickness}",
+            f"Energy offset: {task.energy_offset_ev:+g} eV (added to Mono_Energy)",
             f"Groups: GC={task.gc_group}, air={task.air_group}, empty={task.empty_group}",
             f"Pairs: {task.pair_label}",
         ])
@@ -3266,6 +3286,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self._set_combo_text(self.eig_monitor_combo, task.eig1m_monitor_key or "WPDS")
             self.capillary_spin.setValue(task.capillary_thickness)
             self.gc_thickness_spin.setValue(task.gc_thickness)
+            self.energy_offset_spin.setValue(float(task.energy_offset_ev or 0.0))
             self.gc_group_spin.setValue(task.gc_group or 0)
             self.air_group_spin.setValue(task.air_group or 0)
             self.empty_group_spin.setValue(task.empty_group or 0)

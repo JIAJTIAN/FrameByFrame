@@ -53,6 +53,8 @@ class TaskSpec:
     reduction_mode: str = "asaxs"
     capillary_thickness: float = 0.15
     gc_thickness: float = 0.1055
+    # Added to the Mono_Energy metadata of every frame: E = E_metadata + offset (eV).
+    energy_offset_ev: float = 0.0
     gc_group: int | None = 1
     air_group: int | None = 2
     empty_group: int | None = 3

@@ -463,6 +463,7 @@ def detector_reduction_record(task: TaskSpec, detector: str) -> dict:
         num_frames=int(task.num_frames),
         outlier_zmax=float(parser.get_default("outlier_zmax")),
         delta_energy_percent=float(parser.get_default("delta_energy_percent")),
+        energy_offset_ev=float(task.energy_offset_ev or 0.0),
     )
 
 
@@ -789,6 +790,10 @@ def _task_summary(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> d
         "thickness": {
             "capillary_thickness": float(task.capillary_thickness),
             "gc_thickness": float(task.gc_thickness),
+        },
+        "energy": {
+            "source": "Mono_Energy metadata of each raw frame",
+            "energy_offset_ev": float(task.energy_offset_ev or 0.0),
         },
         "calibration": {
             "pil300k_poni": task.pil300k_poni,
@@ -1200,6 +1205,8 @@ def _detector_batch_command(
         "--analysis-h5",
         str(task.detector_analysis_h5_path(detector)),
     ]
+    if task.energy_offset_ev:
+        cmd.extend(["--energy-offset-ev", repr(float(task.energy_offset_ev))])
     cmd[4:4] = source_args
     return cmd
 

@@ -82,8 +82,9 @@ def reduction_input_record(
     num_frames: int,
     outlier_zmax: float,
     delta_energy_percent: float,
+    energy_offset_ev: float = 0.0,
 ) -> dict:
-    return {
+    record = {
         "stage": "reduction",
         "method_version": STAGE_METHOD_VERSIONS["reduction"],
         "raw_files": raw_file_identity(raw_files),
@@ -99,6 +100,10 @@ def reduction_input_record(
         "outlier_zmax": outlier_zmax,
         "delta_energy_percent": delta_energy_percent,
     }
+    # Only recorded when used, so files made without an offset still match a task without one.
+    if energy_offset_ev:
+        record["energy_offset_ev"] = float(energy_offset_ev)
+    return record
 
 
 def stitching_input_record(

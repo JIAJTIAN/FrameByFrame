@@ -94,6 +94,11 @@ def online_task_summary(
             "capillary_thickness": None,
             "gc_thickness": None,
         },
+        "energy": {
+            # Online curves are integrated at the metadata energy; an offset is applied offline.
+            "source": "Mono_Energy metadata of each raw frame",
+            "energy_offset_ev": 0.0,
+        },
         "calibration": {
             "pil300k_poni": config.pil300k_poni,
             "pil300k_mask": config.pil300k_mask,
