@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -84,23 +85,34 @@ class BackgroundCurve:
 
 
 class H5CurveLoadWorker(QtCore.QThread):
+    """Read curve metadata from one or more HDF5 files/folders (labels are added by the dialog)."""
+
     completed = Signal(object, object)
     failed = Signal(str)
 
-    def __init__(self, path: Path, parent: QtCore.QObject | None = None) -> None:
+    def __init__(
+        self,
+        paths: Path | list[Path],
+        parent: QtCore.QObject | None = None,
+        skip: set[Path] | None = None,
+    ) -> None:
         super().__init__(parent)
-        self.path = path
+        self.paths = [paths] if isinstance(paths, Path) else list(paths)
+        self.path = self.paths[0] if self.paths else Path()
+        self.skip = set(skip or ())
 
     def run(self) -> None:
         try:
-            if not self.path.exists():
-                raise FileNotFoundError(f"HDF5 file/folder does not exist: {self.path}")
-            h5_paths = _h5_paths_from_file_or_folder(self.path)
+            h5_paths: list[Path] = []
+            for path in self.paths:
+                if not path.exists():
+                    raise FileNotFoundError(f"HDF5 file/folder does not exist: {path}")
+                h5_paths.extend(_h5_paths_from_file_or_folder(path))
+            h5_paths = [h5 for h5 in _unique_paths(h5_paths) if h5.resolve() not in self.skip]
             curves: list[H5CurveRecord] = []
             for h5_path in h5_paths:
                 with h5py.File(h5_path, "r") as handle:
-                    source_label = _source_label(self.path, h5_path) if len(h5_paths) > 1 else ""
-                    curves.extend(discover_iq_curves(handle, source_path=h5_path, source_label=source_label))
+                    curves.extend(discover_iq_curves(handle, source_path=h5_path))
         except Exception as exc:  # noqa: BLE001 - pass filesystem/HDF5 failures back to the GUI.
             self.failed.emit(str(exc))
             return
@@ -114,6 +126,10 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         super().__init__(parent)
         self.setWindowTitle("FrameByFrame-ASWAXS HDF5 I-q Plot Viewer")
         self.curves: list[H5CurveRecord] = []
+        # Curves without the file prefix, index-aligned with self.curves; the prefix is
+        # recomputed whenever the set of loaded files changes.
+        self._base_curves: list[H5CurveRecord] = []
+        self.sources: list[Path] = []  # files/folders opened or added, in order
         self.background_curve: BackgroundCurve | None = None
         self.background_record_key: tuple[str, str, int | None] | None = None
         self._background_pick_mode = False
@@ -136,6 +152,8 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         root.setMenuBar(menu_bar)
         file_menu = self.file_menu = menu_bar.addMenu("File")
         file_menu.addAction("Open HDF5...", self.browse_file, QtGui.QKeySequence.StandardKey.Open)
+        file_menu.addAction("Add HDF5...", self.browse_add_files)
+        file_menu.addAction("Add Folder...", self.browse_add_folder)
         self.load_button = QtGui.QAction("Reload", self)
         self.load_button.setShortcut(QtGui.QKeySequence.StandardKey.Refresh)
         self.load_button.triggered.connect(self.load_file)
@@ -170,6 +188,19 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         left.setMinimumWidth(300)
         left.setMaximumWidth(500)
         left_layout = QtWidgets.QVBoxLayout(left)
+
+        files_row = QtWidgets.QHBoxLayout()
+        self.files_label = QtWidgets.QLabel("No HDF5 loaded")
+        self.files_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+        self.add_files_button = QtWidgets.QPushButton("Add HDF5...")
+        self.add_files_button.setToolTip(
+            "Add more analysis HDF5 files to the list without closing the current ones.\n"
+            "Curves from every loaded file can be plotted together and used as sample or background."
+        )
+        self.add_files_button.clicked.connect(self.browse_add_files)
+        files_row.addWidget(self.files_label, 1)
+        files_row.addWidget(self.add_files_button)
+        left_layout.addLayout(files_row)
 
         source_row = QtWidgets.QHBoxLayout()
         self.filter_edit = QtWidgets.QLineEdit()
@@ -347,6 +378,7 @@ class H5IqViewerDialog(QtWidgets.QDialog):
 
     def open_file(self, path: Path | str) -> None:
         self.path_edit.setText(str(path))
+        self.sources = []
         self.load_file()
         self.show()
         self.raise_()
@@ -357,32 +389,135 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open HDF5 for I-q plotting", str(start), H5_FILTER)
         if path:
             self.path_edit.setText(path)
+            self.sources = []
             self.load_file()
 
+    def browse_add_files(self) -> None:
+        start = Path(self.path_edit.text()).parent if self.path_edit.text().strip() else Path.home()
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(self, "Add HDF5 files to the curve list", str(start), H5_FILTER)
+        if paths:
+            self.add_files([Path(path) for path in paths])
+
+    def browse_add_folder(self) -> None:
+        start = Path(self.path_edit.text()).parent if self.path_edit.text().strip() else Path.home()
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Add every analysis HDF5 in a folder", str(start))
+        if folder:
+            self.add_files([Path(folder)])
+
     def load_file(self) -> None:
-        path = Path(self.path_edit.text().strip())
+        """Open (no sources yet: the path field becomes the only source) or Reload every loaded source."""
         if self.h5_load_worker is not None:
             self.status_label.setText("An HDF5 file is already being read. The viewer remains responsive while it finishes.")
             return
+        if not self.sources:
+            path_text = self.path_edit.text().strip()
+            if not path_text:
+                return
+            self.sources = [Path(path_text)]
+            self.clear_pair_rows()  # pair rows point into the previous list
+        old_keys = [_record_key(curve) for curve in self.curves]
         self.curve_list.clear()
         self.curves = []
-        self.status_label.setText(f"Reading HDF5 metadata from {path}...")
+        self._base_curves = []
+        self._start_load(self.sources, append=False, old_keys=old_keys)
+
+    def add_files(self, paths: list[Path]) -> None:
+        """Append more files/folders to the list; curves already loaded keep their place."""
+        if self.h5_load_worker is not None:
+            self.status_label.setText("An HDF5 file is already being read; add more when it has finished.")
+            return
+        if not self.sources:
+            self.path_edit.setText(str(paths[0]))
+        new = [path for path in paths if path not in self.sources]
+        if not new:
+            self.status_label.setText("Those HDF5 files are already in the list.")
+            return
+        self.sources.extend(new)
+        self._start_load(new, append=True, skip=self._loaded_h5_files())
+
+    def _loaded_h5_files(self) -> set[Path]:
+        return {Path(curve.h5_path).resolve() for curve in self._base_curves if curve.h5_path}
+
+    def _start_load(
+        self,
+        paths: list[Path],
+        append: bool,
+        skip: set[Path] | None = None,
+        old_keys: list[tuple[str, str, int | None]] | None = None,
+    ) -> None:
+        names = ", ".join(path.name for path in paths)
+        self.status_label.setText(f"Reading HDF5 metadata from {names}...")
         self.load_button.setEnabled(False)
-        self.h5_load_worker = H5CurveLoadWorker(path, self)
-        self.h5_load_worker.completed.connect(lambda curves, paths, source=path: self._h5_load_complete(source, curves, paths))
+        self.add_files_button.setEnabled(False)
+        self.h5_load_worker = H5CurveLoadWorker(paths, self, skip=skip)
+        self.h5_load_worker.completed.connect(
+            lambda curves, h5_paths: self._h5_load_complete(paths[0], curves, h5_paths, append=append, old_keys=old_keys)
+        )
         self.h5_load_worker.failed.connect(self._h5_load_failed)
         self.h5_load_worker.finished.connect(self._h5_load_finished)
         self.h5_load_worker.start()
 
-    def _h5_load_complete(self, path: Path, curves: list[H5CurveRecord], h5_paths: list[Path]) -> None:
-        self.curves = curves
-        self._refill_curve_list(select_first=True)
+    def _h5_load_complete(
+        self,
+        path: Path,
+        curves: list[H5CurveRecord],
+        h5_paths: list[Path],
+        append: bool = False,
+        old_keys: list[tuple[str, str, int | None]] | None = None,
+    ) -> None:
+        selected = self._selected_curve_indices() if append else []
+        self._base_curves = (self._base_curves + list(curves)) if append else list(curves)
+        self.curves = _with_file_labels(self._base_curves)
+        if old_keys:
+            self._remap_pair_rows(old_keys)
+        self._refill_curve_list(select_first=not append)
+        if append:
+            self._select_curve_indices(selected)
+        self._refresh_pair_labels()
         self._frame_stability_source_dirty = True
         if self.viewer_tabs.currentIndex() == 1:
             self._load_frame_stability_source()
-        source_text = f" in {len(h5_paths)} HDF5 file(s)" if path.is_dir() else ""
-        self.status_label.setText(f"Found {len(self.curves)} plottable q-data rows{source_text}.")
+        file_count = len(self._loaded_h5_files())
+        self.files_label.setText(f"{file_count} HDF5 file(s), {len(self.curves)} curves")
+        self.files_label.setToolTip("\n".join(sorted(str(p) for p in self._loaded_h5_files())))
+        if append:
+            self.status_label.setText(f"Added {len(curves)} curves from {len(h5_paths)} HDF5 file(s).")
+        else:
+            source_text = f" in {len(h5_paths)} HDF5 file(s)" if len(h5_paths) > 1 or path.is_dir() else ""
+            self.status_label.setText(f"Found {len(self.curves)} plottable q-data rows{source_text}.")
         self.plot_selected()
+
+    def _select_curve_indices(self, indices: list[int]) -> None:
+        wanted = set(indices)
+        for row in range(self.curve_list.count()):
+            item = self.curve_list.item(row)
+            if item.data(QtCore.Qt.ItemDataRole.UserRole) in wanted:
+                item.setSelected(True)
+
+    def _remap_pair_rows(self, old_keys: list[tuple[str, str, int | None]]) -> None:
+        """After Reload, point pair rows at the same curves again; drop rows whose curve is gone."""
+        new_index = {_record_key(curve): index for index, curve in enumerate(self.curves)}
+        for row in reversed(range(self.pair_table.rowCount())):
+            keep = True
+            for column in (1, 2):
+                item = self.pair_table.item(row, column)
+                old = item.data(QtCore.Qt.ItemDataRole.UserRole) if item is not None else None
+                key = old_keys[int(old)] if old is not None and int(old) < len(old_keys) else None
+                if key not in new_index:
+                    keep = False
+                    break
+                item.setData(QtCore.Qt.ItemDataRole.UserRole, new_index[key])
+            if not keep:
+                self.pair_table.removeRow(row)
+
+    def _refresh_pair_labels(self) -> None:
+        for row in range(self.pair_table.rowCount()):
+            for column in (1, 2):
+                item = self.pair_table.item(row, column)
+                index = item.data(QtCore.Qt.ItemDataRole.UserRole) if item is not None else None
+                if index is not None and int(index) < len(self.curves):
+                    item.setText(_compact_curve_label(self.curves[int(index)].label))
+                    item.setToolTip(self.curves[int(index)].label)
 
     def _h5_load_failed(self, message: str) -> None:
         self.status_label.setText(f"Could not read HDF5: {message}")
@@ -392,6 +527,7 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             self.h5_load_worker.deleteLater()
         self.h5_load_worker = None
         self.load_button.setEnabled(True)
+        self.add_files_button.setEnabled(True)
 
     def _viewer_tab_changed(self, index: int) -> None:
         self.curve_controls_action.setEnabled(index == 0)
@@ -462,7 +598,8 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             return
         self.background_record_key = _record_key(record)
         self.background_curve = BackgroundCurve(
-            label=f"{h5_path.name} | {record.label}",
+            # With several files loaded the label already starts with the file.
+            label=record.label if len(self._loaded_h5_files()) > 1 else f"{h5_path.name} | {record.label}",
             h5_path=str(h5_path),
             record=record,
             q=q,
@@ -1050,6 +1187,31 @@ def _read_curve_from_h5_path(h5_path: Path, record: H5CurveRecord) -> tuple[np.n
     if sigma is not None:
         sigma = np.asarray(sigma, dtype=float).reshape(-1)[:n]
     return q, intensity, sigma
+
+
+def _with_file_labels(records: list[H5CurveRecord]) -> list[H5CurveRecord]:
+    """Prefix each label with its file when curves come from more than one HDF5 file.
+
+    The prefix is the file path relative to the folder all loaded files share
+    (without .h5), e.g. ``Pil300K/sample_Pil300K_analysis | ...``.
+    """
+    files = sorted({record.h5_path for record in records if record.h5_path})
+    if len(files) <= 1:
+        return list(records)
+    try:
+        common = os.path.commonpath([str(Path(path).parent) for path in files])
+    except ValueError:  # different drives
+        common = ""
+    labelled: list[H5CurveRecord] = []
+    for record in records:
+        if not record.h5_path:
+            labelled.append(record)
+            continue
+        prefix = _source_label(Path(common), Path(record.h5_path)) if common else Path(record.h5_path).stem
+        if prefix.endswith(".hdf5"):
+            prefix = prefix[: -len(".hdf5")]
+        labelled.append(replace(record, label=f"{prefix} | {record.label}"))
+    return labelled
 
 
 def _record_key(record: H5CurveRecord) -> tuple[str, str, int | None]:
