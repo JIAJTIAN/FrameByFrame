@@ -13,7 +13,20 @@ from pyFAI.detectors import ALL_DETECTORS, detector_factory
 
 
 DEFAULT_DATASET_PATH = "entry/data/data"
-DEFAULT_SAXS_DISTANCE_M = 5.6
+# Typical sample-detector distances, only a starting guess for pyFAI-calib2 (calibrations on file, 2026):
+# SAXS Pil300K 3.53-3.56 m; WAXS Eig1M moves with its stage (0.56-1.25 m). WD_Z is the WAXS stage
+# position, not the distance (WD_Z = 1000 mm when the calibrated distance was 1247 mm).
+DEFAULT_SAXS_DISTANCE_M = 3.55
+DEFAULT_WAXS_DISTANCE_M = 1.2
+
+
+def is_waxs_detector(detector_name: object) -> bool:
+    text = str(detector_name or "").lower()
+    return "eiger" in text or "eig" in text
+
+
+def typical_distance_m(detector_name: object) -> float:
+    return DEFAULT_WAXS_DISTANCE_M if is_waxs_detector(detector_name) else DEFAULT_SAXS_DISTANCE_M
 PATH_KEYS = (
     "path",
     "file",
@@ -142,11 +155,12 @@ def load_hdf5_image(path: str | Path, dataset_path: str = DEFAULT_DATASET_PATH) 
             if getattr(detector, "max_shape", None) == tuple(image.shape):
                 detector_name = type(detector).__name__
                 break
+        distance_m = typical_distance_m(detector_name)
         metadata = {
             "mono_energy_keV": _read_ndattr(handle, "Mono_Energy"),
-            "distance_m": DEFAULT_SAXS_DISTANCE_M,
-            "distance_mm": DEFAULT_SAXS_DISTANCE_M * 1000.0,
-            "distance_source": "fixed_saxs_geometry",
+            "distance_m": distance_m,
+            "distance_mm": distance_m * 1000.0,
+            "distance_source": "typical WAXS distance" if is_waxs_detector(detector_name) else "typical SAXS distance",
             "saxs_point_detector": _read_ndattr(handle, "SPDS"),
             "pixel_size_um": _read_ndattr(handle, "Sx"),
             "pixel_size_y_um": _read_ndattr(handle, "Sy"),
@@ -175,7 +189,7 @@ def load_hdf5_image(path: str | Path, dataset_path: str = DEFAULT_DATASET_PATH) 
             "waxs_detector_position_with_units": _waxs_position_with_units(handle),
             "waxs_distance": _read_ndattr(handle, "WD_Z"),
             "waxs_distance_mm": _read_ndattr(handle, "WD_Z"),
-            "waxs_distance_source": "WD_Z",
+            "waxs_distance_source": "WD_Z stage position (not the sample-detector distance)",
             "motor_readings": _compact_dict({key: _read_ndattr(handle, key) for key in MOTOR_KEYS}),
         }
     return LoadedImage(path=resolved, dataset_path=dataset_path, image=image, metadata=metadata)

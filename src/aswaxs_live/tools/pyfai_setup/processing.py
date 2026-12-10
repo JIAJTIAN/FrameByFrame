@@ -183,11 +183,8 @@ def _geometry_config_from_h5_metadata(metadata: dict[str, Any], image_shape: tup
 
 
 def _integrate_distance_m(metadata: dict[str, Any], detector_name: str) -> float | None:
-    detector_text = detector_name.lower()
-    if "eiger" in detector_text or "eig" in detector_text:
-        waxs_mm = _optional_float(metadata.get("waxs_distance_mm") or metadata.get("waxs_distance"))
-        if waxs_mm and waxs_mm > 0:
-            return waxs_mm * 1e-3
+    # The start distance chosen in the setup tool. WD_Z is not used: it is the WAXS stage
+    # position, offset from the real distance (1000 mm read vs 1247 mm calibrated).
     distance = _optional_float(metadata.get("distance_m"))
     return distance if distance and distance > 0 else None
 

@@ -136,3 +136,45 @@ def test_gui_sums_frames_and_keeps_integration_raw(tmp_path: Path, monkeypatch) 
 
     assert window._analysis_mask()[GAP_ROWS].all()  # integration masks the gaps too
     window.close()
+
+
+def test_start_distance_per_detector_and_remembered_from_poni(tmp_path: Path, monkeypatch) -> None:
+    from aswaxs_live.app.qt import QtWidgets
+    from aswaxs_live.tools.pyfai_setup import gui
+    from aswaxs_live.tools.pyfai_setup.io_utils import load_hdf5_image, typical_distance_m
+    from aswaxs_live.tools.pyfai_setup.processing import _integrate_distance_m
+
+    assert typical_distance_m("Eiger2_1M") == 1.2 and typical_distance_m("Pilatus300k") == 3.55
+    eiger = tmp_path / "eiger.h5"
+    with h5py.File(eiger, "w") as handle:
+        handle["entry/data/data"] = np.zeros((1062, 1028), dtype=np.uint32)  # Eiger2_1M shape
+        handle["entry/instrument/NDAttributes/WD_Z"] = 1000.0  # stage position, not the distance
+    metadata = load_hdf5_image(eiger).metadata
+    assert metadata["detector_name"] == "Eiger2_1M" and metadata["distance_m"] == 1.2
+    assert _integrate_distance_m(metadata, "Eiger2_1M") == 1.2  # WD_Z no longer read as the distance
+
+    monkeypatch.setattr(gui, "PROJECT_ROOT", tmp_path)
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = gui.PreprocessingWindow()
+    window.load_hdf5_file(str(eiger))
+    assert window.start_distance_spin.value() == 1200.0
+    assert "distance_mm=1200.0" in window.calib2_prefill_label.text()
+
+    poni = tmp_path / "waxs.poni"
+    poni.write_text(
+        "poni_version: 2.1\nDetector: Eiger2_1M\nDetector_config: {}\nDistance: 1.2473\nPoni1: 0.1\nPoni2: 0.1\n"
+        "Rot1: 0\nRot2: 0\nRot3: 0\nWavelength: 1.04e-10\n",
+        encoding="utf-8",
+    )
+    window.load_poni_file(poni)
+    assert window.start_distance_spin.value() == 1247.3
+    assert abs(window._metadata_distance_m() - 1.2473) < 1e-9
+    window.close()
+
+    again = gui.PreprocessingWindow()  # next calibration of this detector starts from the last PONI
+    again.load_hdf5_file(str(eiger))
+    assert again.start_distance_spin.value() == 1247.3
+    assert "last PONI" in again.calib2_prefill_label.text()
+    again.start_distance_spin.setValue(900.0)  # hand-entered value goes to calib2
+    assert abs(again._metadata_distance_m() - 0.9) < 1e-9 and "entered" in again.calib2_prefill_label.text()
+    again.close()

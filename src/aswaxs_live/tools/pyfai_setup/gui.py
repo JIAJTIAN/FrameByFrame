@@ -24,7 +24,9 @@ from pyFAI import load as load_poni
 
 from aswaxs_live.app.theme import apply_tool_theme, fit_window_to_available_screen
 
-from .io_utils import DEFAULT_DATASET_PATH, load_hdf5_image
+from aswaxs_live.paths import settings_file
+
+from .io_utils import DEFAULT_DATASET_PATH, load_hdf5_image, typical_distance_m
 from .processing import (
     export_image_as_edf,
     export_mask_as_edf,
@@ -47,6 +49,40 @@ from .ring_enhance import (
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
+SETUP_SETTINGS_NAME = "pyfai_setup_settings.json"
+
+
+def _read_setup_settings() -> dict:
+    try:
+        data = json.loads(settings_file(SETUP_SETTINGS_NAME).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def remembered_distance_m(detector_name: object) -> float | None:
+    """Distance of the last PONI loaded for this detector, if any."""
+    value = _read_setup_settings().get("start_distance_m", {}).get(str(detector_name or "unknown"))
+    try:
+        value = float(value)
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def remember_distance_m(detector_name: object, distance_m: float) -> None:
+    data = _read_setup_settings()
+    distances = data.get("start_distance_m")
+    if not isinstance(distances, dict):
+        distances = {}
+    distances[str(detector_name or "unknown")] = float(distance_m)
+    data["start_distance_m"] = distances
+    path = settings_file(SETUP_SETTINGS_NAME)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    except OSError:
+        pass  # a starting guess is not worth failing over
 
 
 class PreprocessingWindow(QtWidgets.QMainWindow):
@@ -328,6 +364,21 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.calibrant_edit = QtWidgets.QLineEdit("AgBh")
         self.calibrant_edit.setMaximumWidth(120)
         cal_layout.addWidget(self.calibrant_edit)
+        cal_layout.addSpacing(12)
+        cal_layout.addWidget(QtWidgets.QLabel("Start distance:"))
+        self.start_distance_spin = QtWidgets.QDoubleSpinBox()
+        self.start_distance_spin.setRange(10.0, 20000.0)
+        self.start_distance_spin.setDecimals(1)
+        self.start_distance_spin.setSingleStep(10.0)
+        self.start_distance_spin.setSuffix(" mm")
+        self.start_distance_spin.setValue(typical_distance_m(None) * 1000.0)
+        self.start_distance_spin.setToolTip(
+            "Sample-detector distance pyFAI-calib2 starts from. A guess far off (several times) makes calib2\n"
+            "assign the wrong rings. Filled from the last PONI loaded for this detector, otherwise a typical\n"
+            "value (WAXS Eig1M 1200 mm, SAXS Pil300K 3550 mm). The WAXS stage readback WD_Z is not the distance."
+        )
+        self.start_distance_spin.valueChanged.connect(self._start_distance_changed)
+        cal_layout.addWidget(self.start_distance_spin)
         cal_layout.addStretch(1)
         self.calibration_layout.addWidget(cal_row)
         self._build_enhance_group()
@@ -445,6 +496,35 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.compression_combo.currentIndexChanged.connect(self._enhancement_changed)
         self.hot_pixel_check.toggled.connect(self._enhancement_changed)
         self.preview_enhanced_check.toggled.connect(lambda _checked: self._update_image_view())
+
+    def _start_distance_changed(self, value_mm: float) -> None:
+        if self.current_image is None:
+            return
+        self.current_metadata["distance_m"] = float(value_mm) / 1000.0
+        self.current_metadata["distance_mm"] = float(value_mm)
+        if not getattr(self, "_setting_start_distance", False):
+            self.current_metadata["distance_source"] = "entered"
+        self._update_calib2_hints()
+
+    def _update_calib2_hints(self) -> None:
+        detector_text = self.current_metadata.get("detector_name") or "-"
+        energy_text = self.current_metadata.get("mono_energy_keV")
+        distance_text = self.current_metadata.get("distance_mm")
+        self.calib2_prefill_label.setText(
+            f"detector={detector_text}, energy_keV={energy_text if energy_text is not None else '-'}, "
+            f"distance_mm={distance_text if distance_text is not None else '-'} "
+            f"({self.current_metadata.get('distance_source', '-')})"
+        )
+
+    def _set_start_distance(self, distance_m: float, source: str) -> None:
+        self._setting_start_distance = True
+        try:
+            self.start_distance_spin.setValue(float(distance_m) * 1000.0)
+            self._start_distance_changed(self.start_distance_spin.value())
+        finally:
+            self._setting_start_distance = False
+        self.current_metadata["distance_source"] = source
+        self._update_calib2_hints()
 
     def ring_enhancement(self) -> RingEnhancement:
         return RingEnhancement(
@@ -625,10 +705,15 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.file_info_label.setText(f"{loaded.path.name} | shape={loaded.image.shape} | dtype={loaded.image.dtype}")
         detector = loaded.metadata.get("detector_name") or "unknown"
         self.detector_info_label.setText(str(detector))
+        remembered = remembered_distance_m(loaded.metadata.get("detector_name"))
+        if remembered is not None:
+            loaded.metadata["distance_m"] = remembered
+            loaded.metadata["distance_mm"] = remembered * 1000.0
+            loaded.metadata["distance_source"] = "last PONI for this detector"
         distance_source = loaded.metadata.get("distance_source")
         self.metadata_label.setText(
             f"energy_keV={loaded.metadata.get('mono_energy_keV')}, "
-            f"SAXS_distance_m={loaded.metadata.get('distance_m')} ({distance_source}), "
+            f"start distance_m={loaded.metadata.get('distance_m')} ({distance_source}), "
             f"SPDS_point_detector={loaded.metadata.get('saxs_point_detector')}"
         )
         self.detector_position_label.setText(self._format_detector_positions(loaded.metadata))
@@ -640,13 +725,7 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.integrate_output_dir_edit.setText(str(self._default_integrate_output_dir()))
         self.mask_path_label.setText("-")
         self.mask_stats_label.setText("-")
-        detector_text = loaded.metadata.get("detector_name") or "-"
-        energy_text = loaded.metadata.get("mono_energy_keV")
-        distance_text = loaded.metadata.get("distance_mm")
-        self.calib2_prefill_label.setText(
-            f"detector={detector_text}, energy_keV={energy_text if energy_text is not None else '-'}, "
-            f"distance_mm={distance_text if distance_text is not None else '-'}"
-        )
+        self._set_start_distance(float(loaded.metadata["distance_m"]), str(distance_source))
         self._update_image_view()
         self.status_label.setText("HDF5 loaded. You can export EDF, calibrate, mask, or launch pyFAI-integrate with metadata prefilled.")
 
@@ -664,8 +743,8 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
             + format_position(saxs)
             + "\nWAXS detector: "
             + format_position(waxs)
-            + "\nNote: linear motor readings are in mm. SAXS area detector distance is fixed near 5.6 m; "
-            + "SPDS is the SAXS point detector; WD_Z is WAXS distance; WD_RY is WAXS rotation about y."
+            + "\nNote: linear motor readings are in mm. SPDS is the SAXS point detector; WD_Z is the WAXS stage "
+            + "position (not the sample-detector distance); WD_RY is WAXS rotation about y."
         )
 
     def _default_edf_path(self) -> Path:
@@ -776,8 +855,10 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
 
     def _load_poni_dialog(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load PONI", "", "PONI file (*.poni)")
-        if not path:
-            return
+        if path:
+            self.load_poni_file(path)
+
+    def load_poni_file(self, path: str | Path) -> None:
         self.current_poni_path = Path(path).expanduser().resolve()
         try:
             summary = load_poni_summary(self.current_poni_path)
@@ -786,7 +867,17 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
             return
         self.poni_path_label.setText(str(self.current_poni_path))
         self.poni_summary_label.setText(summary)
-        self.status_label.setText("PONI loaded. You can now continue with mask authoring.")
+        message = "PONI loaded. You can now continue with mask authoring."
+        try:
+            distance_m = float(load_poni(str(self.current_poni_path)).dist)
+        except Exception:  # noqa: BLE001
+            distance_m = 0.0
+        if distance_m > 0 and self.current_image is not None:
+            # Next calibration of this detector starts from here.
+            remember_distance_m(self.current_metadata.get("detector_name"), distance_m)
+            self._set_start_distance(distance_m, "last PONI for this detector")
+            message += f" Start distance for {self.current_metadata.get('detector_name') or 'this detector'} set to {distance_m * 1000:.1f} mm."
+        self.status_label.setText(message)
 
     def _export_mask_edf_bridge(self) -> None:
         if self.current_image is None or self.current_file is None:
