@@ -130,6 +130,9 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         # recomputed whenever the set of loaded files changes.
         self._base_curves: list[H5CurveRecord] = []
         self.sources: list[Path] = []  # files/folders opened or added, in order
+        # Taken out of the list by the user; kept out on Reload (files) or until Reload (curves).
+        self._removed_files: set[Path] = set()
+        self._removed_curve_keys: set[tuple[str, str, int | None]] = set()
         self.background_curve: BackgroundCurve | None = None
         self.background_record_key: tuple[str, str, int | None] | None = None
         self._background_pick_mode = False
@@ -154,6 +157,8 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         file_menu.addAction("Open HDF5...", self.browse_file, QtGui.QKeySequence.StandardKey.Open)
         file_menu.addAction("Add HDF5...", self.browse_add_files)
         file_menu.addAction("Add Folder...", self.browse_add_folder)
+        file_menu.addAction("Remove Selected Curves from List", self.remove_selected_curves)
+        file_menu.addAction("Remove HDF5 File(s) of Selected Curves", self.remove_selected_files)
         self.load_button = QtGui.QAction("Reload", self)
         self.load_button.setShortcut(QtGui.QKeySequence.StandardKey.Refresh)
         self.load_button.triggered.connect(self.load_file)
@@ -198,8 +203,18 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             "Curves from every loaded file can be plotted together and used as sample or background."
         )
         self.add_files_button.clicked.connect(self.browse_add_files)
+        self.remove_button = QtWidgets.QPushButton("Remove")
+        self.remove_button.setToolTip(
+            "Take curves out of the left list (the HDF5 files on disk are not changed).\n"
+            "Delete key: remove the selected curves. Right-click the list for the same options."
+        )
+        remove_menu = QtWidgets.QMenu(self.remove_button)
+        remove_menu.addAction("Selected curves", self.remove_selected_curves)
+        remove_menu.addAction("Whole HDF5 file(s) of the selected curves", self.remove_selected_files)
+        self.remove_button.setMenu(remove_menu)
         files_row.addWidget(self.files_label, 1)
         files_row.addWidget(self.add_files_button)
+        files_row.addWidget(self.remove_button)
         left_layout.addLayout(files_row)
 
         source_row = QtWidgets.QHBoxLayout()
@@ -292,6 +307,11 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         self.curve_list.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.curve_list.itemClicked.connect(self._maybe_set_clicked_background)
         self.curve_list.itemDoubleClicked.connect(lambda _item: self.plot_selected())
+        self.curve_list.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.curve_list.customContextMenuRequested.connect(self._show_curve_list_menu)
+        delete_shortcut = QtGui.QShortcut(QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.Delete), self.curve_list)
+        delete_shortcut.setContext(QtCore.Qt.ShortcutContext.WidgetShortcut)
+        delete_shortcut.activated.connect(self.remove_selected_curves)
         left_layout.addWidget(self.curve_list, 2)
 
         pair_label = QtWidgets.QLabel("Sample - background pairs")
@@ -414,7 +434,9 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             if not path_text:
                 return
             self.sources = [Path(path_text)]
+            self._removed_files = set()
             self.clear_pair_rows()  # pair rows point into the previous list
+        self._removed_curve_keys = set()
         old_keys = [_record_key(curve) for curve in self.curves]
         self.curve_list.clear()
         self.curves = []
@@ -428,12 +450,19 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             return
         if not self.sources:
             self.path_edit.setText(str(paths[0]))
-        new = [path for path in paths if path not in self.sources]
+        # Adding a file again (or its folder) brings back a file removed earlier.
+        added = [Path(path).resolve() for path in paths]
+        self._removed_files = {
+            path for path in self._removed_files if not any(path == root or root in path.parents for root in added)
+        }
+        loaded = self._loaded_h5_files()
+        # A folder is read again (files already listed are skipped) so removed files come back.
+        new = [path for path in paths if Path(path).is_dir() or Path(path).resolve() not in loaded]
         if not new:
             self.status_label.setText("Those HDF5 files are already in the list.")
             return
-        self.sources.extend(new)
-        self._start_load(new, append=True, skip=self._loaded_h5_files())
+        self.sources.extend(path for path in new if path not in self.sources)
+        self._start_load(new, append=True, skip=loaded)
 
     def _loaded_h5_files(self) -> set[Path]:
         return {Path(curve.h5_path).resolve() for curve in self._base_curves if curve.h5_path}
@@ -466,6 +495,7 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         old_keys: list[tuple[str, str, int | None]] | None = None,
     ) -> None:
         selected = self._selected_curve_indices() if append else []
+        curves = [curve for curve in curves if self._keep_curve(curve)]
         self._base_curves = (self._base_curves + list(curves)) if append else list(curves)
         self.curves = _with_file_labels(self._base_curves)
         if old_keys:
@@ -477,15 +507,88 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         self._frame_stability_source_dirty = True
         if self.viewer_tabs.currentIndex() == 1:
             self._load_frame_stability_source()
-        file_count = len(self._loaded_h5_files())
-        self.files_label.setText(f"{file_count} HDF5 file(s), {len(self.curves)} curves")
-        self.files_label.setToolTip("\n".join(sorted(str(p) for p in self._loaded_h5_files())))
+        self._update_files_label()
         if append:
             self.status_label.setText(f"Added {len(curves)} curves from {len(h5_paths)} HDF5 file(s).")
         else:
             source_text = f" in {len(h5_paths)} HDF5 file(s)" if len(h5_paths) > 1 or path.is_dir() else ""
             self.status_label.setText(f"Found {len(self.curves)} plottable q-data rows{source_text}.")
         self.plot_selected()
+
+    def _update_files_label(self) -> None:
+        files = self._loaded_h5_files()
+        if not self.curves:
+            self.files_label.setText("No HDF5 loaded")
+            self.files_label.setToolTip("")
+            return
+        self.files_label.setText(f"{len(files)} HDF5 file(s), {len(self.curves)} curves")
+        self.files_label.setToolTip("\n".join(sorted(str(p) for p in files)))
+
+    def _keep_curve(self, curve: H5CurveRecord) -> bool:
+        if _record_key(curve) in self._removed_curve_keys:
+            return False
+        return not (curve.h5_path and Path(curve.h5_path).resolve() in self._removed_files)
+
+    def _show_curve_list_menu(self, position: QtCore.QPoint) -> None:
+        item = self.curve_list.itemAt(position)
+        if item is not None and not item.isSelected():
+            self.curve_list.clearSelection()
+            item.setSelected(True)
+        count = len(self._selected_curve_indices())
+        menu = QtWidgets.QMenu(self.curve_list)
+        curves_action = menu.addAction(f"Remove {count} selected curve(s) from list", self.remove_selected_curves)
+        files_action = menu.addAction("Remove whole HDF5 file(s) of the selection", self.remove_selected_files)
+        curves_action.setEnabled(count > 0)
+        files_action.setEnabled(count > 0)
+        menu.exec(self.curve_list.viewport().mapToGlobal(position))
+
+    def remove_selected_curves(self) -> None:
+        """Take the selected curves out of the list; Reload brings them back."""
+        selected = self._selected_curve_indices()
+        if not selected:
+            self.status_label.setText("Select the curves to remove from the list.")
+            return
+        keys = {_record_key(self.curves[index]) for index in selected}
+        self._removed_curve_keys |= keys
+        self._apply_removal(f"Removed {len(keys)} curve(s) from the list (Reload brings them back).")
+
+    def remove_selected_files(self) -> None:
+        """Unload every curve of the HDF5 files the selected curves come from."""
+        selected = self._selected_curve_indices()
+        files = {Path(self.curves[index].h5_path).resolve() for index in selected if self.curves[index].h5_path}
+        if not files:
+            self.status_label.setText("Select a curve from each HDF5 file to remove.")
+            return
+        self._removed_files |= files
+        # A file opened or added on its own is no longer a source; files found in a folder stay
+        # filtered out by _removed_files when the folder is read again.
+        self.sources = [source for source in self.sources if Path(source).resolve() not in files]
+        names = ", ".join(sorted(path.name for path in files))
+        self._apply_removal(f"Removed {len(files)} HDF5 file(s) from the list: {names}")
+
+    def _apply_removal(self, message: str) -> None:
+        if self.h5_load_worker is not None:
+            self.status_label.setText("An HDF5 file is still being read; remove curves when it has finished.")
+            return
+        old_keys = [_record_key(curve) for curve in self.curves]
+        self._base_curves = [curve for curve in self._base_curves if self._keep_curve(curve)]
+        self.curves = _with_file_labels(self._base_curves)
+        self._remap_pair_rows(old_keys)  # drops pairs that used a removed curve
+        self._refresh_pair_labels()
+        self._refill_curve_list()  # list rows point at the new indices before anything restyles them
+        if self.background_record_key is not None and self._curve_index_for_key(self.background_record_key) is None:
+            self.clear_background()
+        files = self._loaded_h5_files()
+        current = Path(self.path_edit.text().strip()).resolve() if self.path_edit.text().strip() else None
+        if files and (current is None or (current.is_file() and current not in files)):
+            self.path_edit.setText(str(sorted(files)[0]))
+            self._frame_stability_source_dirty = True
+        if not files and not self._removed_curve_keys:  # every file removed: back to an empty viewer
+            self.sources = []
+            self.path_edit.clear()
+        self._update_files_label()
+        self.plot_selected()
+        self.status_label.setText(message)
 
     def _select_curve_indices(self, indices: list[int]) -> None:
         wanted = set(indices)
