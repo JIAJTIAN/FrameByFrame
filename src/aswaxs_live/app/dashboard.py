@@ -1611,7 +1611,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.frame_spin = self._spin(1, 999, 10)
         _sequence_page, sequence_layout = step_page("Confirm sequence and output")
         seq_help = QtWidgets.QLabel(
-            "Energies: number of distinct X-ray energies in the ASAXS scan (set to 1 for plain SAXS). "
+            "Energies: number of distinct X-ray energies in the ASAXS scan (SAXS only: always 1, not asked). "
             "Groups per energy: number of sample/solvent/calibration positions measured at each energy. "
             "Frames per measurement: how many detector exposures are averaged per position. "
             "The total frame count is shown below so you can verify the sequence matches your run plan."
@@ -1632,12 +1632,19 @@ class DashboardWindow(QtWidgets.QMainWindow):
         sequence_layout.addWidget(seq_help)
         sequence_group = QtWidgets.QGroupBox("Acquisition Sequence")
         sequence_grid = QtWidgets.QGridLayout(sequence_group)
+        self.energy_label = QtWidgets.QLabel("Energies")
+        # SAXS only measures one energy: the Energies field is hidden and fixed at 1.
+        self.saxs_energy_note = QtWidgets.QLabel("SAXS only: 1 energy")
+        self.saxs_energy_note.setObjectName("BuilderReview")
+        self.saxs_energy_note.setVisible(False)
+        self._asaxs_energy_count = self.energy_spin.value()
         for column, (label, widget) in enumerate(
-            [("Energies", self.energy_spin), ("Groups per energy", self.group_spin), ("Frames per measurement", self.frame_spin)]
+            [(self.energy_label, self.energy_spin), ("Groups per energy", self.group_spin), ("Frames per measurement", self.frame_spin)]
         ):
-            sequence_grid.addWidget(QtWidgets.QLabel(label), 0, column)
+            sequence_grid.addWidget(label if isinstance(label, QtWidgets.QLabel) else QtWidgets.QLabel(label), 0, column)
             sequence_grid.addWidget(widget, 1, column, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
             sequence_grid.setColumnStretch(column, 1)
+        sequence_grid.addWidget(self.saxs_energy_note, 1, 0, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
         self.sequence_summary_label = QtWidgets.QLabel()
         self.sequence_summary_label.setObjectName("BuilderReview")
         self.sequence_summary_label.setWordWrap(True)
@@ -1721,7 +1728,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.capillary_spin = self._double_spin(0.0001, 100.0, 0.15)
         self.gc_thickness_spin = self._double_spin(0.0001, 100.0, 0.1055)
         self.capillary_spin.setToolTip(
-            "Sample/tube path thickness stored in XAnoS output for downstream CF/thickness scaling."
+            "Sample/tube path thickness stored in XAnoS output for downstream CF/thickness scaling.\n"
+            "Solution in a capillary: the capillary's inner diameter. Solid sample: the solid's own thickness."
         )
         self.gc_thickness_spin.setToolTip(
             "Glassy-carbon standard thickness used when fitting the calibration factor (CF)."
@@ -1739,7 +1747,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
         calibration_help = QtWidgets.QLabel(
             "PONI defines detector geometry; masks exclude invalid pixels. Sample thickness is the sample/tube "
             "path length stored for downstream XAnoS CF/thickness scaling; it is not applied to the exported "
-            "intensity here. GC thickness is used when fitting the glassy-carbon calibration factor."
+            "intensity here. For a solid sample, enter the solid's own thickness, not a capillary's. "
+            "GC thickness is used when fitting the glassy-carbon calibration factor."
         )
         calibration_help.setWordWrap(True)
         calibration_help.setObjectName("BuilderReview")
@@ -1815,6 +1824,12 @@ class DashboardWindow(QtWidgets.QMainWindow):
 
         self.pair_table = QtWidgets.QTableWidget(0, 3)
         self.pair_table.setHorizontalHeaderLabels(["Output name", "Sample group", "Solvent group"])
+        solvent_header = self.pair_table.horizontalHeaderItem(2)
+        if solvent_header is not None:
+            solvent_header.setToolTip(
+                "Group subtracted from the sample: the matched solvent/buffer.\n"
+                "Solid sample: its background, i.e. the empty holder group, or the Air group if free-standing."
+            )
         self.pair_table.horizontalHeader().setStretchLastSection(True)
         pair_buttons = QtWidgets.QHBoxLayout()
         rack_helper = QtWidgets.QPushButton("Visual Rack Builder")
@@ -1837,7 +1852,11 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "GC = glassy-carbon standard (used to compute the absolute scaling factor). "
             "Air = air-background measurement. Empty = empty-cell background. Use 0 if a position is absent. "
             "Sample/solvent pairs: each row names one output file; the sample group scatters from the solution, "
-            "the solvent group is the matched buffer — subtracted to give the net macromolecule signal."
+            "the solvent group is the matched buffer — subtracted to give the net macromolecule signal. "
+            "The result is sample − solvent (the Empty group cancels). "
+            "Solid sample (no solvent): put its background in the Solvent column — the empty holder group "
+            "(tape, window) if the solid is mounted, otherwise the Air group. Reusing the Air or Empty group "
+            "there is allowed. Enter the solid's thickness as Sample thickness."
         )
         samples_help.setWordWrap(True)
         samples_help.setObjectName("BuilderReview")
@@ -1871,6 +1890,13 @@ class DashboardWindow(QtWidgets.QMainWindow):
         pair_layout.setContentsMargins(0, 0, 0, 0)
         pair_layout.addWidget(self.pair_table_label)
         pair_layout.addWidget(self.pair_table, 1)
+        self.solid_sample_hint = QtWidgets.QLabel(
+            "Solid sample, no solvent? Use its background as the solvent group: the empty holder "
+            "(tape, window) if mounted, otherwise the Air group. Set Sample thickness to the solid's thickness."
+        )
+        self.solid_sample_hint.setWordWrap(True)
+        self.solid_sample_hint.setObjectName("BuilderReview")
+        pair_layout.addWidget(self.solid_sample_hint)
         pair_layout.addLayout(pair_buttons)
         samples_columns.addWidget(pair_panel, 1)
         samples_layout.addLayout(samples_columns, 1)
@@ -1963,9 +1989,14 @@ class DashboardWindow(QtWidgets.QMainWindow):
         source_count = len(self._files_from_edit(self.pil_files_edit)) + len(self._files_from_edit(self.eig_files_edit))
         source = f"{source_count} selected HDF5 files" if source_count else "raw folder fallback"
         action = "Update the selected queue task" if self.editing_index is not None else "Add this task to the queue"
+        energies = (
+            f"{self.energy_spin.value()} energies"
+            if self.reduction_mode_combo.currentData() == "asaxs"
+            else "1 energy (SAXS only)"
+        )
         self.builder_review_label.setText(
             f"<b>{task_name}</b><br>{mode} | {detectors} | {source}<br>"
-            f"{self.energy_spin.value()} energies | {self.group_spin.value()} groups | "
+            f"{energies} | {self.group_spin.value()} groups | "
             f"{self.frame_spin.value()} frames per measurement<br><br>{action}. Final validation runs before submission."
         )
 
@@ -2124,6 +2155,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self._set_files_edit(self.pil_files_edit, payload.get("pil300k_files", []))
             self._set_files_edit(self.eig_files_edit, payload.get("eig1m_files", []))
             self.energy_spin.setValue(int(payload.get("num_energies", self.energy_spin.value())))
+            self._apply_energy_rule()
             self.group_spin.setValue(int(payload.get("num_groups", self.group_spin.value())))
             self.frame_spin.setValue(int(payload.get("num_frames", self.frame_spin.value())))
             self.pil_poni_edit.setText(str(payload.get("pil300k_poni", self.pil_poni_edit.text())))
@@ -2214,7 +2246,24 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.pair_table_label.setText(
             "ASAXS sample/solvent pairs" if is_asaxs else "SAXS XAnos output name (first row used; groups ignored)"
         )
+        self.solid_sample_hint.setVisible(is_asaxs)
+        self._apply_energy_rule()
         self.schedule_save_builder_settings()
+
+    def _apply_energy_rule(self) -> None:
+        """SAXS only measures one energy: hide the Energies field and fix it at 1; ASAXS restores the last count."""
+        is_asaxs = self.reduction_mode_combo.currentData() == "asaxs"
+        was_hidden = self.energy_spin.isHidden()
+        if is_asaxs:
+            if was_hidden:
+                self.energy_spin.setValue(max(1, self._asaxs_energy_count))
+        else:
+            if not was_hidden and self.energy_spin.value() > 1:
+                self._asaxs_energy_count = self.energy_spin.value()
+            self.energy_spin.setValue(1)
+        self.energy_label.setVisible(is_asaxs)
+        self.energy_spin.setVisible(is_asaxs)
+        self.saxs_energy_note.setVisible(not is_asaxs)
 
     def open_rack_builder(self) -> None:
         dialog = RackBuilderDialog(
@@ -2529,7 +2578,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             task_name=self.task_name_edit.text().strip() or safe_name(Path(self.raw_folder_edit.text()).name),
             raw_folder=self.raw_folder_edit.text().strip(),
             output_dir=self.output_dir_edit.text().strip(),
-            num_energies=self.energy_spin.value(),
+            num_energies=self.energy_spin.value() if is_asaxs else 1,
             num_groups=self.group_spin.value(),
             num_frames=self.frame_spin.value(),
             pil300k_poni=self.pil_poni_edit.text().strip(),
@@ -3173,6 +3222,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self._set_files_edit(self.pil_files_edit, task.pil300k_files)
             self._set_files_edit(self.eig_files_edit, task.eig1m_files)
             self.energy_spin.setValue(task.num_energies)
+            self._apply_energy_rule()
             self.group_spin.setValue(task.num_groups)
             self.frame_spin.setValue(task.num_frames)
             self.pil_poni_edit.setText(task.pil300k_poni)

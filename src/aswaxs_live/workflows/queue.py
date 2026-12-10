@@ -236,6 +236,10 @@ def _file_count_problem(detector: str, count: int, task: TaskSpec, *, selected: 
     return base
 
 
+# Roles whose group may also be a pair's solvent group (solid sample: no solvent, background = air/holder).
+SOLVENT_MAY_REUSE_ROLES = frozenset({"Air", "Empty"})
+
+
 def _group_role_problems(task: TaskSpec) -> list[str]:
     problems: list[str] = []
     role_groups = {
@@ -257,7 +261,8 @@ def _group_role_problems(task: TaskSpec) -> list[str]:
         for label, group in [("sample", pair.sample_group), ("solvent", pair.solvent_group)]:
             if group < 1 or group > task.num_groups:
                 problems.append(f"ASAXS pair {pair.output_name}: {label} group {group} is outside 1-{task.num_groups}")
-            if group in seen:
+            # A solid sample's solvent is its background: the Air or Empty group may be reused.
+            if group in seen and not (label == "solvent" and seen[group] in SOLVENT_MAY_REUSE_ROLES):
                 problems.append(f"ASAXS pair {pair.output_name}: {label} group {group} is also {seen[group]} group")
         if pair.sample_group == pair.solvent_group:
             problems.append(f"ASAXS pair {pair.output_name}: sample and solvent are both group {pair.sample_group}")

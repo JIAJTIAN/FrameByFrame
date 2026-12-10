@@ -366,10 +366,20 @@ def asaxs_role_for_group(group_index: int, args: argparse.Namespace) -> str:
     return "+".join(roles) if roles else "unassigned"
 
 
+# A solid sample has no solvent: its background (air, or the empty holder) is
+# measured once and may serve both as the shared air/empty group and as the
+# pair's solvent group. The result is then sample - that background.
+SOLVENT_MAY_SHARE = (frozenset({"air", "water"}), frozenset({"empty_cell", "water"}))
+
+
 def validate_asaxs_group_roles(args: argparse.Namespace) -> None:
     """Stop ASAXS reduction when different scientific roles share a group."""
     roles = asaxs_group_roles(args)
-    collisions = {group: names for group, names in roles.items() if len(names) > 1}
+    collisions = {
+        group: names
+        for group, names in roles.items()
+        if len(names) > 1 and frozenset(names) not in SOLVENT_MAY_SHARE
+    }
     if collisions:
         details = "; ".join(f"group {group}: {', '.join(names)}" for group, names in sorted(collisions.items()))
         raise ValueError(
@@ -425,7 +435,8 @@ def extraction_recipes(args: argparse.Namespace) -> list[ExtractionRecipe]:
                 continue
             if int(recipe.sample_group) == int(group):
                 raise ValueError(f"ASAXS output {name}: sample group {recipe.sample_group} overlaps shared {role} group.")
-            if recipe.water_group not in {None, 0} and int(recipe.water_group) == int(group):
+            # Solvent = air or empty group is allowed (solid sample); only GC is never a solvent.
+            if role == "gc" and recipe.water_group not in {None, 0} and int(recipe.water_group) == int(group):
                 raise ValueError(f"ASAXS output {name}: solvent group {recipe.water_group} overlaps shared {role} group.")
         if recipe.water_group not in {None, 0} and int(recipe.water_group) == int(recipe.sample_group):
             raise ValueError(f"ASAXS output {name}: sample and solvent groups are the same.")
