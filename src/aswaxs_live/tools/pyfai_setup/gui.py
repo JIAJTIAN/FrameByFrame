@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -36,6 +37,13 @@ from .processing import (
     save_mask,
     write_pyfai_integrate_config,
 )
+from .ring_enhance import (
+    RingEnhancement,
+    display_limits,
+    enhance_rings,
+    invalid_pixel_mask,
+    sum_frames,
+)
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
@@ -59,6 +67,11 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.current_integrate_config_path: Path | None = None
         self.current_integrate_output_dir: Path | None = None
         self.current_radial_curve: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None
+        # Extra calibrant frames summed with the loaded one for ring picking only.
+        self.extra_frames: list[tuple[Path, np.ndarray]] = []
+        self.current_calib_edf_path: Path | None = None
+        self.current_calib_mask_path: Path | None = None
+        self._enhanced_cache: tuple[tuple, np.ndarray, np.ndarray] | None = None
         self._calib2_process = None
         self._drawmask_process = None
         self._integrate_process = None
@@ -217,6 +230,8 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
     def _step_changed(self, index: int) -> None:
         self.step_back_button.setEnabled(index > 0)
         self.step_next_button.setVisible(index < self.tabs.count() - 1)
+        if getattr(self, "current_image", None) is not None and hasattr(self, "preview_enhanced_check"):
+            self._update_image_view()
 
     def _build_integrate_group(self) -> None:
         settings_box = QtWidgets.QGroupBox("Integration Settings")
@@ -315,6 +330,7 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         cal_layout.addWidget(self.calibrant_edit)
         cal_layout.addStretch(1)
         self.calibration_layout.addWidget(cal_row)
+        self._build_enhance_group()
 
         export_button = QtWidgets.QPushButton("1.  Export EDF Bridge")
         export_button.clicked.connect(self._export_current_edf)
@@ -354,6 +370,167 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.poni_path_label = _cal_row("PONI")
         self.poni_summary_label = _cal_row("PONI summary")
         self.calibration_layout.addWidget(status_box)
+
+    def _build_enhance_group(self) -> None:
+        box = self.enhance_box = QtWidgets.QGroupBox("Enhance rings for pyFAI-calib2")
+        box.setCheckable(True)
+        box.setChecked(True)
+        box.setToolTip(
+            "pyFAI-calib2 picks a ring as connected pixels brighter than a blurred copy of the image.\n"
+            "In a noisy, count-starved frame those pixels break into specks, so it cannot follow a ring\n"
+            "your eye sees. Smoothing and background removal join them into a band again.\n"
+            "Ring positions are kept; only the image given to calib2 changes."
+        )
+        form = QtWidgets.QFormLayout(box)
+        defaults = RingEnhancement()
+
+        frames_row = QtWidgets.QWidget()
+        frames_layout = QtWidgets.QHBoxLayout(frames_row)
+        frames_layout.setContentsMargins(0, 0, 0, 0)
+        self.frames_label = QtWidgets.QLabel("1 frame")
+        add_frames = QtWidgets.QPushButton("Add Frames...")
+        add_frames.setToolTip("Sum more exposures of the same calibrant: more counts in the weak rings.")
+        add_frames.clicked.connect(self._browse_extra_frames)
+        clear_frames = QtWidgets.QPushButton("Clear")
+        clear_frames.clicked.connect(self._clear_extra_frames)
+        frames_layout.addWidget(self.frames_label, 1)
+        frames_layout.addWidget(add_frames)
+        frames_layout.addWidget(clear_frames)
+
+        self.smooth_spin = QtWidgets.QDoubleSpinBox()
+        self.smooth_spin.setRange(0.0, 20.0)
+        self.smooth_spin.setSingleStep(0.5)
+        self.smooth_spin.setDecimals(1)
+        self.smooth_spin.setSuffix(" px")
+        self.smooth_spin.setSpecialValueText("off")
+        self.smooth_spin.setValue(defaults.smooth_px)
+        self.smooth_spin.setToolTip("Gaussian sigma. 2-4 px for noisy WAXS frames; keep it well below the ring spacing.")
+        self.background_spin = QtWidgets.QDoubleSpinBox()
+        self.background_spin.setRange(0.0, 300.0)
+        self.background_spin.setSingleStep(5.0)
+        self.background_spin.setDecimals(0)
+        self.background_spin.setSuffix(" px")
+        self.background_spin.setSpecialValueText("off")
+        self.background_spin.setValue(defaults.background_px)
+        self.background_spin.setToolTip(
+            "Width of the smooth background removed (diffuse scattering, beamstop halo).\n"
+            "Use several times the ring width; 0 = off."
+        )
+        self.compression_combo = QtWidgets.QComboBox()
+        for label, value in (("square root", "sqrt"), ("log", "log"), ("none", "none")):
+            self.compression_combo.addItem(label, value)
+        self.compression_combo.setToolTip("Brings weak outer rings closer to the strong inner ones.")
+        self.hot_pixel_check = QtWidgets.QCheckBox("Remove hot pixels (3x3 median)")
+        self.preview_enhanced_check = QtWidgets.QCheckBox("Show the calib2 image in the view")
+        self.preview_enhanced_check.setChecked(True)
+        note = QtWidgets.QLabel(
+            "Used only for picking rings in calib2. Integration and the reduction use the raw image. "
+            "Detector gaps and overflow pixels are always masked."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("BuilderReview")
+
+        form.addRow("Frames", frames_row)
+        form.addRow("Smoothing", self.smooth_spin)
+        form.addRow("Background", self.background_spin)
+        form.addRow("Intensity", self.compression_combo)
+        form.addRow("", self.hot_pixel_check)
+        form.addRow("", self.preview_enhanced_check)
+        form.addRow(note)
+        self.calibration_layout.addWidget(box)
+
+        box.toggled.connect(self._enhancement_changed)
+        self.smooth_spin.valueChanged.connect(self._enhancement_changed)
+        self.background_spin.valueChanged.connect(self._enhancement_changed)
+        self.compression_combo.currentIndexChanged.connect(self._enhancement_changed)
+        self.hot_pixel_check.toggled.connect(self._enhancement_changed)
+        self.preview_enhanced_check.toggled.connect(lambda _checked: self._update_image_view())
+
+    def ring_enhancement(self) -> RingEnhancement:
+        return RingEnhancement(
+            enabled=self.enhance_box.isChecked(),
+            smooth_px=float(self.smooth_spin.value()),
+            background_px=float(self.background_spin.value()),
+            compression=str(self.compression_combo.currentData() or "sqrt"),
+            hot_pixel_filter=self.hot_pixel_check.isChecked(),
+        )
+
+    def _enhancement_changed(self, *_args) -> None:
+        self.current_calib_edf_path = None  # re-exported with the new settings
+        if self.preview_enhanced_check.isChecked():
+            self._update_image_view()
+
+    def _browse_extra_frames(self) -> None:
+        if self.current_image is None or self.current_file is None:
+            self.status_label.setText("Load an HDF5 file before adding frames.")
+            return
+        paths, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Add calibrant frames to sum", str(self.current_file.parent), "HDF5 files (*.h5 *.hdf5)"
+        )
+        if paths:
+            self.add_extra_frames([Path(path) for path in paths])
+
+    def add_extra_frames(self, paths: list[Path]) -> None:
+        """Sum more frames of the same calibrant with the loaded one (ring picking only)."""
+        if self.current_image is None or self.current_file is None:
+            return
+        dataset_path = self.current_dataset_path or DEFAULT_DATASET_PATH
+        known = {self.current_file.resolve(), *(path.resolve() for path, _image in self.extra_frames)}
+        added, problems = 0, []
+        for path in paths:
+            resolved = Path(path).expanduser().resolve()
+            if resolved in known:
+                continue
+            try:
+                image = load_hdf5_image(resolved, dataset_path=dataset_path).image
+            except Exception as exc:  # noqa: BLE001
+                problems.append(f"{resolved.name}: {exc}")
+                continue
+            if image.shape != self.current_image.shape:
+                problems.append(f"{resolved.name}: shape {image.shape} differs from {self.current_image.shape}")
+                continue
+            self.extra_frames.append((resolved, image))
+            known.add(resolved)
+            added += 1
+        self._frames_changed()
+        message = f"Added {added} frame(s); summing {len(self.extra_frames) + 1} for calib2."
+        if problems:
+            message += " Skipped: " + "; ".join(problems)
+        self.status_label.setText(message)
+
+    def _clear_extra_frames(self) -> None:
+        self.extra_frames = []
+        self._frames_changed()
+
+    def _frames_changed(self) -> None:
+        count = len(self.extra_frames) + 1
+        self.frames_label.setText("1 frame" if count == 1 else f"{count} frames summed")
+        self.frames_label.setToolTip(
+            "\n".join(str(path) for path in [self.current_file, *(p for p, _i in self.extra_frames)] if path)
+        )
+        self._enhanced_cache = None
+        self._enhancement_changed()
+
+    def calibration_image(self) -> tuple[np.ndarray, np.ndarray]:
+        """(image for calib2, invalid-pixel mask): summed frames, enhanced when enabled."""
+        assert self.current_image is not None
+        settings = self.ring_enhancement()
+        key = (len(self.extra_frames), tuple(sorted(settings.to_record().items())))
+        if self._enhanced_cache is not None and self._enhanced_cache[0] == key:
+            return self._enhanced_cache[1], self._enhanced_cache[2]
+        summed, invalid = sum_frames([self.current_image, *(image for _path, image in self.extra_frames)])
+        image = enhance_rings(summed, invalid, settings)
+        self._enhanced_cache = (key, image, invalid)
+        return image, invalid
+
+    def _analysis_mask(self) -> np.ndarray | None:
+        """User mask plus pixels that never hold data (gaps, overflow); None when nothing is masked."""
+        if self.current_image is None:
+            return None
+        mask = invalid_pixel_mask(self.current_image)
+        if self.current_mask is not None and self.current_mask.shape == mask.shape:
+            mask = mask | self.current_mask.astype(bool)
+        return mask if mask.any() else None
 
     def _build_mask_group(self) -> None:
         export_mask_edf_button = QtWidgets.QPushButton("1.  Export Mask EDF Bridge")
@@ -438,6 +615,10 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.current_integrate_config_path = None
         self.current_integrate_output_dir = None
         self.current_radial_curve = None
+        self.current_calib_edf_path = None
+        self.extra_frames = []
+        self._enhanced_cache = None
+        self._frames_changed()
 
         self.file_path_edit.setText(str(loaded.path))
         self.dataset_path_edit.setText(loaded.dataset_path)
@@ -528,22 +709,51 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         path = self._default_edf_path()
         export_image_as_edf(path, self.current_image, metadata=self.current_metadata)
         self.current_edf_path = path
-        self.edf_path_label.setText(str(path))
-        self.status_label.setText(f"Exported EDF bridge to {path.name}.")
+        calib_path = self._export_calibration_edf()
+        self.edf_path_label.setText(str(calib_path))
+        self.status_label.setText(f"Exported EDF bridge to {path.name}; calib2 image {calib_path.name}.")
+
+    def _export_calibration_edf(self) -> Path:
+        """Write the image calib2 opens, its mask (gaps + user mask) and a note of how it was made."""
+        assert self.current_image is not None and self.current_file is not None
+        image, invalid = self.calibration_image()
+        settings = self.ring_enhancement()
+        bridge = self._pyfai_bridge_dir()
+        stem = self.current_file.stem
+        path = bridge / f"{stem}.pyfai_calib_image.edf"
+        export_image_as_edf(path, image, metadata=self.current_metadata)
+        mask = invalid.copy()
+        if self.current_mask is not None and self.current_mask.shape == mask.shape:
+            mask |= self.current_mask.astype(bool)
+        self.current_calib_mask_path = bridge / f"{stem}.pyfai_calib_mask.edf" if mask.any() else None
+        if self.current_calib_mask_path is not None:
+            export_mask_as_edf(self.current_calib_mask_path, mask)
+        record = {
+            "purpose": "image for pyFAI-calib2 ring picking only; integrate the raw frames",
+            "source_files": [str(self.current_file), *(str(p) for p, _image in self.extra_frames)],
+            "frames_summed": len(self.extra_frames) + 1,
+            "enhancement": settings.to_record(),
+            "invalid_pixels_masked": int(invalid.sum()),
+            "user_mask_included": self.current_mask is not None,
+        }
+        (bridge / f"{stem}.pyfai_calib_image.json").write_text(json.dumps(record, indent=2), encoding="utf-8")
+        self.current_calib_edf_path = path
+        return path
 
     def _launch_calib2(self) -> None:
         if self.current_image is None or self.current_file is None:
             self.status_label.setText("Load an HDF5 file before launching pyFAI-calib2.")
             return
-        if self.current_edf_path is None or not self.current_edf_path.exists():
-            self._export_current_edf()
-        mask_path = None
-        if self.current_mask is not None and self.current_file is not None:
-            mask_path = self._pyfai_bridge_dir() / f"{self.current_file.stem}.pyfai_mask.edf"
-            export_mask_as_edf(mask_path, self.current_mask)
+        try:
+            calib_edf = self._export_calibration_edf()  # always matches the current settings
+        except Exception as exc:  # noqa: BLE001
+            self.status_label.setText(f"Failed to prepare the calib2 image: {exc}")
+            return
+        self.edf_path_label.setText(str(calib_edf))
+        mask_path = self.current_calib_mask_path
         try:
             self._calib2_process = launch_pyfai_calib2(
-                edf_path=self.current_edf_path,
+                edf_path=calib_edf,
                 calibrant=self.calibrant_edit.text().strip() or "AgBh",
                 detector_name=self.current_metadata.get("detector_name"),
                 energy_kev=self._metadata_float("mono_energy_keV"),
@@ -553,9 +763,15 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             self.status_label.setText(f"Failed to launch pyFAI-calib2: {exc}")
             return
+        settings = self.ring_enhancement()
+        how = (
+            f"enhanced (smoothing {settings.smooth_px:g} px, background {settings.background_px:g} px, {settings.compression})"
+            if settings.enabled
+            else "raw"
+        )
         self.status_label.setText(
-            f"pyFAI-calib2 launched on {self.current_edf_path.name} with detector/energy/distance prefilled when available. "
-            f"Save the .poni from pyFAI, then load it here."
+            f"pyFAI-calib2 launched on the {how} image of {len(self.extra_frames) + 1} frame(s), "
+            f"detector gaps masked. Save the .poni from pyFAI, then load it here."
         )
 
     def _load_poni_dialog(self) -> None:
@@ -603,9 +819,10 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         if self.current_edf_path is None or not self.current_edf_path.exists():
             self._export_current_edf()
         mask_path = None
-        if self.current_mask is not None:
+        integrate_mask = self._analysis_mask()
+        if integrate_mask is not None:
             mask_path = self._pyfai_bridge_dir() / f"{self.current_file.stem}.pyfai_integrate_mask.edf"
-            export_mask_as_edf(mask_path, self.current_mask)
+            export_mask_as_edf(mask_path, integrate_mask)
         config_path = self._default_integrate_config_path()
         output_dir = Path(self.integrate_output_dir_edit.text().strip()).expanduser() if self.integrate_output_dir_edit.text().strip() else self._default_integrate_output_dir()
         try:
@@ -643,7 +860,7 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         if self.current_poni_path is None or not self.current_poni_path.exists():
             self.status_label.setText("Load a calibrated PONI before native radial integration.")
             return
-        mask = self.current_mask.astype(bool) if self.current_mask is not None else None
+        mask = self._analysis_mask()
         try:
             ai = load_poni(str(self.current_poni_path))
             variance = np.abs(np.asarray(self.current_image, dtype=np.float32))
@@ -756,11 +973,23 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         if self.current_image is None:
             self.canvas.draw_idle()
             return
-        self.image_ax.imshow(self.current_image, cmap="magma", origin="lower")
+        show_calib = self.preview_enhanced_check.isChecked() and self.tabs.currentIndex() == 1
+        if show_calib:
+            image, invalid = self.calibration_image()
+            shown = np.where(invalid, np.nan, image)
+            title = "Image for pyFAI-calib2" + (" (enhanced)" if self.enhance_box.isChecked() else " (raw)")
+            if self.extra_frames:
+                title += f", {len(self.extra_frames) + 1} frames summed"
+        else:
+            invalid = invalid_pixel_mask(self.current_image)
+            shown = np.where(invalid, np.nan, self.current_image)
+            title = "Detector View"
+        low, high = display_limits(shown, invalid)
+        self.image_ax.imshow(shown, cmap="magma", origin="lower", vmin=low, vmax=high)
         if self.current_mask is not None:
             overlay = np.ma.masked_where(~self.current_mask.astype(bool), self.current_mask)
             self.image_ax.imshow(overlay, cmap="cool", origin="lower", alpha=0.35)
-        self.image_ax.set_title("Detector View")
+        self.image_ax.set_title(title)
         self.image_ax.set_xlabel("column")
         self.image_ax.set_ylabel("row")
         self.figure.tight_layout()
