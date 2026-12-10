@@ -91,3 +91,53 @@ def test_saxs_only_hides_energies_and_uses_one(tmp_path, monkeypatch) -> None:
     window._apply_energy_rule()
     assert window.energy_spin.value() == 1
     window.close()
+
+
+def test_saxs_only_asks_for_one_sample_name_not_pairs(tmp_path, monkeypatch) -> None:
+    from aswaxs_live.app import dashboard
+    from aswaxs_live.app.qt import QtWidgets
+
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = dashboard.DashboardWindow()
+    window.raw_folder_edit.setText(str(tmp_path / "film"))
+    window._set_reduction_mode("asaxs")
+    assert not window.pair_panel.isHidden() and window.saxs_name_panel.isHidden()
+
+    window._set_reduction_mode("saxs")
+    assert window.pair_panel.isHidden() and window.group_roles_box.isHidden()
+    assert not window.saxs_name_panel.isHidden()
+    window.saxs_name_edit.setText("AuNP_film")
+    task = window.builder_task()
+    assert task.xanos_output_name() == "AuNP_film"
+    assert [(p.sample_group, p.solvent_group) for p in task.asaxs_pairs] == [(0, 0)]
+
+    window.saxs_name_edit.clear()
+    assert window.builder_task().asaxs_pairs == []  # queue check then asks for the name
+
+    # The ASAXS pairs are kept while SAXS is shown, and a SAXS task loads into the name field.
+    window._set_reduction_mode("asaxs")
+    assert window.builder_task().asaxs_pairs and window.pair_table.rowCount() > 0
+    rows_before = window.pair_table.rowCount()
+    window.saxs_name_edit.clear()
+    window.populate_builder_from_task(task)
+    assert window.reduction_mode_combo.currentData() == "saxs"
+    assert window.saxs_name_edit.text() == "AuNP_film"
+    assert window.pair_table.rowCount() == rows_before  # no "0, 0" rows pushed into the ASAXS table
+    window.close()
+
+
+def test_saxs_name_from_settings_saved_before_the_name_field(tmp_path, monkeypatch) -> None:
+    from aswaxs_live.app import dashboard
+    from aswaxs_live.app.qt import QtWidgets
+
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = dashboard.DashboardWindow()
+    payload = window.builder_settings_payload()
+    payload.update(reduction_mode="saxs", pairs=[{"output_name": "old_saxs", "sample_group": "", "solvent_group": ""}])
+    payload.pop("saxs_output_name")
+    window.apply_builder_settings(payload)
+    assert window.saxs_name_edit.text() == "old_saxs"
+    assert window.builder_task().xanos_output_name() == "old_saxs"
+    window.close()

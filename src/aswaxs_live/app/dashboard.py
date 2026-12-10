@@ -1884,8 +1884,26 @@ class DashboardWindow(QtWidgets.QMainWindow):
         samples_columns = QtWidgets.QHBoxLayout()
         samples_columns.setSpacing(12)
         group_roles.setMaximumWidth(330)
+        self.group_roles_box = group_roles
         samples_columns.addWidget(group_roles, 0)
+        # SAXS only: no pairs and no role groups, just the name of the one output file.
+        self.saxs_name_panel = QtWidgets.QGroupBox("SAXS output")
+        saxs_name_form = QtWidgets.QFormLayout(self.saxs_name_panel)
+        self.saxs_name_edit = QtWidgets.QLineEdit()
+        self.saxs_name_edit.setPlaceholderText("e.g. AuNP_film")
+        self.saxs_name_edit.setToolTip("Name of the SAXS XAnoS output file.")
+        saxs_name_form.addRow("Sample name", self.saxs_name_edit)
+        saxs_name_note = QtWidgets.QLabel(
+            "SAXS only: the averaged curve of every measured group is written to one XAnoS file with this "
+            "name. There are no sample/solvent pairs, and no background subtraction or GC scaling."
+        )
+        saxs_name_note.setWordWrap(True)
+        saxs_name_note.setObjectName("BuilderReview")
+        saxs_name_form.addRow(saxs_name_note)
+        self.saxs_name_panel.setVisible(False)
+        samples_columns.addWidget(self.saxs_name_panel, 1, QtCore.Qt.AlignmentFlag.AlignTop)
         pair_panel = QtWidgets.QWidget()
+        self.pair_panel = pair_panel
         pair_layout = QtWidgets.QVBoxLayout(pair_panel)
         pair_layout.setContentsMargins(0, 0, 0, 0)
         pair_layout.addWidget(self.pair_table_label)
@@ -2076,6 +2094,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         for spin in [self.capillary_spin, self.gc_thickness_spin]:
             spin.valueChanged.connect(self.schedule_save_builder_settings)
         self.pair_table.itemChanged.connect(self.schedule_save_builder_settings)
+        self.saxs_name_edit.textChanged.connect(self.schedule_save_builder_settings)
 
     def schedule_save_builder_settings(self, *_args: object) -> None:
         if self._loading_builder_settings:
@@ -2098,6 +2117,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "output_dir": self.output_dir_edit.text(),
             "detector_mode": self.detector_mode_combo.currentData(),
             "reduction_mode": self.reduction_mode_combo.currentData(),
+            "saxs_output_name": self.saxs_name_edit.text(),
             "pil300k_files": [],
             "eig1m_files": [],
             "num_energies": self.energy_spin.value(),
@@ -2184,6 +2204,11 @@ class DashboardWindow(QtWidgets.QMainWindow):
                         str(pair.get("sample_group", "")),
                         str(pair.get("solvent_group", "")),
                     )
+            saxs_name = payload.get("saxs_output_name")
+            if saxs_name is None and payload.get("reduction_mode") == "saxs" and isinstance(pairs, list):
+                # Settings saved before 6.2.4 kept the SAXS name in the first pair row.
+                saxs_name = next((str(p.get("output_name", "")) for p in pairs if isinstance(p, dict) and p.get("output_name")), "")
+            self.saxs_name_edit.setText(str(saxs_name or ""))
         finally:
             self._loading_builder_settings = False
         if not self.output_dir_edit.text().strip():
@@ -2247,6 +2272,9 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "ASAXS sample/solvent pairs" if is_asaxs else "SAXS XAnos output name (first row used; groups ignored)"
         )
         self.solid_sample_hint.setVisible(is_asaxs)
+        self.pair_panel.setVisible(is_asaxs)
+        self.group_roles_box.setVisible(is_asaxs)
+        self.saxs_name_panel.setVisible(not is_asaxs)
         self._apply_energy_rule()
         self.schedule_save_builder_settings()
 
@@ -2562,12 +2590,12 @@ class DashboardWindow(QtWidgets.QMainWindow):
             if not name and not sample and not solvent:
                 continue
             if not is_asaxs:
-                if name:
-                    pairs.append(AsaxsPair(name, 0, 0))
-                continue
+                continue  # SAXS only: the name comes from the Sample name field below
             if not sample.isdigit() or not solvent.isdigit():
                 raise ValueError(f"ASAXS pair row {row + 1} needs numeric sample and solvent groups.")
             pairs.append(AsaxsPair(name or f"sample_{sample}", int(sample), int(solvent)))
+        if not is_asaxs and self.saxs_name_edit.text().strip():
+            pairs = [AsaxsPair(self.saxs_name_edit.text().strip(), 0, 0)]
         pil_files = self._files_from_edit(self.pil_files_edit)
         eig_files = self._files_from_edit(self.eig_files_edit)
         if pil_files or eig_files:
@@ -2696,6 +2724,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.pair_table.setRowCount(0)
             self._append_pair_row("10pYb", "5", "4")
             self._append_pair_row("5pYb", "6", "4")
+            self.saxs_name_edit.clear()
             self.pil_count_label.setText("Pil300K: 0")
             self.eig_count_label.setText("Eig1M: 0")
         finally:
@@ -3241,9 +3270,12 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.air_group_spin.setValue(task.air_group or 0)
             self.empty_group_spin.setValue(task.empty_group or 0)
             self.core_spin.setValue(task.cores)
-            self.pair_table.setRowCount(0)
-            for pair in task.asaxs_pairs:
-                self._append_pair_row(pair.output_name, str(pair.sample_group), str(pair.solvent_group))
+            if task.is_asaxs_mode():
+                self.pair_table.setRowCount(0)
+                for pair in task.asaxs_pairs:
+                    self._append_pair_row(pair.output_name, str(pair.sample_group), str(pair.solvent_group))
+            else:
+                self.saxs_name_edit.setText(task.xanos_output_name())
             self.pil_count_label.setText(f"Pil300K: {task.pil300k_count}")
             self.eig_count_label.setText(f"Eig1M: {task.eig1m_count}")
         finally:

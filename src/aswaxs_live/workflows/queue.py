@@ -192,7 +192,7 @@ def preflight_task(task: TaskSpec) -> tuple[bool, str]:
     if task.is_asaxs_mode() and not task.asaxs_pairs:
         problems.append("no ASAXS pairs")
     if not task.is_asaxs_mode() and not task.xanos_output_name():
-        problems.append("SAXS XAnos output name missing; enter it in the sample/solvent output table")
+        problems.append("SAXS sample name missing; enter it on the Samples & Finish page")
     if task.is_asaxs_mode():
         problems.extend(_group_role_problems(task))
     if problems:
