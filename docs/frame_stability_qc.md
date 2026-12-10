@@ -219,6 +219,12 @@ pyFAI propagates pixel variances through azimuthal integration to produce
 This sigma is the propagated uncertainty of one raw frame. It is not the
 standard deviation between repeated frames.
 
+When the kept frames of a group are averaged, the exported group error is the
+uncertainty of the mean: the standard deviation between those frames divided by
+sqrt(N), N being the number of kept frames in that q bin (since 6.2.6; before
+it was the standard deviation itself, about sqrt(N) too large). A group with a
+single kept frame uses that frame's propagated sigma.
+
 The current sigma does not include uncertainty from the monitor, PONI geometry,
 mask, detector calibration, background subtraction, or other systematic
 effects. Neighboring q bins can also be correlated by azimuthal integration.

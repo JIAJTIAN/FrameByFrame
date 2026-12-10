@@ -87,3 +87,22 @@ def test_saxs_export_keeps_long_curves_and_numbers_files_by_curve(tmp_path: Path
     assert names == ["film_001_final.dat", "film_003_final.dat"]
     first = (path.parent / "XAnos format" / "film" / "film_001_final.dat").read_text().splitlines()
     assert sum(1 for line in first if line and not line.startswith("#")) == 50
+
+
+def test_group_average_error_is_the_uncertainty_of_the_mean(tmp_path: Path) -> None:
+    from aswaxs_live.reduction.aswaxs_sequence import FrameCurve, ManifestItem, average_groups
+
+    q = np.linspace(0.01, 0.3, 8)
+    rng = np.random.default_rng(3)
+    frames = [1.0 + 0.02 * rng.standard_normal(q.size) for _ in range(10)]
+    curves = [
+        FrameCurve(
+            item=ManifestItem(i, 1, 2, i, tmp_path / f"raw_{i}.h5"), energy_kev=12.0, monitor_value=1.0, q=q,
+            intensity=f, intensity_error=np.full_like(q, 0.01), total_intensity=float(np.sum(f)),
+            normalized_intensity=f, normalized_error=np.full_like(q, 0.01),
+        )
+        for i, f in enumerate(frames, start=1)
+    ]
+    average = average_groups(curves, zmax=50.0)[0]
+    stack = np.vstack(frames)
+    np.testing.assert_allclose(average.avg_error, stack.std(axis=0, ddof=1) / np.sqrt(10))

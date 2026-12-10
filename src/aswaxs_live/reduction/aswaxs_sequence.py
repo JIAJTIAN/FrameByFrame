@@ -982,8 +982,13 @@ def average_groups(curves: list[FrameCurve], zmax: float) -> list[GroupAverage]:
         avg_intensity = np.nanmean(kept_stack, axis=0)
         raw_error = np.sqrt(np.nansum(kept_error_stack**2, axis=0)) / max(1, len(kept_curves))
         if len(kept_curves) > 1:
-            avg_error = np.nanstd(kept_stack, axis=0, ddof=1)
-            avg_error = np.where(np.isfinite(avg_error), avg_error, raw_error)
+            # Uncertainty of the mean: frame-to-frame spread / sqrt(frames in that q bin).
+            # (The spread alone is ~sqrt(N) too large and disagreed with the 1-frame Poisson case.)
+            frames_per_bin = np.sum(np.isfinite(kept_stack), axis=0)
+            with np.errstate(invalid="ignore", divide="ignore"):
+                spread = np.nanstd(kept_stack, axis=0, ddof=1)
+                avg_error = spread / np.sqrt(frames_per_bin)
+            avg_error = np.where(np.isfinite(avg_error) & (frames_per_bin > 1), avg_error, raw_error)
         else:
             avg_error = raw_error
         energy_values = [curve.energy_kev for curve in kept_curves if curve.energy_kev is not None]
