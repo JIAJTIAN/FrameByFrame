@@ -1,17 +1,17 @@
-"""pyFAI-calib2 and a silx mask editor running inside the pyFAI setup window.
+"""pyFAI-calib2 running inside the pyFAI setup window.
 
 calib2 keeps everything in a data model (image, mask, detector, calibrant,
-wavelength, picked peaks, fitted geometry); its window only shows that model.
-We write the inputs into the model and read the fitted geometry back, so our own
-steps can run before and after pyFAI's.
+wavelength, picked peaks, fitted geometry, saved PONI); its window only shows
+that model. We write the HDF5 frames into the model and read everything back,
+so the setup window can show what went to pyFAI and what came out of it.
 
 pyFAI.gui is not a public API: these classes follow pyFAI 2026.5. The tests build
-the embedded window, so an incompatible pyFAI shows up there, and the separate
-pyFAI-calib2 launch stays available as a fallback.
+the embedded window, so an incompatible pyFAI shows up there.
 """
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 
 import numpy as np
@@ -22,6 +22,8 @@ from aswaxs_live.paths import settings_file
 HC_KEV_ANGSTROM = 12.398419843320026
 CALIB2_SETTINGS_NAME = "pyfai_calib2_embedded.ini"
 CALIB2_TASK_TITLES = ("Experiment settings", "Mask", "Peak picking", "Geometry fitting", "Cake & integration")
+TASK_EXPERIMENT, TASK_MASK, TASK_PEAKS, TASK_GEOMETRY, TASK_INTEGRATION = range(5)
+DEFAULT_CALIBRANT = "AgBh"
 
 
 def _pyfai_gui():
@@ -37,7 +39,15 @@ def _pyfai_gui():
     from pyFAI.gui.CalibrationContext import CalibrationContext
     from pyFAI.gui.CalibrationWindow import CalibrationWindow
 
-    return silx_qt, CalibrationContext, CalibrationWindow
+    class _NamedStepsWindow(CalibrationWindow):
+        """calib2's window that keeps its step names: below 1100 px calib2 shrinks the step
+        list to icons and brings the names back only above 1500 px, which beside our side
+        panel would hide them for good."""
+
+        def resizeEvent(self, event):  # noqa: N802  Qt name
+            silx_qt.QMainWindow.resizeEvent(self, event)
+
+    return silx_qt, CalibrationContext, _NamedStepsWindow
 
 
 def _apply_launcher_defaults(model) -> None:
@@ -72,10 +82,23 @@ def _reset_geometry(geometry, distance_m: float | None) -> None:
             geometry.distance().setValue(float(distance_m))
 
 
-class EmbeddedCalib2(QtWidgets.QWidget):
-    """pyFAI-calib2's own window as a child widget, driven through its model."""
+@dataclass(frozen=True)
+class MaskState:
+    masked: int          # pixels masked now (gaps included)
+    gap_pixels: int      # of those, detector gaps / overflow sent from the HDF5 frame
+    filename: str | None # file the mask was saved to or loaded from in calib2
+    saved: bool          # the file holds exactly this mask
 
-    geometryChanged = Signal()
+
+class EmbeddedCalib2(QtWidgets.QWidget):
+    """pyFAI-calib2's own window as a child widget, driven through its model.
+
+    The Mask step shows the original frame; every other step shows the image
+    prepared for ring picking (summed, enhanced). Both have the same shape, so
+    the mask, the peaks and the geometry carry over when the image is swapped.
+    """
+
+    changed = Signal()  # anything shown in the transfer panel may have changed
 
     def __init__(self, parent: QtWidgets.QWidget | None = None):
         super().__init__(parent)
@@ -101,67 +124,156 @@ class EmbeddedCalib2(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.window)
-        self.model.fittedGeometry().changed.connect(self.geometryChanged)
-        # The history says whether the geometry is a fit ("Fitted") or only the initial guess ("Init").
-        self.model.geometryHistoryModel().structureChanged.connect(self.geometryChanged)
         self._closed = False
+        self._calib_image: tuple[np.ndarray, str] | None = None
+        self._mask_image: tuple[np.ndarray, str] | None = None
+        self._gap_pixels = 0
+        self._setting_image = False
+        # (file, mask) as last saved to or loaded from a file in calib2.
+        self._saved_mask: tuple[str, np.ndarray] | None = None
         # Each calib2 step has its own plot: fit the image the first time a step shows it.
         self._fitted_tasks: set[int] = set()
         self.window._list.currentRowChanged.connect(self._task_shown)
+        self._connect_model()
+        if self.model.experimentSettingsModel().calibrantModel().calibrant() is None:
+            self._set_calibrant(DEFAULT_CALIBRANT)
+
+    def _connect_model(self) -> None:
+        settings = self.model.experimentSettingsModel()
+        for signal in (
+            settings.image().changed,
+            settings.mask().changed,
+            settings.mask().filenameChanged,
+            settings.detectorModel().changed,
+            settings.calibrantModel().changed,
+            settings.wavelength().changed,
+            settings.poniFile().changed,
+            self.model.peakSelectionModel().changed,
+            self.model.peakSelectionModel().structureChanged,
+            self.model.peakSelectionModel().contentChanged,
+            self.model.fittedGeometry().changed,
+            # The history says whether the geometry is a fit ("Fitted") or the initial guess ("Init").
+            self.model.geometryHistoryModel().structureChanged,
+        ):
+            signal.connect(self.changed)
+        settings.image().changed.connect(self._image_model_changed)
+        # A mask file chosen in calib2's Experiment settings.
+        settings.mask().filenameChanged.connect(lambda: QtCore.QTimer.singleShot(0, self._remember_mask_file))
+        tools = self._mask_tools()
+        if tools is not None:
+            # Drawing in the Mask step reaches the model only when the step is left: follow it live.
+            tools.sigMaskChanged.connect(self.changed)
+            # calib2 records the file name of a saved or loaded mask inside a locked model, which
+            # emits nothing; and it marks the mask unsynchronized again when the step is left.
+            # So follow the Mask step's own save/load and remember what the file holds.
+            for name in ("save", "load"):
+                original = getattr(tools, name)
+
+                def wrapped(*args, _original=original, **kwargs):
+                    result = _original(*args, **kwargs)
+                    QtCore.QTimer.singleShot(0, self._remember_mask_file)
+                    return result
+
+                setattr(tools, name, wrapped)
+
+    def _remember_mask_file(self) -> None:
+        filename = self.model.experimentSettingsModel().mask().filename()
+        mask = self.mask_array()
+        self._saved_mask = None if not filename or mask is None else (str(filename), mask.copy())
+        self.changed.emit()
+
+    def _mask_tools(self):
+        from silx.gui.plot.MaskToolsWidget import MaskToolsWidget
+
+        found = self.window._stack.widget(TASK_MASK).findChildren(MaskToolsWidget)
+        return found[0] if found else None
 
     # -- inputs ---------------------------------------------------------------
-    def set_inputs(
+    def set_dataset(
         self,
         *,
-        image: np.ndarray | None,
-        mask: np.ndarray | None,
+        calib_image: np.ndarray,
+        calib_label: str,
+        mask_image: np.ndarray,
+        mask_label: str,
+        gap_mask: np.ndarray,
         detector_name: str | None,
-        calibrant_name: str,
         energy_kev: float | None,
         start_distance_m: float | None,
-        image_label: str,
-        new_dataset: bool,
     ) -> None:
-        """Fill calib2's experiment settings. A new dataset also clears peaks and geometry."""
-        from pyFAI import calibrant as pyfai_calibrant
+        """A new calibrant file: fill calib2's experiment settings and start it over
+        (no peaks, no geometry, no PONI, gap mask only)."""
         from pyFAI import detectors
 
         settings = self.model.experimentSettingsModel()
         if detector_name:
             settings.detectorModel().setDetector(detectors.detector_factory(str(detector_name)))
-        name = (calibrant_name or "AgBh").strip()
-        if name not in pyfai_calibrant.CALIBRANT_FACTORY.all:
-            raise ValueError(f"pyFAI does not know calibrant {name!r}.")
-        settings.calibrantModel().setCalibrant(pyfai_calibrant.CALIBRANT_FACTORY(name))
         if energy_kev:
             settings.wavelength().setValue(HC_KEV_ANGSTROM / float(energy_kev) * 1e-10)
-        if image is not None:  # None: keep the image (and the peaks picked on it)
+        self._calib_image = (np.ascontiguousarray(calib_image, dtype=np.float32), calib_label)
+        self._mask_image = (np.ascontiguousarray(mask_image, dtype=np.float32), mask_label)
+        self._gap_pixels = int(np.count_nonzero(gap_mask))
+        self._show_image_for_task(self.current_task())
+        with settings.mask().lockContext() as model:
+            model.setValue(np.ascontiguousarray(gap_mask, dtype=np.uint8))
+            model.setFilename(None)
+            model.setSynchronized(False)
+        self._saved_mask = None
+        self.model.peakSelectionModel().clear()
+        self.model.geometryHistoryModel().clear()
+        _reset_geometry(self.model.peakGeometry(), None)
+        _reset_geometry(self.model.fittedGeometry(), start_distance_m)
+        with settings.poniFile().lockContext() as model:
+            model.setValue(None)
+            model.setSynchronized(True)
+        self.go_to_task(TASK_EXPERIMENT)
+        self.changed.emit()
+
+    def set_calib_image(self, image: np.ndarray, label: str) -> None:
+        """New ring-picking image (other frames summed, other enhancement): peaks and mask stay."""
+        self._calib_image = (np.ascontiguousarray(image, dtype=np.float32), label)
+        self._show_image_for_task(self.current_task())
+
+    def set_start_distance(self, distance_m: float) -> bool:
+        """Before the first fit calib2 starts from this distance (as --dist does); False once fitted."""
+        if self.has_fit():
+            return False
+        self.model.fittedGeometry().distance().setValue(float(distance_m))
+        return True
+
+    def _set_calibrant(self, name: str) -> None:
+        from pyFAI import calibrant as pyfai_calibrant
+
+        self.model.experimentSettingsModel().calibrantModel().setCalibrant(pyfai_calibrant.CALIBRANT_FACTORY(name))
+
+    def _show_image_for_task(self, row: int) -> None:
+        chosen = self._mask_image if row == TASK_MASK else self._calib_image
+        if chosen is None:
+            return
+        image, label = chosen
+        settings = self.model.experimentSettingsModel()
+        if settings.image().value() is image:
+            return
+        self._setting_image = True
+        try:
             with settings.image().lockContext() as model:
-                model.setValue(np.ascontiguousarray(image, dtype=np.float32))
-                model.setFilename(image_label)
+                model.setValue(image)
+                model.setFilename(label)
                 model.setSynchronized(True)
-            with settings.mask().lockContext() as model:
-                model.setValue(None if mask is None else np.ascontiguousarray(mask, dtype=np.uint8))
-                model.setFilename("FrameByFrame mask (detector gaps + user mask)")
-                model.setSynchronized(True)
-            self._fitted_tasks.clear()
-            self._task_shown(self.current_task())
-        if new_dataset:
-            self.model.peakSelectionModel().clear()
-            self.model.geometryHistoryModel().clear()
-            _reset_geometry(self.model.peakGeometry(), None)
-            _reset_geometry(self.model.fittedGeometry(), start_distance_m)
-            with settings.poniFile().lockContext() as model:
-                model.setValue(None)
-                model.setSynchronized(True)
-            self.go_to_task(0)
-        elif start_distance_m and not self.has_fit():
-            # Before the first fit calib2 starts from this distance (as --dist does).
-            self.model.fittedGeometry().distance().setValue(float(start_distance_m))
+        finally:
+            self._setting_image = False
+        self._fitted_tasks.discard(row)
+
+    def _image_model_changed(self) -> None:
+        if not self._setting_image:
+            # An image opened in calib2's own Experiment settings: stop swapping in ours.
+            self._calib_image = self._mask_image = None
 
     def _task_shown(self, row: int) -> None:
+        self._show_image_for_task(row)
         if row >= 0 and row not in self._fitted_tasks:
             QtCore.QTimer.singleShot(100, lambda: self._fit_task_view(row))
+        self.changed.emit()
 
     def _fit_task_view(self, row: int) -> None:
         if self.current_task() == row and self.isVisible():
@@ -182,10 +294,61 @@ class EmbeddedCalib2(QtWidgets.QWidget):
     def current_task(self) -> int:
         return int(self.window._list.currentRow())
 
-    def next_task(self) -> None:
-        self.window.nextTask()
+    def using_our_images(self) -> bool:
+        return self._calib_image is not None
 
-    # -- result ---------------------------------------------------------------
+    # -- what calib2 holds now ---------------------------------------------------
+    def detector_text(self) -> str:
+        detector = self.model.experimentSettingsModel().detector()
+        if detector is None:
+            return "-"
+        pixel = f"{detector.pixel1 * 1e6:g} x {detector.pixel2 * 1e6:g} um" if detector.pixel1 else "pixel size unknown"
+        shape = "x".join(str(n) for n in detector.max_shape) if detector.max_shape else "?"
+        return f"{detector.__class__.__name__} ({pixel}, {shape} px)"
+
+    def calibrant_name(self) -> str | None:
+        calibrant = self.model.experimentSettingsModel().calibrantModel().calibrant()
+        return None if calibrant is None else str(calibrant.name)
+
+    def wavelength_m(self) -> float | None:
+        value = self.model.experimentSettingsModel().wavelength().value()
+        return None if value is None else float(value)
+
+    def image_label(self) -> str:
+        """Name of the image calib2 shows in this step."""
+        return str(self.model.experimentSettingsModel().image().filename() or "-")
+
+    def calib_image_label(self) -> str | None:
+        """Name of the image sent for peak picking, geometry and integration (None once replaced in calib2)."""
+        return None if self._calib_image is None else self._calib_image[1]
+
+    def mask_state(self) -> MaskState | None:
+        mask = self.mask_array()
+        if mask is None:
+            return None
+        filename = self.model.experimentSettingsModel().mask().filename()
+        saved = (
+            self._saved_mask is not None
+            and filename == self._saved_mask[0]
+            and self._saved_mask[1].shape == mask.shape
+            and np.array_equal(self._saved_mask[1], mask)
+        )
+        return MaskState(int(np.count_nonzero(mask)), self._gap_pixels, filename or None, saved)
+
+    def mask_array(self) -> np.ndarray | None:
+        """The mask as calib2 has it (the Mask step's drawing when that step is open)."""
+        mask = self.model.experimentSettingsModel().mask().value()
+        if self.current_task() == TASK_MASK:
+            tools = self._mask_tools()
+            drawn = None if tools is None else tools.getSelectionMask()
+            if drawn is not None:
+                mask = drawn
+        return None if mask is None else np.asarray(mask).astype(bool)
+
+    def peak_rings(self) -> list[tuple[int, int]]:
+        """(ring number, picked points) for each picked ring."""
+        return [(int(peak.ringNumber()), len(peak)) for peak in self.model.peakSelectionModel()]
+
     def has_fit(self) -> bool:
         return bool(self.model.fittedGeometry().isValid())
 
@@ -217,31 +380,14 @@ class EmbeddedCalib2(QtWidgets.QWidget):
             "wavelength": float(geometry.wavelength().value()),
         }
 
-    def write_poni(self, path: str | Path, *, image_label: str = "") -> Path:
-        """Write the fitted geometry as calib2's own "Save as PONI" does."""
-        from pyFAI.io import ponifile
-
-        values = self.fitted_values()
-        if values is None:
-            raise RuntimeError("calib2 has no fitted geometry yet: pick rings and fit first.")
-        settings = self.model.experimentSettingsModel()
-        detector = settings.detector()
-        record = dict(values)
-        record["detector"] = detector.__class__.__name__
-        record["detector_config"] = detector.get_config()
-        if detector.sensor and settings.parallaxCorrection().value():
-            record["parallax"] = True
-        writer = ponifile.PoniFile(record)
-        writer.extra["Calibrant"] = settings.calibrantModel().calibrant().name
-        writer.extra["Image"] = image_label or settings.image().filename()
-        output = Path(path).expanduser().resolve()
-        output.parent.mkdir(parents=True, exist_ok=True)
-        with open(output, "wt", encoding="utf-8") as handle:
-            writer.write(handle)
-        with settings.poniFile().lockContext() as model:
-            model.setValue(str(output))
-            model.setSynchronized(True)
-        return output
+    def saved_poni(self) -> Path | None:
+        """The PONI file calib2 saved (Cake & integration step) or loaded, once it is on disk."""
+        poni = self.model.experimentSettingsModel().poniFile()
+        value = poni.value()
+        if not value or not poni.isSynchronized():
+            return None
+        path = Path(str(value))
+        return path if path.is_file() else None
 
     def shutdown(self) -> None:
         if self._closed:
@@ -258,74 +404,3 @@ class EmbeddedCalib2(QtWidgets.QWidget):
                 CalibrationContext._releaseSingleton()
         except RuntimeError:
             pass
-
-
-class EmbeddedMaskEditor(QtWidgets.QWidget):
-    """silx image plot with its mask tools, for drawing the mask on the original frame."""
-
-    maskChanged = Signal()
-
-    def __init__(self, parent: QtWidgets.QWidget | None = None):
-        super().__init__(parent)
-        _pyfai_gui()  # same binding checks and matplotlib order as calib2
-        from silx.gui.plot import Plot2D
-        from silx.gui.plot.MaskToolsWidget import MaskToolsWidget
-
-        self.plot = Plot2D()
-        self.plot.setKeepDataAspectRatio(True)
-        self.plot.setYAxisInverted(False)
-        self.tools = MaskToolsWidget(plot=self.plot)
-        self.tools.setDirection(QtWidgets.QBoxLayout.Direction.TopToBottom)
-        tools_scroll = QtWidgets.QScrollArea()
-        tools_scroll.setWidgetResizable(True)
-        tools_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-        tools_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        tools_scroll.setWidget(self.tools)
-        tools_scroll.setFixedWidth(max(240, self.tools.sizeHint().width() + 20))
-        layout = QtWidgets.QHBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self.plot, 1)
-        layout.addWidget(tools_scroll)
-        self.tools.sigMaskChanged.connect(self.maskChanged)
-        self._pending_mask: np.ndarray | None = None
-        self._shape: tuple[int, int] | None = None
-
-    def set_image(self, image: np.ndarray, invalid: np.ndarray, mask: np.ndarray | None, title: str) -> None:
-        from silx.gui.colors import Colormap
-
-        from .ring_enhance import display_limits
-
-        shown = np.where(invalid, np.nan, np.asarray(image, dtype=np.float32))
-        low, high = display_limits(shown, invalid)
-        self.plot.addImage(
-            shown,
-            legend="frame",
-            replace=True,
-            resetzoom=True,
-            colormap=Colormap(name="magma", normalization="linear", vmin=float(low), vmax=float(high)),
-        )
-        self.plot.setGraphTitle(title)
-        self._shape = tuple(int(n) for n in image.shape)
-        self._pending_mask = np.zeros(self._shape, dtype=np.uint8) if mask is None else mask.astype(np.uint8)
-        if self.isVisible():
-            self._apply_pending_mask()
-
-    def showEvent(self, event) -> None:  # noqa: N802  Qt name
-        super().showEvent(event)
-        # silx's mask tools follow the plot only while shown, so apply the mask now.
-        self._apply_pending_mask()
-
-    def _apply_pending_mask(self) -> None:
-        if self._pending_mask is None:
-            return
-        mask, self._pending_mask = self._pending_mask, None
-        if self.tools.setSelectionMask(mask) is None:
-            self._pending_mask = mask  # image not active yet; try on next show
-
-    def mask(self) -> np.ndarray | None:
-        if self._pending_mask is not None:
-            return self._pending_mask.astype(bool)
-        mask = self.tools.getSelectionMask()
-        if mask is None or self._shape is None or tuple(mask.shape) != self._shape:
-            return None
-        return mask.astype(bool)

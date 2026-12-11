@@ -1,4 +1,4 @@
-"""pyFAI PONI, mask, and radial-integration setup tool."""
+"""pyFAI setup: pyFAI-calib2 inside our window, fed from FrameByFrame HDF5 frames."""
 
 from __future__ import annotations
 

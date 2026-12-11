@@ -19,28 +19,24 @@ def _app() -> QtWidgets.QApplication:
     return _APP
 
 
-def test_pyfai_setup_uses_five_clickable_guided_steps() -> None:
+def test_pyfai_setup_steps_are_pyfai_calib2s_own() -> None:
+    from aswaxs_live.tools.pyfai_setup.embedded import CALIB2_TASK_TITLES
+
     app = _app()
     window = PreprocessingWindow()
     window.show()
     app.processEvents()
 
-    assert [window.tabs.tabText(index) for index in range(window.tabs.count())] == [
-        "1. Load",
-        "2. Prepare",
-        "3. Calibrate",
-        "4. Mask",
-        "5. Integrate",
-    ]
-    assert window.tabs.currentIndex() == 0
-    assert not window.step_back_button.isEnabled()
-    file_menu = window.file_menu
-    assert "Open HDF5..." in [action.text() for action in file_menu.actions()]
-    assert window.file_path_edit.isHidden()
-    window.step_next_button.click()
-    assert window.tabs.currentIndex() == 1
-    window._set_step(4)
-    assert window.step_next_button.isHidden()
+    task_list = window.embedded_calib2.window._list
+    assert [task_list.item(row).text() for row in range(task_list.count())] == list(CALIB2_TASK_TITLES)
+    file_actions = [action.text() for action in window.file_menu.actions() if action.text()]
+    assert file_actions == ["Open HDF5...", "HDF5 Dataset Path...", "Close"]  # no .npy mask, no PONI load/save
+    buttons = {button.text() for button in window.side_panel.findChildren(QtWidgets.QPushButton)}
+    assert buttons == {"Open HDF5 File...", "Add...", "Clear"}
+    view_actions = [action.text() for action in window.view_menu.actions()]
+    assert view_actions == [f"{n}. {title}" for n, title in enumerate(CALIB2_TASK_TITLES, start=1)]
+    window.go_to_step(3)
+    assert window.embedded_calib2.current_task() == 3
     window.close()
 
 

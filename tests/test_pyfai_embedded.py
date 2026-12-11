@@ -1,7 +1,8 @@
-"""pyFAI-calib2 and the mask editor inside the pyFAI setup window (6.3.0).
+"""pyFAI setup = pyFAI-calib2's own steps inside our window (6.4.0).
 
 Builds the real embedded calib2 (not a mock), so a pyFAI release that changes its
-GUI classes fails here instead of at the beamline.
+GUI classes fails here instead of at the beamline. Masks and PONI files are saved
+with calib2's own code; the side panel must show what went in and what came back.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from pathlib import Path
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
+import fabio
 import h5py
 import numpy as np
 from pyFAI import load as load_poni
@@ -57,130 +59,218 @@ def _wait(app, condition, timeout: float = 30.0) -> bool:
     return bool(condition())
 
 
-def test_calib2_runs_inside_the_window_and_its_fit_becomes_the_poni(tmp_path: Path, monkeypatch) -> None:
+def _pump(app, seconds: float = 0.05) -> None:
+    end = time.time() + seconds
+    while time.time() < end:
+        app.processEvents()
+        time.sleep(0.01)
+
+
+class _FakeSaveDialog:
+    """Stands in for calib2's file dialog, so its own Save-as-PONI code runs."""
+
+    def __init__(self, path: Path):
+        self.path = path
+
+    def setOption(self, *_args):  # noqa: N802  Qt name
+        pass
+
+    def selectFile(self, *_args):  # noqa: N802
+        pass
+
+    def exec(self):
+        return 1
+
+    def selectedFiles(self):  # noqa: N802
+        return [str(self.path)]
+
+    def selectedNameFilter(self):  # noqa: N802
+        return "PONI file (*.poni)"
+
+
+def _fake_mask_dialog(path: Path, real):
+    """Class standing in for QFileDialog in silx's Save-mask code: it 'chooses' *path* as Fit2D .msk."""
+
+    class _Signal:
+        def connect(self, *_args):
+            pass
+
+    class _Dialog:
+        DontUseNativeDialog = real.DontUseNativeDialog
+        DontConfirmOverwrite = real.DontConfirmOverwrite
+        AnyFile = real.AnyFile
+        AcceptSave = real.AcceptSave
+        filterSelected = _Signal()
+
+        def __init__(self, *_args):
+            pass
+
+        def __getattr__(self, _name):  # setWindowTitle, setOption, setDirectory, close, ...
+            return lambda *a, **k: None
+
+        def exec(self):
+            return 1
+
+        def selectedNameFilter(self):  # noqa: N802
+            return "Fit2D mask (*.msk)"
+
+        def selectedFiles(self):  # noqa: N802
+            return [str(path)]
+
+    return _Dialog
+
+
+def test_steps_are_calib2s_and_the_panel_shows_what_went_in_and_came_back(tmp_path: Path, monkeypatch) -> None:
     from aswaxs_live.app.qt import QtWidgets
     from aswaxs_live.tools.pyfai_setup import gui
+    from aswaxs_live.tools.pyfai_setup.embedded import CALIB2_TASK_TITLES, TASK_GEOMETRY, TASK_INTEGRATION, TASK_MASK
     from pyFAI.gui.helper import model_transform
+    from pyFAI.gui.tasks import IntegrationTask
 
-    monkeypatch.setattr(gui, "PROJECT_ROOT", tmp_path)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     ai = _geometry()
     tth = ai.center_array(SHAPE, unit="2th_rad")
     calibrant = CALIBRANT_FACTORY("AgBh")
     calibrant.wavelength = WAVELENGTH_M
     ring_tth = np.asarray(calibrant.get_2th())
-    h5 = _write_h5(tmp_path / "agbh_eiger.h5", _agbh_frame(tth, ring_tth, 1))
+    original = _agbh_frame(tth, ring_tth, 1)
+    h5 = _write_h5(tmp_path / "agbh_eiger.h5", original)
 
     window = gui.PreprocessingWindow()
     window.resize(1600, 950)
     window.show()
-    window.load_hdf5_file(str(h5))
-    assert [window.tabs.tabText(i) for i in range(window.tabs.count())][1:3] == ["2. Prepare", "3. Calibrate"]
-    window._set_step(gui.STEP_CALIBRATE)
-    app.processEvents()
-
     calib = window.embedded_calib2
-    assert calib is not None and window.view_stack.currentWidget() is calib  # inside our window, not a new one
-    assert calib.window.isWindow() is False
+    assert calib is not None and calib.window.isWindow() is False  # inside our window
+    steps = [calib.window._list.item(row).text() for row in range(calib.window._list.count())]
+    assert steps == list(CALIB2_TASK_TITLES)  # the steps are pyFAI's own
+    assert not hasattr(window, "tabs") and not hasattr(window, "mask_editor")
+
+    window.load_hdf5_file(str(h5))
+    _pump(app)
     settings = calib.model.experimentSettingsModel()
+    image, invalid = window.calibration_image()
     assert type(settings.detector()).__name__ == "Eiger2_1M"
     assert settings.calibrantModel().calibrant().name == "AgBh"
     assert abs(settings.wavelength().value() - WAVELENGTH_M) < 1e-15
-    assert abs(calib.model.fittedGeometry().distance().value() - 1.2) < 1e-12  # typical WAXS start distance
-    image, invalid = window.calibration_image()
-    np.testing.assert_array_equal(settings.image().value(), image)  # the Prepare (enhanced) image
-    assert settings.mask().value()[GAP_ROWS].all() and settings.mask().value().sum() == invalid.sum()
-    assert not calib.has_fit() and not window._poni_dirty
+    assert abs(calib.model.fittedGeometry().distance().value() - 1.2) < 1e-12  # typical WAXS start
+    np.testing.assert_array_equal(settings.image().value(), image)  # ring-picking image (enhanced)
+    np.testing.assert_array_equal(settings.mask().value().astype(bool), invalid)  # gaps only
     constraints = calib.model.geometryConstraintsModel()
     assert constraints.wavelength().isFixed() and constraints.rotation3().isFixed()  # calib2's defaults
+    assert "Eiger2_1M (75 x 75 um" in window.sent_detector_label.text()
+    assert window.sent_energy_label.text().startswith("11.9190 keV")
+    assert window.sent_calibrant_label.text() == "AgBh"
+    assert window.sent_distance_label.text() == "1200.0 mm (typical for this detector)"
+    assert window.sent_gap_label.text() == f"{int(invalid.sum()):,} pixels masked (gaps, overflow)"
+    assert "not saved" in window.returned_mask_label.text()
+    assert window.returned_peaks_label.text() == "none picked yet"
+    assert window.returned_geometry_label.text() == "none yet"
+    assert window.returned_poni_label.text().startswith("not saved")
 
-    # Pick three rings the way calib2's peak picking stores them, then press calib2's own Fit button.
+    # Mask step: calib2's own mask tools on the original frame (no summing, no enhancement).
+    calib.go_to_task(TASK_MASK)
+    _pump(app, 0.2)
+    np.testing.assert_array_equal(settings.image().value(), original.astype(np.float32))
+    tools = calib._mask_tools()
+    np.testing.assert_array_equal(tools.getSelectionMask().astype(bool), invalid)
+    assert window.sent_image_label.text() == "agbh_eiger.h5 (enhanced)"  # still names the peak-picking image
+    drawn = invalid.copy()
+    drawn[100:140, 200:260] = True  # e.g. a beamstop arm
+    tools.setSelectionMask(drawn.astype(np.uint8))
+    tools.sigMaskChanged.emit()
+    _pump(app)
+    assert "2,400 beyond the detector gaps" in window.returned_mask_label.text()  # live, while drawing
+    assert "not saved" in window.returned_mask_label.text()
+    msk = tmp_path / "waxs_mask.msk"
+    from silx.gui.plot import MaskToolsWidget as silx_mask_tools
+
+    with monkeypatch.context() as patch:  # scoped: undo() would also drop conftest's APPDATA isolation
+        patch.setattr(silx_mask_tools.qt, "QFileDialog", _fake_mask_dialog(msk, silx_mask_tools.qt.QFileDialog))
+        tools._saveMask()  # the Mask step's own Save button, Fit2D format
+    assert msk.is_file()
+    _pump(app)
+    np.testing.assert_array_equal(fabio.open(str(msk)).data.astype(bool), drawn)
+    assert f"saved: {msk.name}\n{msk.parent}" in window.returned_mask_label.text()
+
+    # Leaving the Mask step: back to the enhanced image; the drawn mask is calib2's mask and still "saved".
+    calib.go_to_task(2)
+    _pump(app, 0.2)
+    np.testing.assert_array_equal(settings.image().value(), image)
+    np.testing.assert_array_equal(settings.mask().value().astype(bool), drawn)
+    assert f"saved: {msk.name}\n{msk.parent}" in window.returned_mask_label.text()
+
+    # Peaks picked the way calib2's peak picking stores them.
     peaks = calib.model.peakSelectionModel()
     picked = 0
     for number, t in enumerate(ring_tth, start=1):  # AgBh ring 1 falls just off this detector
-        on_ring = np.argwhere(~invalid & (np.abs(tth - t) < 0.15 * 75e-6 / TRUE["dist"]))
+        on_ring = np.argwhere(~drawn & (np.abs(tth - t) < 0.15 * 75e-6 / TRUE["dist"]))
         if len(on_ring) < 50:
             continue
         peaks.append(model_transform.createRing(on_ring[:: max(1, len(on_ring) // 150)].astype(float), peaks, ringNumber=number))
         picked += 1
         if picked == 3:
             break
-    calib.go_to_task(3)  # Geometry fitting: initial geometry from the peaks
+    _pump(app)
+    assert window.returned_peaks_label.text().startswith("3 ring(s)")
+
+    # Geometry: calib2's initial guess is shown as such, then its own Fit button.
+    calib.go_to_task(TASK_GEOMETRY)
     assert _wait(app, calib.has_fit)
-    # The initial guess is not a calibration: leaving now saves nothing.
-    assert calib.refined_fit() is None and not window._poni_dirty
-    assert "press Fit" in window.fitted_geometry_label.text()
-    window._set_step(gui.STEP_PREPARE)
-    assert window.current_poni_path is None
-    window._set_step(gui.STEP_CALIBRATE)
-    assert len(peaks) == 3  # coming back keeps the picked rings
-    calib.go_to_task(3)
-    geometry_task = calib.window._stack.widget(3)
-    geometry_task._fitButton.click()
-    assert _wait(app, lambda: calib.refined_fit() is not None)  # calib2 records "Fitted"
-    assert calib.refined_fit()[0] == "Fitted"
+    _pump(app)
+    assert "initial guess from the peaks: press Fit" in window.returned_geometry_label.text()
+    calib.window._stack.widget(TASK_GEOMETRY)._fitButton.click()
+    assert _wait(app, lambda: calib.refined_fit() is not None)
+    _pump(app)
     assert abs(calib.fitted_values()["dist"] - TRUE["dist"]) < 1e-3
     assert calib.fitted_values()["wavelength"] == WAVELENGTH_M  # fixed, as pyFAI-calib2 does by default
-    assert window._poni_dirty and "not saved yet" in window.fitted_geometry_label.text()
+    assert "(fitted, rms" in window.returned_geometry_label.text()
 
-    # Leaving the step writes the fitted geometry as a PONI and uses it.
-    window._set_step(gui.STEP_MASK)
-    poni_path = window._pyfai_bridge_dir() / "agbh_eiger.poni"
-    assert window.current_poni_path == poni_path.resolve() and poni_path.exists()
-    fitted = load_poni(str(poni_path))
+    # Cake & integration: calib2's own Save as PONI; the panel shows the file and remembers the distance.
+    calib.go_to_task(TASK_INTEGRATION)
+    _pump(app, 0.2)
+    poni = tmp_path / "waxs.poni"
+    monkeypatch.setattr(IntegrationTask, "createSaveDialog", lambda *a, **k: _FakeSaveDialog(poni))
+    calib.window._stack.widget(TASK_INTEGRATION)._savePoniButton.click()
+    _pump(app)
+    fitted = load_poni(str(poni))
     assert type(fitted.detector).__name__ == "Eiger2_1M" and abs(fitted.pixel1 - 75e-6) < 1e-12
     assert abs(fitted.dist - TRUE["dist"]) < 2e-3 and abs(fitted.wavelength - WAVELENGTH_M) < 1e-15
+    assert window.returned_poni_label.text().startswith(f"{poni.name}\n{poni.parent}")
+    assert "next Eiger2_1M starts from" in window.returned_poni_label.text()
     assert abs(gui.remembered_distance_m("Eiger2_1M") - fitted.dist) < 1e-9
-    assert not window._poni_dirty and "fitted, rms" in window.fitted_geometry_label.text()
-    assert window.fitted_geometry_label.text().endswith("; saved)")
+    assert str(gui.settings_file(gui.SETUP_SETTINGS_NAME)).startswith(str(tmp_path))  # never the real settings
 
-    # Mask step: the editor shows the original frame with the gaps pre-masked; drawing feeds integration.
-    editor = window.mask_editor
-    assert editor is not None and window.view_stack.currentWidget() is editor
-    np.testing.assert_array_equal(editor.mask(), invalid)
-    assert window.current_mask is None  # nothing drawn yet
-    drawn = invalid.copy()
-    drawn[100:140, 200:260] = True  # e.g. a beamstop arm
-    editor.tools.setSelectionMask(drawn.astype(np.uint8))
-    app.processEvents()
-    np.testing.assert_array_equal(window.current_mask, drawn)
-    assert window._analysis_mask()[100:140, 200:260].all()
-    assert "not saved" in window.mask_path_label.text()
+    # Other enhancement: a new ring-picking image, the peaks and the mask stay.
+    window.enhance_box.setChecked(False)
+    _pump(app)
+    assert len(peaks) == 3 and settings.mask().value()[100:140, 200:260].all()
+    assert "(raw)" in window.sent_image_label.text()
 
-    # Back in Calibrate: the drawn mask reaches calib2, the image and the picked peaks stay.
-    window._set_step(gui.STEP_CALIBRATE)
-    assert settings.mask().value()[100:140, 200:260].all() and len(peaks) == 3
-
-    # A new file starts calib2 over: no peaks, no fit, back to the remembered start distance.
+    # A new file starts calib2 over: no peaks, no fit, gap mask only, the remembered start distance.
     window.load_hdf5_file(str(_write_h5(tmp_path / "agbh_eiger_2.h5", _agbh_frame(tth, ring_tth, 2))))
+    _pump(app)
     assert len(peaks) == 0 and not calib.has_fit()
     assert abs(calib.model.fittedGeometry().distance().value() - fitted.dist) < 1e-4  # 0.1 mm box
     assert calib.current_task() == 0
+    assert "last PONI saved for this detector" in window.sent_distance_label.text()
+    assert "not saved" in window.returned_mask_label.text()
+    assert window.returned_poni_label.text().startswith("not saved")
     window.close()
 
 
-def test_mask_loaded_from_file_shows_in_the_editor(tmp_path: Path, monkeypatch) -> None:
+def test_start_distance_edit_reaches_calib2_until_it_has_a_geometry(tmp_path: Path) -> None:
     from aswaxs_live.app.qt import QtWidgets
     from aswaxs_live.tools.pyfai_setup import gui
-    from aswaxs_live.tools.pyfai_setup.processing import save_mask
 
-    monkeypatch.setattr(gui, "PROJECT_ROOT", tmp_path)
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     frame = np.random.default_rng(3).poisson(0.5, SHAPE).astype(np.uint32)
     frame[GAP_ROWS, :] = 2**32 - 1
     window = gui.PreprocessingWindow()
     window.show()
     window.load_hdf5_file(str(_write_h5(tmp_path / "frame.h5", frame)))
-    window._set_step(gui.STEP_MASK)
-    app.processEvents()
-    stored = np.zeros(SHAPE, dtype=bool)
-    stored[10:20, 10:20] = True
-    path = tmp_path / "beamstop.npy"
-    save_mask(path, stored)
-    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", lambda *a, **k: (str(path), ""))
-    window._load_mask_dialog()
-    app.processEvents()
-    shown = window.mask_editor.mask()
-    assert shown[10:20, 10:20].all() and shown[GAP_ROWS].all()  # file mask + gaps
-    assert window.current_mask_path == path.resolve()  # pushing it does not count as a new drawing
+    window.start_distance_spin.setValue(900.0)
+    _pump(app)
+    geometry = window.embedded_calib2.model.fittedGeometry()
+    assert abs(geometry.distance().value() - 0.9) < 1e-12
+    assert window.sent_distance_label.text() == "900.0 mm (entered)"
     window.close()

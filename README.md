@@ -148,7 +148,7 @@ Browses the internal tree of any HDF5 file — datasets, attributes, shapes, and
 
 ### pyFAI PONI / Mask Setup
 
-Launches the pyFAI calibration workflow directly from the GUI. Load a calibrant image (e.g. AgBH), run the geometry fit, then draw and save a pixel mask. Calibration files produced here are used directly in Step 4 of the task builder.
+pyFAI-calib2 runs inside this window with its own steps: Experiment settings, Mask, Peak picking, Geometry fitting, Cake & integration. Open a calibrant HDF5 file (e.g. AgBH); optionally sum more frames and enhance the rings for peak picking. The frame, detector, energy, detector-gap mask and start distance are sent to calib2, and the Mask step shows the original frame. Save the mask (.msk) in the Mask step and the PONI in Cake & integration with calib2's own buttons. The side panel shows everything sent to calib2 and everything that came back (mask, picked rings, fitted geometry, saved PONI); a saved PONI's distance becomes the next start distance for that detector. The .msk and .poni files are used in Step 4 of the task builder.
 
 ### Online 1-D Reducer
 
