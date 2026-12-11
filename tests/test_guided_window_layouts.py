@@ -19,7 +19,7 @@ def _app() -> QtWidgets.QApplication:
     return _APP
 
 
-def test_pyfai_setup_uses_four_clickable_guided_steps() -> None:
+def test_pyfai_setup_uses_five_clickable_guided_steps() -> None:
     app = _app()
     window = PreprocessingWindow()
     window.show()
@@ -27,9 +27,10 @@ def test_pyfai_setup_uses_four_clickable_guided_steps() -> None:
 
     assert [window.tabs.tabText(index) for index in range(window.tabs.count())] == [
         "1. Load",
-        "2. Calibrate",
-        "3. Mask",
-        "4. Integrate",
+        "2. Prepare",
+        "3. Calibrate",
+        "4. Mask",
+        "5. Integrate",
     ]
     assert window.tabs.currentIndex() == 0
     assert not window.step_back_button.isEnabled()
@@ -38,7 +39,7 @@ def test_pyfai_setup_uses_four_clickable_guided_steps() -> None:
     assert window.file_path_edit.isHidden()
     window.step_next_button.click()
     assert window.tabs.currentIndex() == 1
-    window._set_step(3)
+    window._set_step(4)
     assert window.step_next_button.isHidden()
     window.close()
 

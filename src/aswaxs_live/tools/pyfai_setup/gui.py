@@ -26,6 +26,7 @@ from aswaxs_live.app.theme import apply_tool_theme, fit_window_to_available_scre
 
 from aswaxs_live.paths import settings_file
 
+from .embedded import EmbeddedCalib2, EmbeddedMaskEditor
 from .io_utils import DEFAULT_DATASET_PATH, load_hdf5_image, typical_distance_m
 from .processing import (
     export_image_as_edf,
@@ -50,6 +51,8 @@ from .ring_enhance import (
 
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 SETUP_SETTINGS_NAME = "pyfai_setup_settings.json"
+STEP_LOAD, STEP_PREPARE, STEP_CALIBRATE, STEP_MASK, STEP_INTEGRATE = range(5)
+STEP_TITLES = ("Load", "Prepare", "Calibrate", "Mask", "Integrate")
 
 
 def _read_setup_settings() -> dict:
@@ -109,6 +112,17 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.current_calib_mask_path: Path | None = None
         self._enhanced_cache: tuple[tuple, np.ndarray, np.ndarray] | None = None
         self._calib2_process = None
+        # pyFAI-calib2 and the mask editor run inside this window (created on first use).
+        self.embedded_calib2: EmbeddedCalib2 | None = None
+        self.mask_editor: EmbeddedMaskEditor | None = None
+        self._calib2_image_key: tuple | None = None
+        self._calib2_settings_key: tuple | None = None
+        self._poni_dirty = False  # calib2 has a fit not yet written as a PONI
+        self._saved_fit_values: dict[str, float] | None = None
+        self._mask_editor_file: Path | None = None
+        self._mask_from_editor: object = None
+        self._pushing_mask = False
+        self._step = STEP_LOAD
         self._drawmask_process = None
         self._integrate_process = None
 
@@ -153,7 +167,9 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.image_ax = self.figure.add_subplot(111)
         figure_layout.addWidget(self.toolbar)
         figure_layout.addWidget(self.canvas)
-        self.main_splitter.addWidget(figure_widget)
+        self.view_stack = QtWidgets.QStackedWidget()
+        self.view_stack.addWidget(figure_widget)
+        self.main_splitter.addWidget(self.view_stack)
         self.main_splitter.setStretchFactor(0, 0)
         self.main_splitter.setStretchFactor(1, 1)
         self.main_splitter.setSizes([460, 1200])
@@ -175,15 +191,23 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
             return content, layout
 
         self.load_tab, self.load_layout = _make_tab("1. Load")
-        self.calibration_tab, self.calibration_layout = _make_tab("2. Calibrate")
-        self.mask_tab, self.mask_layout = _make_tab("3. Mask")
-        self.integrate_tab, self.integrate_layout = _make_tab("4. Integrate")
+        self.prepare_tab, self.prepare_layout = _make_tab("2. Prepare")
+        self.calibration_tab, self.calibration_layout = _make_tab("3. Calibrate")
+        self.mask_tab, self.mask_layout = _make_tab("4. Mask")
+        self.integrate_tab, self.integrate_layout = _make_tab("5. Integrate")
 
         self._build_load_group()
+        self._build_prepare_group()
         self._build_calibration_group()
         self._build_mask_group()
         self._build_integrate_group()
-        for page_layout in (self.load_layout, self.calibration_layout, self.mask_layout, self.integrate_layout):
+        for page_layout in (
+            self.load_layout,
+            self.prepare_layout,
+            self.calibration_layout,
+            self.mask_layout,
+            self.integrate_layout,
+        ):
             page_layout.addStretch(1)
 
         navigation = QtWidgets.QHBoxLayout()
@@ -246,7 +270,7 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         file_menu.addAction("Close", self.close, QtGui.QKeySequence.StandardKey.Close)
 
         view_menu = self.view_menu = self.menuBar().addMenu("View")
-        for index, label in enumerate(("Load", "Calibrate", "Mask", "Integrate")):
+        for index, label in enumerate(STEP_TITLES):
             view_menu.addAction(label, lambda _checked=False, step=index: self._set_step(step))
 
     def _edit_dataset_path(self) -> None:
@@ -264,10 +288,24 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.tabs.setCurrentIndex(max(0, min(index, self.tabs.count() - 1)))
 
     def _step_changed(self, index: int) -> None:
+        previous, self._step = self._step, index
         self.step_back_button.setEnabled(index > 0)
         self.step_next_button.setVisible(index < self.tabs.count() - 1)
-        if getattr(self, "current_image", None) is not None and hasattr(self, "preview_enhanced_check"):
-            self._update_image_view()
+        if not hasattr(self, "status_label"):
+            return  # still building the window
+        if previous == STEP_CALIBRATE and index != STEP_CALIBRATE:
+            self._save_fitted_poni_if_new()
+        self._show_step_view(index)
+
+    def _show_step_view(self, index: int) -> None:
+        """Right side: calib2 in Calibrate, the mask editor in Mask, the image view otherwise."""
+        if self.current_image is not None:
+            if index == STEP_CALIBRATE and self._show_calib2():
+                return
+            if index == STEP_MASK and self._show_mask_editor():
+                return
+        self.view_stack.setCurrentIndex(0)
+        self._update_image_view()
 
     def _build_integrate_group(self) -> None:
         settings_box = QtWidgets.QGroupBox("Integration Settings")
@@ -356,7 +394,7 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.integrate_output_label = _int_row("Output")
         self.integrate_layout.addWidget(status_box)
 
-    def _build_calibration_group(self) -> None:
+    def _build_prepare_group(self) -> None:
         cal_row = QtWidgets.QWidget()
         cal_layout = QtWidgets.QHBoxLayout(cal_row)
         cal_layout.setContentsMargins(0, 0, 0, 0)
@@ -380,19 +418,37 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.start_distance_spin.valueChanged.connect(self._start_distance_changed)
         cal_layout.addWidget(self.start_distance_spin)
         cal_layout.addStretch(1)
-        self.calibration_layout.addWidget(cal_row)
+        self.prepare_layout.addWidget(cal_row)
         self._build_enhance_group()
 
-        export_button = QtWidgets.QPushButton("1.  Export EDF Bridge")
-        export_button.clicked.connect(self._export_current_edf)
-        calib2_button = QtWidgets.QPushButton("2.  Launch pyFAI-calib2")
-        calib2_button.clicked.connect(self._launch_calib2)
-        load_poni_button = QtWidgets.QPushButton("3.  Load PONI File...")
-        load_poni_button.setObjectName("PrimaryActionButton")
+    def _build_calibration_group(self) -> None:
+        note = QtWidgets.QLabel(
+            "pyFAI-calib2 runs on the right with the image from Prepare. The detector, calibrant, energy, "
+            "start distance and detector-gap mask are already filled in. Pick the rings and fit the geometry "
+            "there. When you leave this step, the fitted geometry is saved as a PONI and used for the mask "
+            "and integration."
+        )
+        note.setWordWrap(True)
+        note.setObjectName("BuilderReview")
+        self.calibration_layout.addWidget(note)
+        self.calib2_error_label = QtWidgets.QLabel("")
+        self.calib2_error_label.setWordWrap(True)
+        self.calib2_error_label.hide()
+        self.calibration_layout.addWidget(self.calib2_error_label)
+
+        poni_row = QtWidgets.QWidget()
+        poni_layout = QtWidgets.QHBoxLayout(poni_row)
+        poni_layout.setContentsMargins(0, 0, 0, 0)
+        self.save_poni_button = QtWidgets.QPushButton("Save PONI As...")
+        self.save_poni_button.setObjectName("PrimaryActionButton")
+        self.save_poni_button.setToolTip("Write the geometry fitted in calib2 to a PONI file of your choice and use it.")
+        self.save_poni_button.clicked.connect(self._save_poni_as_dialog)
+        load_poni_button = QtWidgets.QPushButton("Load PONI File...")
         load_poni_button.clicked.connect(self._load_poni_dialog)
-        for btn in (export_button, calib2_button, load_poni_button):
+        for btn in (self.save_poni_button, load_poni_button):
             btn.setMinimumHeight(30)
-            self.calibration_layout.addWidget(btn)
+            poni_layout.addWidget(btn)
+        self.calibration_layout.addWidget(poni_row)
 
         status_box = QtWidgets.QGroupBox("Status")
         status_vbox = QtWidgets.QVBoxLayout(status_box)
@@ -416,11 +472,28 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
             status_vbox.addWidget(rw)
             return field
 
-        self.edf_path_label = _cal_row("EDF bridge")
-        self.calib2_prefill_label = _cal_row("calib2 hints")
+        self.calib2_prefill_label = _cal_row("calib2 inputs")
+        self.fitted_geometry_label = _cal_row("Fitted")
         self.poni_path_label = _cal_row("PONI")
         self.poni_summary_label = _cal_row("PONI summary")
+        self.edf_path_label = _cal_row("EDF bridge")
         self.calibration_layout.addWidget(status_box)
+
+        fallback = QtWidgets.QGroupBox("Separate pyFAI-calib2 window (fallback)")
+        fallback_layout = QtWidgets.QVBoxLayout(fallback)
+        fallback_note = QtWidgets.QLabel(
+            "Opens pyFAI-calib2 as its own program on the same image and mask. Save the .poni there, "
+            "then load it here."
+        )
+        fallback_note.setWordWrap(True)
+        export_button = QtWidgets.QPushButton("Export EDF Bridge")
+        export_button.clicked.connect(self._export_current_edf)
+        calib2_button = QtWidgets.QPushButton("Open Separate pyFAI-calib2")
+        calib2_button.clicked.connect(self._launch_calib2)
+        fallback_layout.addWidget(fallback_note)
+        for btn in (export_button, calib2_button):
+            fallback_layout.addWidget(btn)
+        self.calibration_layout.addWidget(fallback)
 
     def _build_enhance_group(self) -> None:
         box = self.enhance_box = QtWidgets.QGroupBox("Enhance rings for pyFAI-calib2")
@@ -488,7 +561,7 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         form.addRow("", self.hot_pixel_check)
         form.addRow("", self.preview_enhanced_check)
         form.addRow(note)
-        self.calibration_layout.addWidget(box)
+        self.prepare_layout.addWidget(box)
 
         box.toggled.connect(self._enhancement_changed)
         self.smooth_spin.valueChanged.connect(self._enhancement_changed)
@@ -614,26 +687,17 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
 
     def _build_mask_group(self) -> None:
         mask_note = QtWidgets.QLabel(
-            "The mask is drawn on the original frame as loaded: no ring enhancement, no frame summing."
+            "The mask is drawn on the right, on the original frame as loaded: no ring enhancement, "
+            "no frame summing. Detector gaps start masked. The mask is used for integration as you draw; "
+            "save it as .npy for the reduction."
         )
         mask_note.setWordWrap(True)
         mask_note.setObjectName("BuilderReview")
         self.mask_layout.addWidget(mask_note)
-        export_mask_edf_button = QtWidgets.QPushButton("1.  Export Mask EDF Bridge")
-        export_mask_edf_button.clicked.connect(self._export_mask_edf_bridge)
-        drawmask_button = QtWidgets.QPushButton("2.  Launch pyFAI-drawmask")
-        drawmask_button.clicked.connect(self._launch_drawmask)
-        import_mask_button = QtWidgets.QPushButton("3.  Import Mask EDF...")
-        import_mask_button.setObjectName("PrimaryActionButton")
-        import_mask_button.clicked.connect(self._import_mask_edf_dialog)
-        for btn in (export_mask_edf_button, drawmask_button, import_mask_button):
-            btn.setMinimumHeight(30)
-            self.mask_layout.addWidget(btn)
-
-        sep = QtWidgets.QFrame()
-        sep.setFrameShape(QtWidgets.QFrame.Shape.HLine)
-        sep.setFrameShadow(QtWidgets.QFrame.Shadow.Sunken)
-        self.mask_layout.addWidget(sep)
+        self.mask_editor_error_label = QtWidgets.QLabel("")
+        self.mask_editor_error_label.setWordWrap(True)
+        self.mask_editor_error_label.hide()
+        self.mask_layout.addWidget(self.mask_editor_error_label)
 
         save_load_row = QtWidgets.QWidget()
         save_load_layout = QtWidgets.QHBoxLayout(save_load_row)
@@ -668,9 +732,21 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
             status_vbox.addWidget(rw)
             return field
 
-        self.mask_path_label = _mask_row("Loaded mask")
+        self.mask_path_label = _mask_row("Mask")
         self.mask_stats_label = _mask_row("Masked pixels")
         self.mask_layout.addWidget(status_box)
+
+        fallback = QtWidgets.QGroupBox("Separate pyFAI-drawmask (fallback)")
+        fallback_layout = QtWidgets.QVBoxLayout(fallback)
+        export_mask_edf_button = QtWidgets.QPushButton("Export Mask EDF Bridge")
+        export_mask_edf_button.clicked.connect(self._export_mask_edf_bridge)
+        drawmask_button = QtWidgets.QPushButton("Launch pyFAI-drawmask")
+        drawmask_button.clicked.connect(self._launch_drawmask)
+        import_mask_button = QtWidgets.QPushButton("Import Mask EDF...")
+        import_mask_button.clicked.connect(self._import_mask_edf_dialog)
+        for btn in (export_mask_edf_button, drawmask_button, import_mask_button):
+            fallback_layout.addWidget(btn)
+        self.mask_layout.addWidget(fallback)
 
     def _browse_hdf5(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open HDF5", "", "HDF5 files (*.h5 *.hdf5)")
@@ -683,6 +759,7 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
             self.status_label.setText("Choose an HDF5 file first.")
             return
         dataset_path = self.dataset_path_edit.text().strip() or DEFAULT_DATASET_PATH
+        self._save_fitted_poni_if_new()  # keep a fit of the previous file
         try:
             loaded = load_hdf5_image(path, dataset_path=dataset_path)
         except Exception as exc:
@@ -704,6 +781,11 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.current_calib_edf_path = None
         self.extra_frames = []
         self._enhanced_cache = None
+        self._calib2_image_key = None  # next push is a new dataset: clears peaks and geometry
+        self._calib2_settings_key = None
+        self._poni_dirty = False
+        self._saved_fit_values = None
+        self._mask_editor_file = None
         self._frames_changed()
 
         self.file_path_edit.setText(str(loaded.path))
@@ -726,14 +808,15 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.edf_path_label.setText("-")
         self.poni_path_label.setText("-")
         self.poni_summary_label.setText("-")
+        self.fitted_geometry_label.setText("-")
         self.integrate_config_label.setText("-")
         self.integrate_output_label.setText("-")
         self.integrate_output_dir_edit.setText(str(self._default_integrate_output_dir()))
         self.mask_path_label.setText("-")
         self.mask_stats_label.setText("-")
         self._set_start_distance(float(loaded.metadata["distance_m"]), str(distance_source))
-        self._update_image_view()
-        self.status_label.setText("HDF5 loaded. You can export EDF, calibrate, mask, or launch pyFAI-integrate with metadata prefilled.")
+        self._show_step_view(self._step)
+        self.status_label.setText("HDF5 loaded. Next: Prepare the calibration image, then Calibrate in pyFAI-calib2.")
 
     def _format_detector_positions(self, metadata: dict[str, object]) -> str:
         saxs = metadata.get("saxs_detector_position_mm") or metadata.get("saxs_detector_position") or {}
@@ -861,6 +944,201 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
             f"detector gaps masked. Save the .poni from pyFAI, then load it here."
         )
 
+    # -- pyFAI-calib2 inside this window ---------------------------------------
+    def _ensure_calib2(self) -> EmbeddedCalib2 | None:
+        if self.embedded_calib2 is None:
+            try:
+                widget = EmbeddedCalib2()
+            except Exception as exc:  # noqa: BLE001  pyFAI GUI missing or changed
+                self.calib2_error_label.setText(
+                    f"pyFAI-calib2 could not run inside this window ({exc}). Use the separate pyFAI-calib2 below."
+                )
+                self.calib2_error_label.show()
+                return None
+            widget.geometryChanged.connect(self._calib2_geometry_changed)
+            self.embedded_calib2 = widget
+            self.view_stack.addWidget(widget)
+        return self.embedded_calib2
+
+    def _calib2_mask(self, invalid: np.ndarray) -> np.ndarray:
+        mask = invalid.copy()
+        if self.current_mask is not None and self.current_mask.shape == mask.shape:
+            mask |= self.current_mask.astype(bool)
+        return mask
+
+    def _show_calib2(self) -> bool:
+        """Send the Prepare image and settings to calib2 when they changed, then show it."""
+        widget = self._ensure_calib2()
+        if widget is None or self.current_image is None or self.current_file is None:
+            return False
+        mask = self.current_mask
+        image_key = (
+            str(self.current_file),
+            len(self.extra_frames),
+            tuple(sorted(self.ring_enhancement().to_record().items())),
+            None if mask is None else (mask.shape, int(np.count_nonzero(mask))),
+        )
+        settings_key = (self.calibrant_edit.text().strip(), round(float(self.start_distance_spin.value()), 3))
+        if image_key != self._calib2_image_key or settings_key != self._calib2_settings_key:
+            new_dataset = self._calib2_image_key is None or image_key[0] != self._calib2_image_key[0]
+            send_image = new_dataset or image_key != self._calib2_image_key
+            image = calib_mask = None
+            if send_image:
+                image, invalid = self.calibration_image()
+                calib_mask = self._calib2_mask(invalid)
+            settings = self.ring_enhancement()
+            how = "enhanced" if settings.enabled else "raw"
+            frames = len(self.extra_frames) + 1
+            try:
+                widget.set_inputs(
+                    image=image,
+                    mask=calib_mask,
+                    detector_name=self.current_metadata.get("detector_name"),
+                    calibrant_name=self.calibrant_edit.text().strip() or "AgBh",
+                    energy_kev=self._metadata_float("mono_energy_keV"),
+                    start_distance_m=self._metadata_distance_m(),
+                    image_label=f"{self.current_file.name} ({frames} frame{'s' if frames > 1 else ''}, {how})",
+                    new_dataset=new_dataset,
+                )
+            except Exception as exc:  # noqa: BLE001
+                self.status_label.setText(f"Could not send the image to pyFAI-calib2: {exc}")
+                return False
+            self._calib2_image_key, self._calib2_settings_key = image_key, settings_key
+            if new_dataset:
+                self._poni_dirty = False
+                self.fitted_geometry_label.setText("-  (pick rings, then fit the geometry)")
+                self.status_label.setText(
+                    f"pyFAI-calib2 has the {how} image of {frames} frame(s) with the detector gaps masked. "
+                    "Pick rings, fit the geometry, then press Next."
+                )
+        self.view_stack.setCurrentWidget(widget)
+        return True
+
+    def _calib2_geometry_changed(self) -> None:
+        widget = self.embedded_calib2
+        values = widget.fitted_values() if widget is not None else None
+        if values is None:
+            self._poni_dirty = False
+            return
+        refined = widget.refined_fit()
+        # Only a geometry from pressing Fit (or typed into calib2) is saved; not the initial guess.
+        self._poni_dirty = refined is not None and values != self._saved_fit_values
+        if refined is None:
+            note = "initial guess from the peaks: press Fit in pyFAI-calib2"
+        else:
+            label, rms = refined
+            note = "fitted" if label == "Fitted" else "entered in pyFAI-calib2"
+            if rms is not None:
+                note += f", rms {rms:.3g}"
+            note += "; not saved yet" if self._poni_dirty else "; saved"
+        self.fitted_geometry_label.setText(
+            f"distance {values['dist'] * 1000:.1f} mm, PONI1 {values['poni1'] * 1000:.2f} mm, "
+            f"PONI2 {values['poni2'] * 1000:.2f} mm, rot "
+            + "/".join(f"{np.degrees(values[key]):.3f}" for key in ("rot1", "rot2", "rot3"))
+            + f" deg ({note})"
+        )
+        self.fitted_geometry_label.setCursorPosition(0)  # long line: show the distance first
+        self.fitted_geometry_label.setToolTip(self.fitted_geometry_label.text())
+
+    def _default_poni_path(self) -> Path:
+        assert self.current_file is not None
+        return self._pyfai_bridge_dir() / f"{self.current_file.stem}.poni"
+
+    def _save_fitted_poni_if_new(self) -> None:
+        widget = self.embedded_calib2
+        if widget is None or not self._poni_dirty or self.current_file is None or widget.refined_fit() is None:
+            return
+        self._write_fitted_poni(self._default_poni_path())
+
+    def _write_fitted_poni(self, path: str | Path) -> bool:
+        widget = self.embedded_calib2
+        try:
+            written = widget.write_poni(path, image_label=str(self.current_file))
+        except Exception as exc:  # noqa: BLE001
+            self.status_label.setText(f"Failed to save the fitted PONI: {exc}")
+            return False
+        self._saved_fit_values = widget.fitted_values()
+        self._poni_dirty = False
+        self.load_poni_file(written)
+        self._calib2_geometry_changed()  # label: saved
+        self.status_label.setText(f"Saved the fitted geometry as {written} and loaded it. " + self.status_label.text())
+        return True
+
+    def _save_poni_as_dialog(self) -> None:
+        widget = self.embedded_calib2
+        if widget is None or not widget.has_fit() or self.current_file is None:
+            self.status_label.setText("No fitted geometry yet: pick rings and fit the geometry in pyFAI-calib2 first.")
+            return
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(
+            self, "Save PONI", str(self._default_poni_path()), "PONI file (*.poni)"
+        )
+        if path:
+            if not path.lower().endswith(".poni"):
+                path += ".poni"
+            self._write_fitted_poni(path)
+
+    # -- mask editor inside this window -----------------------------------------
+    def _ensure_mask_editor(self) -> EmbeddedMaskEditor | None:
+        if self.mask_editor is None:
+            try:
+                widget = EmbeddedMaskEditor()
+            except Exception as exc:  # noqa: BLE001
+                self.mask_editor_error_label.setText(
+                    f"The mask editor could not run inside this window ({exc}). Use pyFAI-drawmask below."
+                )
+                self.mask_editor_error_label.show()
+                return None
+            widget.maskChanged.connect(self._mask_edited)
+            self.mask_editor = widget
+            self.view_stack.addWidget(widget)
+        return self.mask_editor
+
+    def _show_mask_editor(self) -> bool:
+        widget = self._ensure_mask_editor()
+        if widget is None or self.current_image is None:
+            return False
+        self._pushing_mask = True
+        try:
+            if self._mask_editor_file != self.current_file or self._mask_from_editor is not self.current_mask:
+                invalid = invalid_pixel_mask(self.current_image)
+                widget.set_image(
+                    self.current_image,
+                    invalid,
+                    self._calib2_mask(invalid),
+                    f"{self.current_file.name}: original frame",
+                )
+                self._mask_editor_file = self.current_file
+                self._mask_from_editor = self.current_mask
+            self.view_stack.setCurrentWidget(widget)
+        finally:
+            self._pushing_mask = False
+        return True
+
+    def _mask_edited(self) -> None:
+        if self._pushing_mask or self.mask_editor is None:
+            return
+        mask = self.mask_editor.mask()
+        if mask is None:
+            return
+        self.current_mask = mask
+        self._mask_from_editor = mask
+        self.current_mask_path = None
+        self.mask_path_label.setText("drawn in this window (not saved yet)")
+        self.mask_stats_label.setText(f"Mask pixels: {int(mask.sum())}")
+
+    def _mask_replaced(self) -> None:
+        """A mask loaded from file: show it in the editor if the Mask step is open."""
+        if self._step == STEP_MASK:
+            self._show_step_view(self._step)
+        else:
+            self._update_image_view()
+
+    def closeEvent(self, event) -> None:  # noqa: N802  Qt name
+        self._save_fitted_poni_if_new()
+        if self.embedded_calib2 is not None:
+            self.embedded_calib2.shutdown()
+        super().closeEvent(event)
+
     def _load_poni_dialog(self) -> None:
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Load PONI", "", "PONI file (*.poni)")
         if path:
@@ -880,7 +1158,12 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
             distance_m = float(load_poni(str(self.current_poni_path)).dist)
         except Exception:  # noqa: BLE001
             distance_m = 0.0
-        if distance_m > 0 and self.current_image is not None:
+        low_m = self.start_distance_spin.minimum() / 1000.0
+        high_m = self.start_distance_spin.maximum() / 1000.0
+        if not low_m <= distance_m <= high_m:
+            if distance_m > 0:
+                message += f" Distance {distance_m:.3f} m is outside {low_m:g}-{high_m:g} m: not kept as the start distance."
+        elif self.current_image is not None:
             # Next calibration of this detector starts from here.
             remember_distance_m(self.current_metadata.get("detector_name"), distance_m)
             self._set_start_distance(distance_m, "last PONI for this detector")
@@ -1036,14 +1319,15 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.current_mask_path = Path(path).expanduser().resolve()
         self.mask_path_label.setText(str(self.current_mask_path))
         self.mask_stats_label.setText(f"Mask pixels: {int(mask.sum())}")
-        self._update_image_view()
+        self._mask_replaced()
         self.status_label.setText("Imported mask EDF.")
 
     def _save_mask_dialog(self) -> None:
         if self.current_mask is None:
-            self.status_label.setText("Import or load a mask before saving it.")
+            self.status_label.setText("Draw, import or load a mask before saving it.")
             return
-        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save Mask", "", "NumPy mask (*.npy)")
+        start = str(self._pyfai_bridge_dir() / f"{self.current_file.stem}_mask.npy") if self.current_file else ""
+        path, _ = QtWidgets.QFileDialog.getSaveFileName(self, "Save Mask", start, "NumPy mask (*.npy)")
         if not path:
             return
         save_mask(path, self.current_mask)
@@ -1064,7 +1348,7 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         self.current_mask_path = Path(path).expanduser().resolve()
         self.mask_path_label.setText(str(self.current_mask_path))
         self.mask_stats_label.setText(f"Mask pixels: {int(mask.sum())}")
-        self._update_image_view()
+        self._mask_replaced()
         self.status_label.setText("Mask loaded.")
 
     def _update_image_view(self) -> None:
@@ -1072,7 +1356,7 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         if self.current_image is None:
             self.canvas.draw_idle()
             return
-        show_calib = self.preview_enhanced_check.isChecked() and self.tabs.currentIndex() == 1
+        show_calib = self.preview_enhanced_check.isChecked() and self.tabs.currentIndex() == STEP_PREPARE
         if show_calib:
             image, invalid = self.calibration_image()
             shown = np.where(invalid, np.nan, image)
