@@ -2954,14 +2954,33 @@ class DashboardWindow(QtWidgets.QMainWindow):
         edit.setText(path)
         self.save_builder_settings()
 
-    def browse_calibration_file(self, edit: QtWidgets.QLineEdit, title: str, file_filter: str) -> None:
+    _CALIBRATION_SUFFIXES = {".poni", ".msk", ".edf", ".npy"}
+
+    def _calibration_start_dir(self, edit: QtWidgets.QLineEdit) -> str:
+        """Where the PONI / mask dialog opens: this task's data folder first.
+
+        The sample folder, or the experiment folder above it when the PONI and
+        mask files sit there (they are shared by the samples of a beamtime). Only
+        without a data folder does it fall back to the file already chosen.
+        """
+        root = self._builder_sample_root()
+        if root is not None and root.is_dir():
+            for folder in (root, root.parent):
+                try:
+                    if any(path.is_file() and path.suffix.lower() in self._CALIBRATION_SUFFIXES for path in folder.iterdir()):
+                        return str(folder)
+                except OSError:
+                    continue
+            return str(root)
         current = edit.text().strip()
-        if current:
-            start = str(Path(current).expanduser().parent)
-        elif self._calibration_dir:
-            start = self._calibration_dir
-        else:
-            start = str(Path.home())
+        if current and Path(current).expanduser().parent.is_dir():
+            return str(Path(current).expanduser().parent)
+        if self._calibration_dir:
+            return self._calibration_dir
+        return str(Path.home())
+
+    def browse_calibration_file(self, edit: QtWidgets.QLineEdit, title: str, file_filter: str) -> None:
+        start = self._calibration_start_dir(edit)
         path, _ = QtWidgets.QFileDialog.getOpenFileName(self, title, start, file_filter)
         if not path:
             return
@@ -3214,9 +3233,28 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.statusBar().showMessage(f"Task needs attention: {message}")
             self._show_validation_failed(task.task_name, message)
 
+    def _previous_calibration_files(self) -> tuple[str, str, str, str]:
+        """PONI and mask files of the task just built, else of the last queued task."""
+        edits = (self.pil_poni_edit, self.pil_mask_edit, self.eig_poni_edit, self.eig_mask_edit)
+        current = tuple(edit.text().strip() for edit in edits)
+        if any(current) or not self.tasks:
+            return current  # type: ignore[return-value]
+        last = self.tasks[-1]
+        return (last.pil300k_poni, last.pil300k_mask, last.eig1m_poni, last.eig1m_mask)
+
     def clear_builder(self) -> None:
         self.editing_index = None
+        # A new task keeps the PONI and mask files: the samples of a beamtime share them.
+        calibration = self._previous_calibration_files()
         self.reset_builder_to_defaults()
+        self._loading_builder_settings = True
+        try:
+            for edit, value in zip((self.pil_poni_edit, self.pil_mask_edit, self.eig_poni_edit, self.eig_mask_edit), calibration):
+                edit.setText(value)
+        finally:
+            self._loading_builder_settings = False
+        if any(calibration):
+            self.save_builder_settings()
         self._set_builder_step(0)
         self.tabs.setCurrentIndex(0)
 

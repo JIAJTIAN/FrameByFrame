@@ -374,6 +374,78 @@ def test_check_timing_lists_the_raw_folder_when_no_files_were_chosen(tmp_path, m
     window.close()
 
 
+def test_poni_and_mask_dialogs_open_in_the_data_folder(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    app = _app()
+    window = dashboard.DashboardWindow()
+    experiment = tmp_path / "beamtime"
+    sample = experiment / "AuSiO2"
+    (sample / "Pil300K").mkdir(parents=True)
+    old = tmp_path / "old_beamtime"
+    old.mkdir()
+    (old / "SAXS_poni.poni").write_text("")
+    window.pil_poni_edit.setText(str(old / "SAXS_poni.poni"))  # left over from an earlier beamtime
+    window.raw_folder_edit.setText(str(sample))
+    app.processEvents()
+    opened: list[str] = []
+
+    def fake_dialog(_parent, _title, start, _filter):
+        opened.append(start)
+        return "", ""
+
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", fake_dialog)
+
+    window.browse_calibration_file(window.pil_poni_edit, "Choose Pil300K PONI", "PONI files (*.poni)")
+    (experiment / "SAXS_poni.poni").write_text("")  # PONI and masks shared one level up
+    window.browse_calibration_file(window.pil_mask_edit, "Choose Pil300K mask", "Mask files (*.msk)")
+    window.raw_folder_edit.clear()
+    window.browse_calibration_file(window.pil_poni_edit, "Choose Pil300K PONI", "PONI files (*.poni)")
+
+    assert opened == [str(sample), str(experiment), str(old)]
+    window.close()
+
+
+def test_new_task_keeps_the_previous_poni_and_mask_files(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    app = _app()
+    window = dashboard.DashboardWindow()
+    files = [str(tmp_path / name) for name in ("SAXS.poni", "SAXS.msk", "WAXS.poni", "WAXS.msk")]
+    edits = [window.pil_poni_edit, window.pil_mask_edit, window.eig_poni_edit, window.eig_mask_edit]
+    for edit, value in zip(edits, files):
+        edit.setText(value)
+    window.task_name_edit.setText("sample_1")
+    window.raw_folder_edit.setText(str(tmp_path / "sample_1"))
+
+    window.clear_builder()
+    app.processEvents()
+
+    assert [edit.text() for edit in edits] == files
+    assert window.task_name_edit.text() == "" and window.raw_folder_edit.text() == ""
+
+    # Fields emptied by hand: take them from the last task in the queue.
+    for edit in edits:
+        edit.clear()
+    window.tasks.append(
+        TaskSpec(
+            task_name="queued",
+            raw_folder=str(tmp_path),
+            output_dir=str(tmp_path / "out"),
+            num_energies=1,
+            num_groups=1,
+            num_frames=1,
+            pil300k_poni=files[0],
+            pil300k_mask=files[1],
+            eig1m_poni=files[2],
+            eig1m_mask=files[3],
+        )
+    )
+    window.clear_builder()
+    assert [edit.text() for edit in edits] == files
+    window.close()
+
+
 def test_compact_dashboard_drawers_and_single_detector_panels(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
     monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
