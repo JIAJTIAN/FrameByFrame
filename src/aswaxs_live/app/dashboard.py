@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import html
 import os
 import json
 import re
@@ -40,6 +41,7 @@ from aswaxs_live.tools.linkers.xmodfit import XModFitLinkerError, launch_xmodfit
 from aswaxs_live.app.setup_dialog import ExternalToolsSetupDialog, load_external_tool_paths
 from aswaxs_live.paths import PROJECT_DIR, legacy_settings_file, settings_file
 from aswaxs_live.reduction.stage_markers import AnalysisFileError
+from aswaxs_live.workflows.file_timing import TimingBreak, TimingSummary, file_written_times, find_timing_breaks, format_duration
 from aswaxs_live.workflows.queue import (
     DEFAULT_QUEUE_PATH,
     AsaxsPair,
@@ -256,39 +258,20 @@ def _short_display_path(path: object, parts: int = 2) -> str:
 
 
 FILE_TIME_ROLE = int(QtCore.Qt.ItemDataRole.UserRole) + 1
+FILE_BREAK_ROLE = int(QtCore.Qt.ItemDataRole.UserRole) + 2
 FILE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
-
-
-def _file_written_time(path: str) -> float | None:
-    """When the detector finished writing the file (its modification time).
-
-    The file system's creation time is not used: copying a raw folder to another
-    disk resets it to the copy time, while the modification time is kept and
-    matches the EPICS frame timestamp stored in the file. Only the directory entry
-    is read; the HDF5 file itself is never opened.
-    """
-    try:
-        return os.stat(path).st_mtime
-    except (OSError, ValueError):
-        return None
-
-
-def _format_gap(seconds: float) -> str:
-    seconds = abs(seconds)
-    if seconds < 90:
-        return f"{seconds:.0f} s"
-    if seconds < 90 * 60:
-        return f"{seconds / 60:.0f} min"
-    return f"{seconds / 3600:.1f} h"
+INTERRUPTED_COLOR = "#c0392b"
 
 
 class Hdf5FileListModel(QtCore.QAbstractListModel):
     def __init__(self, parent: QtCore.QObject | None = None) -> None:
         super().__init__(parent)
         self.paths: list[str] = []
-        # Times are looked up when a row is first shown, so a long list on a
-        # network drive costs nothing until it is scrolled.
+        # Times are read when a row is first shown, so a long list on a network
+        # drive costs nothing until it is scrolled. check_timing() reads them all.
         self._times: dict[int, float | None] = {}
+        self.timing: TimingSummary | None = None  # None until checked
+        self._breaks: dict[int, TimingBreak] = {}
 
     def rowCount(self, parent: QtCore.QModelIndex = QtCore.QModelIndex()) -> int:  # noqa: N802
         return 0 if parent.isValid() else len(self.paths)
@@ -297,12 +280,25 @@ class Hdf5FileListModel(QtCore.QAbstractListModel):
         if not 0 <= row < len(self.paths):
             return None
         if row not in self._times:
-            self._times[row] = _file_written_time(self.paths[row])
+            self._times[row] = file_written_times([self.paths[row]])[0]
         return self._times[row]
+
+    def check_timing(self) -> TimingSummary:
+        """Read every file's time (one listing per folder) and find interruptions."""
+        times = file_written_times(self.paths)
+        self._times = dict(enumerate(times))
+        self.timing = find_timing_breaks(times)
+        self._breaks = {found.row: found for found in self.timing.breaks}
+        if self.paths:
+            self.dataChanged.emit(self.index(0, 0), self.index(len(self.paths) - 1, 0))
+        return self.timing
 
     def file_time_text(self, row: int) -> str:
         value = self.file_time(row)
         return "" if value is None else datetime.fromtimestamp(value).strftime(FILE_TIME_FORMAT)
+
+    def interruption(self, row: int) -> TimingBreak | None:
+        return self._breaks.get(row)
 
     def _tooltip(self, row: int) -> str:
         lines = [self.paths[row]]
@@ -314,7 +310,14 @@ class Hdf5FileListModel(QtCore.QAbstractListModel):
             if current is not None and previous is not None:
                 gap = current - previous
                 word = "after" if gap >= 0 else "before"
-                lines.append(f"{_format_gap(gap)} {word} the file above")
+                lines.append(f"{format_duration(gap)} {word} the file above")
+        found = self._breaks.get(row)
+        if found is not None:
+            usual = "pause" if self.timing is not None and self.timing.pause_s is not None else "interval between files"
+            lines.append(
+                f"Measurement interrupted after this file: the next one was written "
+                f"{format_duration(found.gap_s)} later (usual {usual}: {format_duration(found.reference_s)})."
+            )
         return "\n".join(lines)
 
     def data(self, index: QtCore.QModelIndex, role: int = QtCore.Qt.ItemDataRole.DisplayRole) -> object:
@@ -330,12 +333,17 @@ class Hdf5FileListModel(QtCore.QAbstractListModel):
             return self._tooltip(row)
         if role == FILE_TIME_ROLE:
             return self.file_time_text(row)
+        if role == FILE_BREAK_ROLE:
+            found = self._breaks.get(row)
+            return None if found is None else found.gap_s
         return None
 
     def set_paths(self, paths: list[str]) -> None:
         self.beginResetModel()
         self.paths = list(paths)
         self._times = {}
+        self.timing = None
+        self._breaks = {}
         self.endResetModel()
 
 
@@ -346,8 +354,16 @@ class Hdf5FileTimeDelegate(QtWidgets.QStyledItemDelegate):
     # Styles that keep the normal text colour on a selected row (light selection).
     _TEXT_ON_SELECTION_STYLES = {"windows11", "windowsvista"}
 
-    def _time_rect(self, option: QtWidgets.QStyleOptionViewItem, text: str) -> QtCore.QRect:
+    @staticmethod
+    def _bold(font: QtGui.QFont) -> QtGui.QFont:
+        bold = QtGui.QFont(font)
+        bold.setBold(True)
+        return bold
+
+    def _time_rect(self, option: QtWidgets.QStyleOptionViewItem, text: str, marker: str = "") -> QtCore.QRect:
         width = option.fontMetrics.horizontalAdvance(text) + 6
+        if marker:
+            width += QtGui.QFontMetrics(self._bold(option.font)).horizontalAdvance(marker) + self.GAP_PX
         rect = QtCore.QRect(option.rect)
         rect.setLeft(max(rect.left(), rect.right() - width))
         return rect
@@ -359,7 +375,9 @@ class Hdf5FileTimeDelegate(QtWidgets.QStyledItemDelegate):
             return
         item = QtWidgets.QStyleOptionViewItem(option)
         self.initStyleOption(item, index)
-        time_rect = self._time_rect(item, text)
+        gap = index.data(FILE_BREAK_ROLE)
+        marker = "" if gap is None else f"interrupted, {format_duration(float(gap))} gap"
+        time_rect = self._time_rect(item, text, marker)
         # The style draws the row and the name, elided so it stops short of the time.
         name_width = max(0, time_rect.left() - self.GAP_PX - item.rect.left() - 8)
         item.text = item.fontMetrics.elidedText(item.text, QtCore.Qt.TextElideMode.ElideMiddle, name_width)
@@ -373,7 +391,9 @@ class Hdf5FileTimeDelegate(QtWidgets.QStyledItemDelegate):
         else:
             group = QtGui.QPalette.ColorGroup.Normal
         selected = bool(item.state & QtWidgets.QStyle.StateFlag.State_Selected)
-        light_selection = style.name().lower() in self._TEXT_ON_SELECTION_STYLES
+        # A style sheet wraps the platform style, so ask the application's style.
+        base_names = {style.name().lower(), QtWidgets.QApplication.style().name().lower()}
+        light_selection = bool(base_names & self._TEXT_ON_SELECTION_STYLES)
         role = QtGui.QPalette.ColorRole.HighlightedText if selected and not light_selection else QtGui.QPalette.ColorRole.Text
         color = QtGui.QColor(item.palette.color(group, role))
         if not selected:
@@ -382,11 +402,23 @@ class Hdf5FileTimeDelegate(QtWidgets.QStyledItemDelegate):
         painter.setFont(item.font)
         painter.setPen(color)
         painter.drawText(time_rect, int(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter), text)
+        if marker:
+            # Last file before the break: say so, and draw the break under the row.
+            red = QtGui.QColor(INTERRUPTED_COLOR)
+            marker_rect = QtCore.QRect(time_rect)
+            marker_rect.setRight(time_rect.right() - item.fontMetrics.horizontalAdvance(text) - self.GAP_PX)
+            painter.setFont(self._bold(item.font))
+            painter.setPen(red)
+            painter.drawText(marker_rect, int(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter), marker)
+            painter.setPen(QtGui.QPen(red, 2))
+            bottom = item.rect.bottom()
+            painter.drawLine(item.rect.left(), bottom, item.rect.right(), bottom)
         painter.restore()
 
 
 class Hdf5FileListView(QtWidgets.QListView):
     textChanged = Signal()
+    timingChecked = Signal()
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -406,8 +438,74 @@ class Hdf5FileListView(QtWidgets.QListView):
     def file_paths(self) -> list[str]:
         return list(self.file_model.paths)
 
+    def check_timing(self) -> TimingSummary:
+        summary = self.file_model.check_timing()
+        self.viewport().update()
+        self.timingChecked.emit()
+        return summary
+
+    def show_row(self, row: int) -> None:
+        index = self.file_model.index(row, 0)
+        if index.isValid():
+            self.scrollTo(index, QtWidgets.QAbstractItemView.ScrollHint.PositionAtCenter)
+            self.setCurrentIndex(index)
+
     def clear(self) -> None:
         self.set_file_paths([])
+
+
+class FileInterruptionLabel(QtWidgets.QLabel):
+    """Under a raw file list: the result of Check Timing. Click a file to jump to it."""
+
+    MAX_LISTED = 6
+
+    def __init__(self, view: Hdf5FileListView, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.view = view
+        self.setWordWrap(True)
+        self.setTextFormat(QtCore.Qt.TextFormat.RichText)
+        self.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.LinksAccessibleByMouse)
+        self.setToolTip(
+            "A gap between consecutive files far longer than this scan's usual interval "
+            "(or its usual recurring pause, such as an energy step). Click a file to show it."
+        )
+        self.linkActivated.connect(lambda row: self.view.show_row(int(row)))
+        view.textChanged.connect(self.refresh)
+        view.timingChecked.connect(self.refresh)
+        self.refresh()
+
+    def refresh(self) -> None:
+        model = self.view.file_model
+        summary = model.timing
+        if summary is None or not model.paths:
+            self.clear()
+            self.hide()
+            return
+        rhythm = []
+        if summary.interval_s is not None:
+            rhythm.append(f"usual interval {format_duration(summary.interval_s)}")
+        if summary.pause_s is not None:
+            rhythm.append(f"recurring pause {format_duration(summary.pause_s)}")
+        rhythm_text = f" ({', '.join(rhythm)})" if rhythm else ""
+        breaks = summary.breaks
+        if not breaks:
+            self.setText(f"No interruption found{html.escape(rhythm_text)}.")
+            self.show()
+            return
+        links = [
+            f'<a href="{found.row}">{html.escape(_file_basename(model.paths[found.row]))}</a> '
+            f"({format_duration(found.gap_s)} gap, at {html.escape(model.file_time_text(found.row))})"
+            for found in breaks[: self.MAX_LISTED]
+        ]
+        more = len(breaks) - self.MAX_LISTED
+        if more > 0:
+            links.append(f"and {more} more")
+        count = "once" if len(breaks) == 1 else f"{len(breaks)} times"
+        self.setText(
+            f'<span style="color:{INTERRUPTED_COLOR}"><b>Measurement interrupted {count}</b></span>'
+            f"{html.escape(rhythm_text)}, after: {'; '.join(links)}"
+        )
+        self.show()
 
 
 class QueueTable(QtWidgets.QTableWidget):
@@ -1660,6 +1758,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
         pil_clear.clicked.connect(lambda: self.clear_detector_files("Pil300K"))
         pil_file_buttons.addWidget(pil_choose)
         pil_file_buttons.addWidget(pil_clear)
+        pil_timing = QtWidgets.QPushButton("Check Timing")
+        pil_timing.setToolTip("Read when every Pil300K file was written and mark where the measurement was interrupted.")
+        pil_timing.clicked.connect(lambda: self.pil_files_edit.check_timing())
+        pil_file_buttons.addWidget(pil_timing)
         pil_file_buttons.addStretch(1)
 
         self.eig_files_edit = Hdf5FileListView()
@@ -1672,6 +1774,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
         eig_clear.clicked.connect(lambda: self.clear_detector_files("Eig1M"))
         eig_file_buttons.addWidget(eig_choose)
         eig_file_buttons.addWidget(eig_clear)
+        eig_timing = QtWidgets.QPushButton("Check Timing")
+        eig_timing.setToolTip("Read when every Eig1M file was written and mark where the measurement was interrupted.")
+        eig_timing.clicked.connect(lambda: self.eig_files_edit.check_timing())
+        eig_file_buttons.addWidget(eig_timing)
         eig_file_buttons.addStretch(1)
 
         self.output_dir_edit = QtWidgets.QLineEdit()
@@ -1718,11 +1824,15 @@ class DashboardWindow(QtWidgets.QMainWindow):
         pil_layout = QtWidgets.QVBoxLayout(self.pil_raw_group)
         pil_layout.addWidget(self.pil_count_label)
         pil_layout.addWidget(self.pil_files_edit, 1)
+        self.pil_interruption_label = FileInterruptionLabel(self.pil_files_edit)
+        pil_layout.addWidget(self.pil_interruption_label)
         pil_layout.addLayout(pil_file_buttons)
         self.eig_raw_group = QtWidgets.QGroupBox("WAXS / Eig1M")
         eig_layout = QtWidgets.QVBoxLayout(self.eig_raw_group)
         eig_layout.addWidget(self.eig_count_label)
         eig_layout.addWidget(self.eig_files_edit, 1)
+        self.eig_interruption_label = FileInterruptionLabel(self.eig_files_edit)
+        eig_layout.addWidget(self.eig_interruption_label)
         eig_layout.addLayout(eig_file_buttons)
         detector_lists.addWidget(self.pil_raw_group, 1)
         detector_lists.addWidget(self.eig_raw_group, 1)

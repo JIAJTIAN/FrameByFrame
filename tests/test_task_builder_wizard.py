@@ -218,6 +218,55 @@ def test_raw_file_lists_show_when_each_file_was_written(tmp_path, monkeypatch) -
     window.close()
 
 
+def test_check_timing_button_marks_where_the_measurement_was_interrupted(tmp_path, monkeypatch) -> None:
+    import os
+
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    app = _app()
+    window = dashboard.DashboardWindow()
+    folder = tmp_path / "sample" / "Pil300K"
+    folder.mkdir(parents=True)
+    start = 1_776_233_935.0
+    stamps = [start + 30.0 * index for index in range(31)] + [start + 900.0 + 2700.0 + 30.0 * index for index in range(1, 30)]
+    paths = []
+    for index, stamp in enumerate(stamps, start=1):
+        path = folder / f"S_{index:04d}.h5"
+        path.write_bytes(b"")
+        os.utime(path, (stamp, stamp))
+        paths.append(str(path))
+    view = window.pil_files_edit
+    label = window.pil_interruption_label
+
+    window._set_files_edit(view, paths)
+    app.processEvents()
+    # Not run on its own: nothing is checked until the button is pressed.
+    assert view.file_model.timing is None
+    assert view.model().index(30, 0).data(dashboard.FILE_BREAK_ROLE) is None
+    assert label.isHidden()
+
+    button = next(b for b in window.findChildren(QtWidgets.QPushButton) if b.text() == "Check Timing" and "Pil300K" in b.toolTip())
+    button.click()
+    app.processEvents()
+
+    assert [found.row for found in view.file_model.timing.breaks] == [30]
+    assert view.model().index(30, 0).data(dashboard.FILE_BREAK_ROLE) == 2730.0
+    assert view.model().index(31, 0).data(dashboard.FILE_BREAK_ROLE) is None
+    assert "Measurement interrupted after this file" in view.model().index(30, 0).data(QtCore.Qt.ToolTipRole)
+    assert not label.isHidden()
+    assert "Measurement interrupted once" in label.text() and "S_0031.h5" in label.text()
+    view.grab()  # paints the marked row
+
+    label.linkActivated.emit("30")
+    assert view.currentIndex().row() == 30
+
+    # A new file list drops the old result until it is checked again.
+    window._set_files_edit(view, paths[:10])
+    app.processEvents()
+    assert view.file_model.timing is None and label.isHidden()
+    window.close()
+
+
 def test_compact_dashboard_drawers_and_single_detector_panels(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
     monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
