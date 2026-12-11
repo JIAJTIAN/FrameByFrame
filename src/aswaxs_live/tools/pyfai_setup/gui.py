@@ -613,6 +613,12 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
         return mask if mask.any() else None
 
     def _build_mask_group(self) -> None:
+        mask_note = QtWidgets.QLabel(
+            "The mask is drawn on the original frame as loaded: no ring enhancement, no frame summing."
+        )
+        mask_note.setWordWrap(True)
+        mask_note.setObjectName("BuilderReview")
+        self.mask_layout.addWidget(mask_note)
         export_mask_edf_button = QtWidgets.QPushButton("1.  Export Mask EDF Bridge")
         export_mask_edf_button.clicked.connect(self._export_mask_edf_bridge)
         drawmask_button = QtWidgets.QPushButton("2.  Launch pyFAI-drawmask")
@@ -739,7 +745,9 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
             return ", ".join(f"{key}={value}" for key, value in values.items())
 
         return (
-            "SAXS stage: "
+            "Sample stage: "
+            + format_position(metadata.get("sample_stage_position_mm") or {})
+            + "\nSAXS stage: "
             + format_position(saxs)
             + "\nWAXS detector: "
             + format_position(waxs)

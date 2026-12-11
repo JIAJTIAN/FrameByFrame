@@ -178,3 +178,36 @@ def test_start_distance_per_detector_and_remembered_from_poni(tmp_path: Path, mo
     again.start_distance_spin.setValue(900.0)  # hand-entered value goes to calib2
     assert abs(again._metadata_distance_m() - 0.9) < 1e-9 and "entered" in again.calib2_prefill_label.text()
     again.close()
+
+
+def test_mask_bridge_is_the_original_frame_and_pixel_size_is_not_the_sample_stage(tmp_path: Path, monkeypatch) -> None:
+    from aswaxs_live.app.qt import QtWidgets
+    from aswaxs_live.tools.pyfai_setup import gui
+    from aswaxs_live.tools.pyfai_setup.io_utils import load_hdf5_image
+    from aswaxs_live.tools.pyfai_setup.processing import _geometry_config_from_h5_metadata
+
+    eiger = tmp_path / "eiger.h5"
+    rng = np.random.default_rng(5)
+    original = rng.poisson(0.5, (1062, 1028)).astype(np.uint32)
+    original[500:540, :] = 2**32 - 1
+    with h5py.File(eiger, "w") as handle:
+        handle["entry/data/data"] = original
+        handle["entry/instrument/NDAttributes/Sx"] = -431.8965  # sample stage, mm
+        handle["entry/instrument/NDAttributes/Sy"] = -298.83975
+    metadata = load_hdf5_image(eiger).metadata
+    assert metadata["pixel_size_um"] == 75.0 and metadata["pixel_size_y_um"] == 75.0  # Eiger2 1M pixels
+    assert metadata["sample_stage_position_mm"] == {"Sx": -431.8965, "Sy": -298.83975}
+    config = _geometry_config_from_h5_metadata(metadata, (1062, 1028))
+    assert config["pixel1"] == 75e-6 and config["pixel2"] == 75e-6
+
+    monkeypatch.setattr(gui, "PROJECT_ROOT", tmp_path)
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = gui.PreprocessingWindow()
+    window.load_hdf5_file(str(eiger))
+    window.add_extra_frames([_write_h5(tmp_path / "more.h5", original)])
+    window._export_current_edf()  # enhanced + summed calib2 image
+    window._export_mask_edf_bridge()
+    drawn_on = fabio.open(str(window.current_mask_edf_path)).data
+    np.testing.assert_array_equal(drawn_on, original.astype(np.float32))  # untouched original frame
+    assert "Sample stage: Sx=-431.8965" in window.detector_position_label.text()
+    window.close()

@@ -40,6 +40,8 @@ PATH_KEYS = (
 )
 NDATTR_PREFIX = "entry/instrument/NDAttributes"
 MOTOR_KEYS = (
+    "Sx",
+    "Sy",
     "SD_X",
     "SD_Y",
     "SPDS",
@@ -147,6 +149,7 @@ def load_hdf5_image(path: str | Path, dataset_path: str = DEFAULT_DATASET_PATH) 
     with h5py.File(resolved, "r") as handle:
         image = handle[dataset_path][()].astype(np.float32)
         detector_name = None
+        pixel_um: tuple[float, float] | None = None  # (x, y) from the pyFAI detector definition
         for candidate in ALL_DETECTORS.keys():
             try:
                 detector = detector_factory(candidate)
@@ -154,6 +157,8 @@ def load_hdf5_image(path: str | Path, dataset_path: str = DEFAULT_DATASET_PATH) 
                 continue
             if getattr(detector, "max_shape", None) == tuple(image.shape):
                 detector_name = type(detector).__name__
+                if getattr(detector, "pixel1", None) and getattr(detector, "pixel2", None):
+                    pixel_um = (float(detector.pixel2) * 1e6, float(detector.pixel1) * 1e6)
                 break
         distance_m = typical_distance_m(detector_name)
         metadata = {
@@ -162,8 +167,11 @@ def load_hdf5_image(path: str | Path, dataset_path: str = DEFAULT_DATASET_PATH) 
             "distance_mm": distance_m * 1000.0,
             "distance_source": "typical WAXS distance" if is_waxs_detector(detector_name) else "typical SAXS distance",
             "saxs_point_detector": _read_ndattr(handle, "SPDS"),
-            "pixel_size_um": _read_ndattr(handle, "Sx"),
-            "pixel_size_y_um": _read_ndattr(handle, "Sy"),
+            # Sx/Sy in the NDAttributes are the sample stage, not pixel sizes.
+            "pixel_size_um": pixel_um[0] if pixel_um else None,
+            "pixel_size_y_um": pixel_um[1] if pixel_um else None,
+            "pixel_size_source": f"pyFAI detector {detector_name}" if pixel_um else None,
+            "sample_stage_position_mm": _compact_dict({"Sx": _read_ndattr(handle, "Sx"), "Sy": _read_ndattr(handle, "Sy")}),
             "title": _read_ndattr(handle, "TIFFImageDescription"),
             "detector_name": detector_name,
             "saxs_detector_position": _compact_dict(
