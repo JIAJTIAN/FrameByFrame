@@ -176,7 +176,45 @@ def test_raw_file_lists_show_names_but_retain_complete_paths(tmp_path, monkeypat
     first = window.pil_files_edit.model().index(0, 0)
     assert first.data() == "frame_00000.h5"
     assert first.data(QtCore.Qt.ToolTipRole) == paths[0]
+    assert first.data(dashboard.FILE_TIME_ROLE) == ""
     assert window._files_from_edit(window.pil_files_edit) == paths
+    window.close()
+
+
+def test_raw_file_lists_show_when_each_file_was_written(tmp_path, monkeypatch) -> None:
+    import os
+    from datetime import datetime
+
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    app = _app()
+    window = dashboard.DashboardWindow()
+    folder = tmp_path / "sample" / "Eig1M"
+    folder.mkdir(parents=True)
+    written = [datetime(2026, 4, 15, 1, 18, 55), datetime(2026, 4, 15, 1, 19, 5), datetime(2026, 4, 15, 2, 4, 5)]
+    paths = []
+    for index, moment in enumerate(written):
+        path = folder / f"S_{index:04d}.h5"
+        path.write_bytes(b"")
+        os.utime(path, (moment.timestamp(), moment.timestamp()))
+        paths.append(str(path))
+
+    window._set_files_edit(window.eig_files_edit, paths)
+    app.processEvents()
+    model = window.eig_files_edit.model()
+    rows = [model.index(row, 0) for row in range(3)]
+
+    assert [row.data() for row in rows] == ["S_0000.h5", "S_0001.h5", "S_0002.h5"]
+    assert [row.data(dashboard.FILE_TIME_ROLE) for row in rows] == [
+        "2026-04-15 01:18:55",
+        "2026-04-15 01:19:05",
+        "2026-04-15 02:04:05",
+    ]
+    assert rows[0].data(QtCore.Qt.ToolTipRole) == f"{paths[0]}\nWritten 2026-04-15 01:18:55"
+    assert rows[1].data(QtCore.Qt.ToolTipRole).endswith("10 s after the file above")
+    assert rows[2].data(QtCore.Qt.ToolTipRole).endswith("45 min after the file above")
+    assert window._files_from_edit(window.eig_files_edit) == paths
+    window.eig_files_edit.grab()  # paints through the delegate
     window.close()
 
 

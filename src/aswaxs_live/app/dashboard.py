@@ -255,28 +255,134 @@ def _short_display_path(path: object, parts: int = 2) -> str:
     return "/".join(values[-parts:]) if values else ""
 
 
+FILE_TIME_ROLE = int(QtCore.Qt.ItemDataRole.UserRole) + 1
+FILE_TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
+
+
+def _file_written_time(path: str) -> float | None:
+    """When the detector finished writing the file (its modification time).
+
+    The file system's creation time is not used: copying a raw folder to another
+    disk resets it to the copy time, while the modification time is kept and
+    matches the EPICS frame timestamp stored in the file. Only the directory entry
+    is read; the HDF5 file itself is never opened.
+    """
+    try:
+        return os.stat(path).st_mtime
+    except (OSError, ValueError):
+        return None
+
+
+def _format_gap(seconds: float) -> str:
+    seconds = abs(seconds)
+    if seconds < 90:
+        return f"{seconds:.0f} s"
+    if seconds < 90 * 60:
+        return f"{seconds / 60:.0f} min"
+    return f"{seconds / 3600:.1f} h"
+
+
 class Hdf5FileListModel(QtCore.QAbstractListModel):
     def __init__(self, parent: QtCore.QObject | None = None) -> None:
         super().__init__(parent)
         self.paths: list[str] = []
+        # Times are looked up when a row is first shown, so a long list on a
+        # network drive costs nothing until it is scrolled.
+        self._times: dict[int, float | None] = {}
 
     def rowCount(self, parent: QtCore.QModelIndex = QtCore.QModelIndex()) -> int:  # noqa: N802
         return 0 if parent.isValid() else len(self.paths)
 
+    def file_time(self, row: int) -> float | None:
+        if not 0 <= row < len(self.paths):
+            return None
+        if row not in self._times:
+            self._times[row] = _file_written_time(self.paths[row])
+        return self._times[row]
+
+    def file_time_text(self, row: int) -> str:
+        value = self.file_time(row)
+        return "" if value is None else datetime.fromtimestamp(value).strftime(FILE_TIME_FORMAT)
+
+    def _tooltip(self, row: int) -> str:
+        lines = [self.paths[row]]
+        written = self.file_time_text(row)
+        if written:
+            lines.append(f"Written {written}")
+            current = self.file_time(row)
+            previous = self.file_time(row - 1) if row > 0 else None
+            if current is not None and previous is not None:
+                gap = current - previous
+                word = "after" if gap >= 0 else "before"
+                lines.append(f"{_format_gap(gap)} {word} the file above")
+        return "\n".join(lines)
+
     def data(self, index: QtCore.QModelIndex, role: int = QtCore.Qt.ItemDataRole.DisplayRole) -> object:
         if not index.isValid() or not 0 <= index.row() < len(self.paths):
             return None
-        path = self.paths[index.row()]
+        row = index.row()
+        path = self.paths[row]
         if role == QtCore.Qt.ItemDataRole.DisplayRole:
             return _file_basename(path)
-        if role in {QtCore.Qt.ItemDataRole.ToolTipRole, QtCore.Qt.ItemDataRole.UserRole}:
+        if role == QtCore.Qt.ItemDataRole.UserRole:
             return path
+        if role == QtCore.Qt.ItemDataRole.ToolTipRole:
+            return self._tooltip(row)
+        if role == FILE_TIME_ROLE:
+            return self.file_time_text(row)
         return None
 
     def set_paths(self, paths: list[str]) -> None:
         self.beginResetModel()
         self.paths = list(paths)
+        self._times = {}
         self.endResetModel()
+
+
+class Hdf5FileTimeDelegate(QtWidgets.QStyledItemDelegate):
+    """Draws the file name on the left and the time it was written on the right."""
+
+    GAP_PX = 12
+    # Styles that keep the normal text colour on a selected row (light selection).
+    _TEXT_ON_SELECTION_STYLES = {"windows11", "windowsvista"}
+
+    def _time_rect(self, option: QtWidgets.QStyleOptionViewItem, text: str) -> QtCore.QRect:
+        width = option.fontMetrics.horizontalAdvance(text) + 6
+        rect = QtCore.QRect(option.rect)
+        rect.setLeft(max(rect.left(), rect.right() - width))
+        return rect
+
+    def paint(self, painter: QtGui.QPainter, option: QtWidgets.QStyleOptionViewItem, index: QtCore.QModelIndex) -> None:
+        text = str(index.data(FILE_TIME_ROLE) or "")
+        if not text:
+            super().paint(painter, option, index)
+            return
+        item = QtWidgets.QStyleOptionViewItem(option)
+        self.initStyleOption(item, index)
+        time_rect = self._time_rect(item, text)
+        # The style draws the row and the name, elided so it stops short of the time.
+        name_width = max(0, time_rect.left() - self.GAP_PX - item.rect.left() - 8)
+        item.text = item.fontMetrics.elidedText(item.text, QtCore.Qt.TextElideMode.ElideMiddle, name_width)
+        style = item.widget.style() if item.widget is not None else QtWidgets.QApplication.style()
+        style.drawControl(QtWidgets.QStyle.ControlElement.CE_ItemViewItem, item, painter, item.widget)
+        # Same colour group and role the style uses for the name.
+        if not item.state & QtWidgets.QStyle.StateFlag.State_Enabled:
+            group = QtGui.QPalette.ColorGroup.Disabled
+        elif not item.state & QtWidgets.QStyle.StateFlag.State_Active:
+            group = QtGui.QPalette.ColorGroup.Inactive
+        else:
+            group = QtGui.QPalette.ColorGroup.Normal
+        selected = bool(item.state & QtWidgets.QStyle.StateFlag.State_Selected)
+        light_selection = style.name().lower() in self._TEXT_ON_SELECTION_STYLES
+        role = QtGui.QPalette.ColorRole.HighlightedText if selected and not light_selection else QtGui.QPalette.ColorRole.Text
+        color = QtGui.QColor(item.palette.color(group, role))
+        if not selected:
+            color.setAlphaF(0.6)
+        painter.save()
+        painter.setFont(item.font)
+        painter.setPen(color)
+        painter.drawText(time_rect, int(QtCore.Qt.AlignmentFlag.AlignRight | QtCore.Qt.AlignmentFlag.AlignVCenter), text)
+        painter.restore()
 
 
 class Hdf5FileListView(QtWidgets.QListView):
@@ -286,6 +392,7 @@ class Hdf5FileListView(QtWidgets.QListView):
         super().__init__(parent)
         self.file_model = Hdf5FileListModel(self)
         self.setModel(self.file_model)
+        self.setItemDelegate(Hdf5FileTimeDelegate(self))
         self.setAlternatingRowColors(True)
         self.setUniformItemSizes(True)
         self.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -1544,7 +1651,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         type_layout.addWidget(type_panel, 1)
 
         self.pil_files_edit = Hdf5FileListView()
-        self.pil_files_edit.setToolTip("File names are shown here; complete paths are retained internally from the main raw folder selection.")
+        self.pil_files_edit.setToolTip("File names, with the time each file was written (hover a file for the gap to the one above). Complete paths are kept from the raw folder selection.")
         self.pil_files_edit.setMinimumHeight(180)
         pil_file_buttons = QtWidgets.QHBoxLayout()
         pil_choose = QtWidgets.QPushButton("Choose Pil300K HDF5")
@@ -1556,7 +1663,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         pil_file_buttons.addStretch(1)
 
         self.eig_files_edit = Hdf5FileListView()
-        self.eig_files_edit.setToolTip("File names are shown here; complete paths are retained internally from the main raw folder selection.")
+        self.eig_files_edit.setToolTip("File names, with the time each file was written (hover a file for the gap to the one above). Complete paths are kept from the raw folder selection.")
         self.eig_files_edit.setMinimumHeight(180)
         eig_file_buttons = QtWidgets.QHBoxLayout()
         eig_choose = QtWidgets.QPushButton("Choose Eig1M HDF5")
