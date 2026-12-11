@@ -61,6 +61,29 @@ def _detector_matches(hdf5_path: Path, detector: str) -> bool:
     return detector.lower() in hdf5_path.name.lower()
 
 
+KNOWN_DETECTOR_NAMES = ("Pil300K", "Eig1M")
+
+
+def _names_other_detector(hdf5_path: Path, own_names: tuple[str, ...]) -> bool:
+    """True when the file or its folder is named after another detector than this one.
+
+    With a single detector nothing else is listening, so a resource document is
+    accepted unless it plainly belongs to the other beamline detector
+    (``.../Pil300K/X_S_0001.h5`` while only Eig1M is reduced).
+    """
+    own = {name.lower() for name in own_names if name}
+    others = [name.lower() for name in KNOWN_DETECTOR_NAMES if name.lower() not in own]
+    parts = [hdf5_path.name.lower(), hdf5_path.parent.name.lower()]
+    return any(other in part for other in others for part in parts) and not any(
+        name in part for name in own for part in parts
+    )
+
+
+def _shares_endpoint(endpoint_for: dict[object, str]) -> bool:
+    """True only when two or more detectors listen on the same ZMQ endpoint."""
+    return len(endpoint_for) > 1 and len(set(endpoint_for.values())) == 1
+
+
 def translate_server_path(path_str: str, remote_prefix: str, local_prefix: str) -> Path:
     """Turn the server path of a raw file into the path this PC opens.
 
@@ -212,11 +235,16 @@ class ZmqReceiver(QtCore.QObject):
                                 hdf5_path = self._apply_path_prefix(str(hdf5_path))
                                 # When both detectors share one ZMQ endpoint, filter by filename
                                 # so each resource doc is claimed by at most one detector.
-                                # When on separate endpoints, trust the endpoint and skip filtering.
-                                all_endpoint_urls = list(endpoint_for.values())
-                                same_endpoint = len(set(all_endpoint_urls)) == 1
+                                # When on separate endpoints, or with a single detector,
+                                # trust the endpoint and skip filtering (beamline file names
+                                # such as X_S_0140_0001.h5 do not contain the detector name).
+                                same_endpoint = _shares_endpoint(endpoint_for)
                                 match_name = self.bluesky_names.get(detector, detector)
                                 if same_endpoint and not _detector_matches(hdf5_path, match_name):
+                                    continue
+                                if len(endpoint_for) == 1 and _names_other_detector(
+                                    hdf5_path, (detector, match_name)
+                                ):
                                     continue
                                 counts[detector] += 1
                                 self.image_received.emit(detector, str(hdf5_path), doc_body)

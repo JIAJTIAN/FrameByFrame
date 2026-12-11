@@ -29,6 +29,8 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
         self.store = OnlineCurveStore()
+        # Detectors of the current mode; SAXS + WAXS until set_detectors() says otherwise.
+        self._detectors: tuple[str, ...] = tuple(DETECTOR_COLUMNS)
         self._pending_row: int | None = None
         self._rows: dict[str, int] = {}
         self._failed: dict[tuple[str, str], tuple[str, str]] = {}
@@ -138,10 +140,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         page = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(page)
         layout.setContentsMargins(6, 6, 6, 6)
-        self.image_views: dict[str, list[tuple[Figure, FigureCanvas, object]]] = {
-            "Pil300K": [],
-            "Eig1M": [],
-        }
+        self.image_views: dict[str, list[tuple[Figure, FigureCanvas, object]]] = {}
         layout.addWidget(self._detector_compare_page(), 1)
         return page
 
@@ -149,18 +148,49 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         page = QtWidgets.QWidget()
         layout = QtWidgets.QVBoxLayout(page)
         layout.setContentsMargins(0, 0, 0, 0)
-        figure = Figure(figsize=(11, 5.5), dpi=100, facecolor="white")
-        canvas = FigureCanvas(figure)
-        axes = figure.subplots(1, 2)
-        for detector, title, axis in zip(
-            ("Pil300K", "Eig1M"), ("Pil300K / SAXS", "Eig1M / WAXS"), axes
-        ):
-            axis.set_title(title)
-            axis.set_axis_off()
-            self.image_views[detector].append((figure, canvas, axis))
-        layout.addWidget(NavigationToolbar(canvas, self))
-        layout.addWidget(canvas, 1)
+        self.image_figure = Figure(figsize=(11, 5.5), dpi=100, facecolor="white")
+        self.image_canvas = FigureCanvas(self.image_figure)
+        self._build_image_axes()
+        layout.addWidget(NavigationToolbar(self.image_canvas, self))
+        layout.addWidget(self.image_canvas, 1)
         return page
+
+    def _build_image_axes(self) -> None:
+        """One image panel per detector of the current mode."""
+        self.image_figure.clear()
+        self._image_artists.clear()
+        self.image_views = {detector: [] for detector in DETECTOR_COLUMNS}
+        axes = np.atleast_1d(self.image_figure.subplots(1, len(self._detectors)))
+        for detector, axis in zip(self._detectors, axes):
+            axis.set_title(f"{detector} / {DETECTOR_LABELS[detector]}")
+            axis.set_axis_off()
+            self.image_views[detector].append((self.image_figure, self.image_canvas, axis))
+        self.image_canvas.draw_idle()
+
+    @property
+    def detectors(self) -> tuple[str, ...]:
+        return self._detectors
+
+    def set_detectors(self, detectors: tuple[str, ...]) -> None:
+        """Show only *detectors* (SAXS + WAXS, or a single detector); clears the session's curves."""
+        detectors = tuple(detector for detector in DETECTOR_COLUMNS if detector in detectors)
+        if not detectors:
+            raise ValueError("At least one of Pil300K / Eig1M is needed.")
+        if detectors == self._detectors:
+            return
+        self._detectors = detectors
+        self.store.clear()
+        self._failed.clear()
+        self._pending_row = None
+        self._pending_images.clear()
+        for detector, column in DETECTOR_COLUMNS.items():
+            self.curve_table.setColumnHidden(column, detector not in detectors)
+            self.qc_buttons[detector].setVisible(detector in detectors)
+        names = " and ".join(DETECTOR_LABELS[detector] for detector in detectors)
+        self.plot_button.setToolTip(f"Plot the {names} curves of the selected rows.")
+        self._build_image_axes()
+        self._rebuild_table()
+        self.selection_status.setText("Waiting for reduced curves.")
 
     @Slot(str)
     def clear_detector(self, detector: str) -> None:
@@ -195,7 +225,8 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             file_item = QtWidgets.QTableWidgetItem(name)
             file_item.setToolTip(name)
             self.curve_table.setItem(row, 0, file_item)
-            for detector, column in DETECTOR_COLUMNS.items():
+            for detector in self._detectors:
+                column = DETECTOR_COLUMNS[detector]
                 waiting = QtWidgets.QTableWidgetItem("waiting")
                 waiting.setForeground(QtGui.QBrush(QtGui.QColor("#8a94a3")))
                 waiting.setToolTip(f"{DETECTOR_LABELS[detector]} file not reduced yet")
@@ -232,7 +263,8 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.curve_table.scrollToItem(self.curve_table.item(row, 0))
         # Live view: plot a SAXS/WAXS pair only once both files of the same
         # exposure are reduced; until then the previous pair stays on screen.
-        if any(self._row_curve_index(row, detector) is None for detector in DETECTOR_COLUMNS):
+        # With a single detector each curve is plotted as soon as it arrives.
+        if any(self._row_curve_index(row, detector) is None for detector in self._detectors):
             self.selection_status.setText(
                 f"{len(self.store.records)} reduced curve(s). Waiting for the other detector's "
                 f"{PureWindowsPath(record.source_path).name}."
@@ -244,7 +276,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
     @Slot(str, str, str)
     def mark_failed(self, detector: str, path: str, reason: str) -> None:
         """Show a raw file the engine could not reduce as 'failed' in its detector column."""
-        if detector not in DETECTOR_COLUMNS or not path:
+        if detector not in self._detectors or not path:
             return
         self._failed[(pair_key(path), detector)] = (path, reason)
         self._set_failed_cell(detector, path, reason)
@@ -295,8 +327,9 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
     def selected_rows(self) -> list[int]:
         return sorted({index.row() for index in self.curve_table.selectionModel().selectedIndexes()})
 
-    def selected_indices(self, detectors: tuple[str, ...] = ("Pil300K", "Eig1M")) -> list[int]:
-        """Store indices of the reduced curves of *detectors* in the selected rows."""
+    def selected_indices(self, detectors: tuple[str, ...] | None = None) -> list[int]:
+        """Store indices of the reduced curves of *detectors* (default: this mode's) in the selected rows."""
+        detectors = self._detectors if detectors is None else detectors
         indices = [self._row_curve_index(row, detector) for row in self.selected_rows() for detector in detectors]
         return sorted(index for index in indices if index is not None)
 

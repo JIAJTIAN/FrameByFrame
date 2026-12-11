@@ -11,12 +11,14 @@ from aswaxs_live.app.theme import apply_tool_theme, fit_window_to_available_scre
 
 from aswaxs_live.paths import legacy_settings_file, settings_file
 
-from .config import OnlineConfig
+from .config import DETECTOR_LABELS, MODE_SAXS_WAXS, MODE_SINGLE, OnlineConfig
 from .engine import OnlineReductionEngine, ensure_v6_importable
 from .workspace import OnlineAnalysisWorkspace
 from .zmq_receiver import ZmqReceiver, translate_server_path
 
 
+MODE_CHOICES = ((MODE_SAXS_WAXS, "SAXS + WAXS"), (MODE_SINGLE, "Single detector"))
+SINGLE_DETECTOR_CHOICES = (("Pil300K", "SAXS (Pil300K)"), ("Eig1M", "WAXS (Eig1M)"))
 SETTINGS_NAME = "online_reducer_settings.json"
 # Per-user, so it works from a pip install (site-packages is not a settings folder).
 SETTINGS_PATH = settings_file(SETTINGS_NAME)
@@ -59,6 +61,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.receiver = None
         self.engine_thread = None
         self.engine = None
+        self._running = False
         # Per-detector: epoch seconds of last successfully received message.
         self._last_received: dict[str, float] = {}
         # Per-detector: total messages received this session.
@@ -68,6 +71,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_ui()
         self._build_menus()
         self._load_config_into_ui()
+        self._show_detectors(self.config.detector_keys())
         self._set_running(False)
         apply_tool_theme(self)
         self.start_button.setObjectName("PrimaryActionButton")
@@ -111,14 +115,82 @@ class MainWindow(QtWidgets.QMainWindow):
         run_form.addRow(output_note)
         form_root.addWidget(self.run_group)
 
-        zmq_group = QtWidgets.QGroupBox("ZMQ source (Bluesky RunEngine SUB)")
-        zmq_form = QtWidgets.QFormLayout(zmq_group)
+        mode_group = QtWidgets.QGroupBox("Detector mode")
+        mode_form = QtWidgets.QFormLayout(mode_group)
+        self.detector_mode = QtWidgets.QComboBox()
+        for value, text in MODE_CHOICES:
+            self.detector_mode.addItem(text, value)
+        self.detector_mode.setToolTip(
+            "SAXS + WAXS: listen to both detectors and plot each exposure's SAXS/WAXS pair.\n"
+            "Single detector: listen to one detector only; each curve is plotted as soon as it is reduced.\n"
+            "Each mode keeps its own endpoint, calibration and monitor settings."
+        )
+        mode_form.addRow("Mode", self.detector_mode)
+        self.mode_note = QtWidgets.QLabel()
+        self.mode_note.setWordWrap(True)
+        self.mode_note.setStyleSheet("color: #536273;")
+        mode_form.addRow(self.mode_note)
+        form_root.addWidget(mode_group)
+
+        # SAXS + WAXS settings
+        self.pair_group = QtWidgets.QGroupBox("SAXS + WAXS detectors")
+        pair_layout = QtWidgets.QVBoxLayout(self.pair_group)
+        saxs_box = QtWidgets.QGroupBox("SAXS (Pil300K)")
+        saxs_form = QtWidgets.QFormLayout(saxs_box)
+        waxs_box = QtWidgets.QGroupBox("WAXS (Eig1M)")
+        waxs_form = QtWidgets.QFormLayout(waxs_box)
+        pair_layout.addWidget(saxs_box)
+        pair_layout.addWidget(waxs_box)
         self.saxs_endpoint = QtWidgets.QLineEdit()
         self.waxs_endpoint = QtWidgets.QLineEdit()
         self.saxs_det_name = QtWidgets.QLineEdit()
         self.saxs_det_name.setPlaceholderText("Pil300K")
         self.waxs_det_name = QtWidgets.QLineEdit()
         self.waxs_det_name.setPlaceholderText("Eig1M")
+        saxs_form.addRow("ZMQ endpoint", self.saxs_endpoint)
+        saxs_form.addRow("Bluesky detector name", self.saxs_det_name)
+        self.pil_poni = self._path_row(saxs_form, "PONI")
+        self.pil_mask = self._path_row(saxs_form, "Mask")
+        self.pil_monitor = QtWidgets.QLineEdit()
+        saxs_form.addRow("Monitor", self.pil_monitor)
+        waxs_form.addRow("ZMQ endpoint", self.waxs_endpoint)
+        waxs_form.addRow("Bluesky detector name", self.waxs_det_name)
+        self.eig_poni = self._path_row(waxs_form, "PONI")
+        self.eig_mask = self._path_row(waxs_form, "Mask")
+        self.eig_monitor = QtWidgets.QLineEdit()
+        waxs_form.addRow("Monitor", self.eig_monitor)
+        form_root.addWidget(self.pair_group)
+
+        # Single-detector settings (kept separately from the SAXS + WAXS ones)
+        self.single_group = QtWidgets.QGroupBox("Single detector")
+        single_form = QtWidgets.QFormLayout(self.single_group)
+        self.single_detector = QtWidgets.QComboBox()
+        for value, text in SINGLE_DETECTOR_CHOICES:
+            self.single_detector.addItem(text, value)
+        self.single_detector.setToolTip("Which detector this run uses; it decides the SAXS/WAXS label and table column.")
+        self.single_endpoint = QtWidgets.QLineEdit()
+        self.single_det_name = QtWidgets.QLineEdit()
+        self.single_det_name.setToolTip(
+            "Detector name in the Bluesky event field <name>_hdf1_full_file_name."
+        )
+        single_form.addRow("Detector", self.single_detector)
+        single_form.addRow("ZMQ endpoint", self.single_endpoint)
+        single_form.addRow("Bluesky detector name", self.single_det_name)
+        self.single_poni = self._path_row(single_form, "PONI")
+        self.single_mask = self._path_row(single_form, "Mask")
+        self.single_monitor = QtWidgets.QLineEdit()
+        single_form.addRow("Monitor", self.single_monitor)
+        single_note = QtWidgets.QLabel(
+            "These settings are kept apart from the SAXS + WAXS ones. Empty fields are filled "
+            "from that detector's SAXS + WAXS settings when you pick it."
+        )
+        single_note.setWordWrap(True)
+        single_note.setStyleSheet("color: #536273;")
+        single_form.addRow(single_note)
+        form_root.addWidget(self.single_group)
+
+        zmq_group = QtWidgets.QGroupBox("Raw-file location (Bluesky RunEngine SUB)")
+        zmq_form = QtWidgets.QFormLayout(zmq_group)
         self.remote_path_prefix = QtWidgets.QLineEdit()
         self.remote_path_prefix.setPlaceholderText("/home/chem_epics/chemmat-c51/data")
         self.remote_path_prefix.setToolTip(
@@ -151,10 +223,6 @@ class MainWindow(QtWidgets.QMainWindow):
             "Print every raw ZMQ frame to the Messages log before parsing. "
             "Useful for diagnosing beamline path or format issues."
         )
-        zmq_form.addRow("SAXS endpoint", self.saxs_endpoint)
-        zmq_form.addRow("WAXS endpoint", self.waxs_endpoint)
-        zmq_form.addRow("SAXS detector name", self.saxs_det_name)
-        zmq_form.addRow("WAXS detector name", self.waxs_det_name)
         zmq_form.addRow(self.path_help)
         zmq_form.addRow("Server data folder", self.remote_path_prefix)
         zmq_form.addRow("Same folder on this PC", self.local_path_prefix)
@@ -162,16 +230,9 @@ class MainWindow(QtWidgets.QMainWindow):
         zmq_form.addRow("", self.zmq_debug)
         form_root.addWidget(zmq_group)
 
-        cal_group = QtWidgets.QGroupBox("Detector calibration")
-        cal_form = QtWidgets.QFormLayout(cal_group)
-        self.pil_poni = self._path_row(cal_form, "Pil300K PONI")
-        self.pil_mask = self._path_row(cal_form, "Pil300K mask")
-        self.eig_poni = self._path_row(cal_form, "Eig1M PONI")
-        self.eig_mask = self._path_row(cal_form, "Eig1M mask")
-        self.pil_monitor = QtWidgets.QLineEdit(); self.eig_monitor = QtWidgets.QLineEdit()
-        cal_form.addRow("Pil monitor", self.pil_monitor)
-        cal_form.addRow("Eig monitor", self.eig_monitor)
-        form_root.addWidget(cal_group)
+        self.detector_mode.currentIndexChanged.connect(self._mode_changed)
+        self.single_detector.currentIndexChanged.connect(self._single_detector_changed)
+        self._single_detector_key = "Eig1M"
 
         seq_group = QtWidgets.QGroupBox("Sequence and 1-D integration")
         seq_form = QtWidgets.QFormLayout(seq_group)
@@ -313,6 +374,18 @@ class MainWindow(QtWidgets.QMainWindow):
                    (self.pil_poni,c.pil300k_poni),(self.pil_mask,c.pil300k_mask),(self.eig_poni,c.eig1m_poni),(self.eig_mask,c.eig1m_mask),
                    (self.pil_monitor,c.pil300k_monitor_key),(self.eig_monitor,c.eig1m_monitor_key),(self.dataset,c.dataset_path)]
         for widget, value in mapping: widget.setText(str(value))
+        for widget, value in [(self.single_endpoint, c.single_endpoint), (self.single_det_name, c.single_detector_name),
+                              (self.single_poni, c.single_poni), (self.single_mask, c.single_mask),
+                              (self.single_monitor, c.single_monitor_key)]:
+            widget.setText(str(value))
+        self._single_detector_key = c.single_detector if c.single_detector in DETECTOR_LABELS else "Eig1M"
+        self.single_detector.blockSignals(True)
+        self.single_detector.setCurrentIndex(max(0, self.single_detector.findData(self._single_detector_key)))
+        self.single_detector.blockSignals(False)
+        self.detector_mode.blockSignals(True)
+        self.detector_mode.setCurrentIndex(max(0, self.detector_mode.findData(c.detector_mode)))
+        self.detector_mode.blockSignals(False)
+        self._mode_changed()
         self._update_path_preview()
         self.npt.setValue(c.npt)
         self.ready_timeout.setValue(c.file_ready_timeout_seconds)
@@ -331,12 +404,74 @@ class MainWindow(QtWidgets.QMainWindow):
             pil300k_poni=self.pil_poni.text().strip(), pil300k_mask=self.pil_mask.text().strip(),
             eig1m_poni=self.eig_poni.text().strip(), eig1m_mask=self.eig_mask.text().strip(),
             dataset_path=self.dataset.text().strip(), pil300k_monitor_key=self.pil_monitor.text().strip(), eig1m_monitor_key=self.eig_monitor.text().strip(),
-            npt=self.npt.value(), file_ready_timeout_seconds=self.ready_timeout.value())
+            npt=self.npt.value(), file_ready_timeout_seconds=self.ready_timeout.value(),
+            detector_mode=str(self.detector_mode.currentData()),
+            single_detector=str(self.single_detector.currentData()),
+            single_endpoint=self.single_endpoint.text().strip(),
+            single_detector_name=self.single_det_name.text().strip() or str(self.single_detector.currentData()),
+            single_poni=self.single_poni.text().strip(), single_mask=self.single_mask.text().strip(),
+            single_monitor_key=self.single_monitor.text().strip())
 
     def _validate(self, c: OnlineConfig) -> None:
-        if not c.sample_name: raise ValueError("Sample / task name is required")
-        for label, value in [("Pil300K PONI",c.pil300k_poni),("Pil300K mask",c.pil300k_mask),("Eig1M PONI",c.eig1m_poni),("Eig1M mask",c.eig1m_mask)]:
-            if not Path(value).is_file(): raise ValueError(f"{label} file does not exist: {value}")
+        c.validate()
+
+    def _pair_fields(self, detector: str) -> dict[QtWidgets.QLineEdit, str]:
+        """Single-detector field -> the same setting of *detector* in SAXS + WAXS mode."""
+        if detector == "Pil300K":
+            values = (self.saxs_endpoint.text(), self.saxs_det_name.text() or "Pil300K",
+                      self.pil_poni.text(), self.pil_mask.text(), self.pil_monitor.text())
+        else:
+            values = (self.waxs_endpoint.text(), self.waxs_det_name.text() or "Eig1M",
+                      self.eig_poni.text(), self.eig_mask.text(), self.eig_monitor.text())
+        fields = (self.single_endpoint, self.single_det_name, self.single_poni, self.single_mask, self.single_monitor)
+        return dict(zip(fields, (value.strip() for value in values)))
+
+    def _fill_single_from_pair(self, previous: str | None) -> None:
+        """Fill single-detector fields that are empty, or still copies of the previous detector's values."""
+        old = self._pair_fields(previous) if previous else {}
+        for field, value in self._pair_fields(str(self.single_detector.currentData())).items():
+            text = field.text().strip()
+            if not text or (previous and text == old.get(field)):
+                field.setText(value)
+
+    def _mode_changed(self, *_args) -> None:
+        single = self.detector_mode.currentData() == MODE_SINGLE
+        self.pair_group.setVisible(not single)
+        self.single_group.setVisible(single)
+        if single:
+            self._fill_single_from_pair(None)
+            self.mode_note.setText(
+                "One detector: only its endpoint is listened to, only its PONI and mask are needed, "
+                "and each curve is plotted as soon as it is reduced."
+            )
+        else:
+            self.mode_note.setText(
+                "Both detectors: each exposure's SAXS and WAXS curves are plotted together once both are reduced."
+            )
+        self._preview_detectors()
+
+    def _single_detector_changed(self, *_args) -> None:
+        self._fill_single_from_pair(self._single_detector_key)
+        self._single_detector_key = str(self.single_detector.currentData())
+        self._preview_detectors()
+
+    def _ui_detector_keys(self) -> tuple[str, ...]:
+        if self.detector_mode.currentData() == MODE_SINGLE:
+            return (str(self.single_detector.currentData()),)
+        return ("Pil300K", "Eig1M")
+
+    def _preview_detectors(self) -> None:
+        """While stopped and empty, show the chosen mode's columns at once (a run switches them at Start)."""
+        workspace = getattr(self, "analysis_workspace", None)
+        if workspace is None or self._running or workspace.store.records:
+            return
+        self._show_detectors(self._ui_detector_keys())
+
+    def _show_detectors(self, detectors: tuple[str, ...]) -> None:
+        """Status strip and workspace show only the detectors of the mode being run."""
+        for detector, label in self.progress_labels.items():
+            label.setVisible(detector in detectors)
+        self.analysis_workspace.set_detectors(detectors)
 
     def start(self) -> None:
         try:
@@ -345,7 +480,11 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "Cannot start", str(exc)); return
         self.setup_action.setChecked(False)
-        self._append_log("Starting online 1-D reduction engine...")
+        self._show_detectors(self.config.detector_keys())
+        mode = "SAXS + WAXS" if self.config.detector_mode == MODE_SAXS_WAXS else (
+            f"single detector, {DETECTOR_LABELS[self.config.single_detector]} ({self.config.single_detector})"
+        )
+        self._append_log(f"Starting online 1-D reduction engine ({mode})...")
         self.engine_thread = QtCore.QThread(self); self.engine = OnlineReductionEngine(self.config)
         self.engine.moveToThread(self.engine_thread); self.engine_thread.started.connect(self.engine.initialize)
         self.engine.log.connect(self._append_log); self.engine.error.connect(self._on_error); self.engine.progress.connect(self._on_progress)
@@ -361,11 +500,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.engine_thread.start(); self._set_running(True)
 
     def _start_receiver(self) -> None:
-        endpoints = {"Pil300K": self.config.saxs_endpoint, "Eig1M": self.config.waxs_endpoint}
-        bluesky_names = {
-            "Pil300K": self.config.saxs_detector_name,
-            "Eig1M": self.config.waxs_detector_name,
-        }
+        setups = self.config.detectors()
+        endpoints = {setup.key: setup.endpoint for setup in setups}
+        bluesky_names = {setup.key: setup.bluesky_name for setup in setups}
         self._endpoints = dict(endpoints)
         self._last_received.clear()
         self._message_counts.clear()
@@ -386,6 +523,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self.receiver.status.connect(self._append_log)
         self.receiver.error.connect(self._on_error)
         self.receiver.stopped.connect(self.receiver_thread.quit); self.receiver_thread.start()
+        for detector, label in self.progress_labels.items():
+            label.setVisible(detector in endpoints)
         for detector, endpoint in endpoints.items():
             label = self.progress_labels.get(detector)
             if label is not None:
@@ -410,6 +549,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._set_running(False)
 
     def _set_running(self, running: bool) -> None:
+        self._running = running
         self.start_button.setEnabled(not running); self.stop_button.setEnabled(running); self.config_panel.setEnabled(not running)
         self.start_action.setEnabled(not running)
         self.setup_action.setToolTip(
@@ -449,6 +589,8 @@ class MainWindow(QtWidgets.QMainWindow):
     def _refresh_status_labels(self) -> None:
         now = time.monotonic()
         for detector, label in self.progress_labels.items():
+            if detector not in self._endpoints:
+                continue
             display_name = "SAXS" if detector == "Pil300K" else "WAXS"
             count = self._message_counts.get(detector, 0)
             last = self._last_received.get(detector)

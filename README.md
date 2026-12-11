@@ -154,6 +154,8 @@ Launches the pyFAI calibration workflow directly from the GUI. Load a calibrant 
 
 A live reduction window that receives detector frames over ZMQ as the beamline acquires data, performs azimuthal integration immediately on each incoming frame, and displays I(q) curves in real time. SAXS, WAXS, and stitched views are available as separate tabs. On plan stop, reduced curves are exported automatically to the canonical Extracted folder.
 
+Two detector modes, chosen under **File > Acquisition Setup**: **SAXS + WAXS** listens to both detectors and plots each exposure's SAXS/WAXS pair once both are reduced; **Single detector** listens to one detector (SAXS Pil300K or WAXS Eig1M), needs only that detector's endpoint, PONI, mask and monitor, and plots each curve as soon as it is reduced. Each mode keeps its own settings.
+
 ---
 
 ## Downstream Integration

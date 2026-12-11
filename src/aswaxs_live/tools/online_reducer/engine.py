@@ -100,16 +100,7 @@ def online_task_summary(
             "energy_offset_ev": 0.0,
             "sample_energy_offsets_ev": {},
         },
-        "calibration": {
-            "pil300k_poni": config.pil300k_poni,
-            "pil300k_mask": config.pil300k_mask,
-            "pil300k_monitor_key": config.pil300k_monitor_key,
-            "eig1m_poni": config.eig1m_poni,
-            "eig1m_mask": config.eig1m_mask,
-            "eig1m_monitor_key": config.eig1m_monitor_key,
-            "npt": int(config.npt),
-            "unit": ONLINE_UNIT,
-        },
+        "calibration": _calibration_summary(config),
         "timing": {
             "last_run_seconds": max(0.0, (finished_at - started_at).total_seconds()),
             "last_run_finished_at": finished_at.isoformat(),
@@ -117,14 +108,40 @@ def online_task_summary(
         },
         "acquisition": {
             "scan_id": scan_id,
-            "saxs_endpoint": config.saxs_endpoint,
-            "waxs_endpoint": config.waxs_endpoint,
-            "saxs_detector_name": config.saxs_detector_name,
-            "waxs_detector_name": config.waxs_detector_name,
+            "online_detector_mode": config.detector_mode,
+            **_acquisition_summary(config),
             "dataset_path": config.dataset_path,
             "file_ready_timeout_seconds": float(config.file_ready_timeout_seconds),
         },
     }
+
+
+def _calibration_summary(config: OnlineConfig) -> dict[str, object]:
+    """Same keys as the offline record; a detector this mode does not reduce stays empty."""
+    summary: dict[str, object] = {}
+    for key, prefix in (("Pil300K", "pil300k"), ("Eig1M", "eig1m")):
+        try:
+            setup = config.detector_setup(key)
+        except KeyError:
+            setup = None
+        summary[f"{prefix}_poni"] = setup.poni if setup else ""
+        summary[f"{prefix}_mask"] = setup.mask if setup else ""
+        summary[f"{prefix}_monitor_key"] = setup.monitor_key if setup else ""
+    summary["npt"] = int(config.npt)
+    summary["unit"] = ONLINE_UNIT
+    return summary
+
+
+def _acquisition_summary(config: OnlineConfig) -> dict[str, str]:
+    summary = {}
+    for key, prefix in (("Pil300K", "saxs"), ("Eig1M", "waxs")):
+        try:
+            setup = config.detector_setup(key)
+        except KeyError:
+            continue
+        summary[f"{prefix}_endpoint"] = setup.endpoint
+        summary[f"{prefix}_detector_name"] = setup.bluesky_name
+    return summary
 
 
 @dataclass
@@ -190,9 +207,8 @@ class OnlineReductionEngine(QtCore.QObject):
         calibration = self._calibrations.get(detector)
         if calibration is None:
             cfg = self.config
-            poni = cfg.pil300k_poni if detector == "Pil300K" else cfg.eig1m_poni
-            mask = cfg.pil300k_mask if detector == "Pil300K" else cfg.eig1m_mask
-            monitor = cfg.pil300k_monitor_key if detector == "Pil300K" else cfg.eig1m_monitor_key
+            setup = cfg.detector_setup(detector)
+            poni, mask, monitor = setup.poni, setup.mask, setup.monitor_key
             poni_path = str(Path(poni).expanduser().resolve())
             mask_path = Path(mask).expanduser().resolve()
             calibration = _Calibration(
@@ -291,6 +307,7 @@ class OnlineReductionEngine(QtCore.QObject):
         try:
             if plan.writer is None:
                 plan.title = path.parent.parent.name
+                setup = self.config.detector_setup(plan.detector)
                 plan.writer = FrameCurveWriter(
                     _unique_plan_path(path, plan.scan_id),
                     calibration.fingerprint,
@@ -298,8 +315,8 @@ class OnlineReductionEngine(QtCore.QObject):
                         "detector": plan.detector,
                         "scan_id": plan.scan_id,
                         "experiment": plan.title,
-                        "poni_file": self.config.pil300k_poni if plan.detector == "Pil300K" else self.config.eig1m_poni,
-                        "mask_file": self.config.pil300k_mask if plan.detector == "Pil300K" else self.config.eig1m_mask,
+                        "poni_file": setup.poni,
+                        "mask_file": setup.mask,
                         "started_at": plan.started_at.isoformat(),
                     },
                 )
