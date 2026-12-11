@@ -2957,12 +2957,16 @@ class DashboardWindow(QtWidgets.QMainWindow):
     _CALIBRATION_SUFFIXES = {".poni", ".msk", ".edf", ".npy"}
 
     def _calibration_start_dir(self, edit: QtWidgets.QLineEdit) -> str:
-        """Where the PONI / mask dialog opens: this task's data folder first.
+        """Where the PONI / mask dialog opens.
 
-        The sample folder, or the experiment folder above it when the PONI and
-        mask files sit there (they are shared by the samples of a beamtime). Only
-        without a data folder does it fall back to the file already chosen.
+        Once a PONI or mask has been picked in a dialog, the next one opens in
+        that folder. Before that, this task's data folder: the sample folder, or
+        the experiment folder above it when the PONI and mask files sit there
+        (the samples of a beamtime share them). Then the file already in the
+        field, which may be left over from an earlier beamtime.
         """
+        if self._calibration_dir and Path(self._calibration_dir).is_dir():
+            return self._calibration_dir
         root = self._builder_sample_root()
         if root is not None and root.is_dir():
             for folder in (root, root.parent):
@@ -2975,8 +2979,6 @@ class DashboardWindow(QtWidgets.QMainWindow):
         current = edit.text().strip()
         if current and Path(current).expanduser().parent.is_dir():
             return str(Path(current).expanduser().parent)
-        if self._calibration_dir:
-            return self._calibration_dir
         return str(Path.home())
 
     def browse_calibration_file(self, edit: QtWidgets.QLineEdit, title: str, file_filter: str) -> None:

@@ -389,10 +389,11 @@ def test_poni_and_mask_dialogs_open_in_the_data_folder(tmp_path, monkeypatch) ->
     window.raw_folder_edit.setText(str(sample))
     app.processEvents()
     opened: list[str] = []
+    answer = {"path": ""}
 
     def fake_dialog(_parent, _title, start, _filter):
         opened.append(start)
-        return "", ""
+        return answer["path"], ""
 
     monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", fake_dialog)
 
@@ -401,8 +402,20 @@ def test_poni_and_mask_dialogs_open_in_the_data_folder(tmp_path, monkeypatch) ->
     window.browse_calibration_file(window.pil_mask_edit, "Choose Pil300K mask", "Mask files (*.msk)")
     window.raw_folder_edit.clear()
     window.browse_calibration_file(window.pil_poni_edit, "Choose Pil300K PONI", "PONI files (*.poni)")
-
     assert opened == [str(sample), str(experiment), str(old)]
+
+    # Once a PONI or mask is picked, the next dialogs open in that folder.
+    picked = tmp_path / "calibration_1211"
+    picked.mkdir()
+    answer["path"] = str(picked / "WAXS_poni.poni")
+    window.raw_folder_edit.setText(str(sample))
+    window.browse_calibration_file(window.eig_poni_edit, "Choose Eig1M PONI", "PONI files (*.poni)")
+    answer["path"] = ""
+    window.browse_calibration_file(window.eig_mask_edit, "Choose Eig1M mask", "Mask files (*.msk)")
+    window.clear_builder()  # also for the next task
+    window.browse_calibration_file(window.pil_mask_edit, "Choose Pil300K mask", "Mask files (*.msk)")
+
+    assert opened[3:] == [str(experiment), str(picked), str(picked)]
     window.close()
 
 
