@@ -19,6 +19,7 @@ def export_analysis_h5_to_xanos_format(
     analysis_h5_path: str | Path,
     saxs_output_name: str | None = None,
     force_saxs: bool = False,
+    saxs_group_names: dict[int, str] | None = None,
 ) -> list[Path]:
     """Write one XAnoS-compatible final sample curve per energy.
 
@@ -29,6 +30,9 @@ def export_analysis_h5_to_xanos_format(
     ``XAnos format/energy_001_sample_final.dat``
     ``XAnos format/energy_002_sample_final.dat``
     ``XAnos format/xanos_file_list.txt``
+
+    SAXS only: ``saxs_group_names`` maps a 1-based group number to a sample
+    name, which is added to that group's file name and header.
     """
     path = Path(analysis_h5_path).expanduser().resolve()
     if not path.exists():
@@ -114,6 +118,7 @@ def export_analysis_h5_to_xanos_format(
         h5_data_path,
         header_rows,
         use_energy_prefix=use_energy_prefix,
+        group_names=None if use_energy_prefix else saxs_group_names,
     )
 
 
@@ -127,8 +132,10 @@ def _write_xanos_payload(
     h5_data_path: str,
     header_rows: list[dict[str, float | str | None]] | None = None,
     use_energy_prefix: bool = True,
+    group_names: dict[int, str] | None = None,
 ) -> list[Path]:
     output_name = _safe_output_name(output_name)
+    group_names = {int(group): str(name).strip() for group, name in (group_names or {}).items() if str(name).strip()}
     if sigma is None:
         sigma = np.full_like(intensity, np.nan)
     if energy is None:
@@ -159,7 +166,11 @@ def _write_xanos_payload(
         thickness = _header_float(header_info.get("Thickness"), 1.0)
         xrf_bkg = _header_float(header_info.get("xrf_bkg"), 0.0)
         file_row = header_info.get("row_index") or row
-        out_path = output_dir / _xanos_curve_filename(output_name, file_row, intensity.shape[0], use_energy_prefix)
+        group_index = int(header_info.get("group_index") or file_row)
+        group_name = group_names.get(group_index, "")
+        out_path = output_dir / _xanos_curve_filename(
+            output_name, file_row, intensity.shape[0], use_energy_prefix, group_name=group_name
+        )
         write_xanos_curve_file(
             out_path,
             q_row,
@@ -173,6 +184,7 @@ def _write_xanos_payload(
             cf=cf,
             thickness=thickness,
             xrf_bkg=xrf_bkg,
+            metadata_extra={"group_index": group_index, "group_name": group_name} if group_name else None,
         )
         written.append(out_path)
 
@@ -184,9 +196,15 @@ def _write_xanos_payload(
     return written
 
 
-def _xanos_curve_filename(output_name: str, row: int, total_rows: int, use_energy_prefix: bool) -> str:
+def _xanos_curve_filename(
+    output_name: str, row: int, total_rows: int, use_energy_prefix: bool, group_name: str = ""
+) -> str:
     if use_energy_prefix:
         return f"energy_{row:03d}_{output_name}_final.dat"
+    if group_name:
+        # The number stays: it keeps the files in measurement order, and apart when
+        # the same sample was measured in two groups.
+        return f"{output_name}_{row:03d}_{_safe_output_name(group_name)}_final.dat"
     if total_rows <= 1:
         return f"{output_name}_final.dat"
     return f"{output_name}_{row:03d}_final.dat"
@@ -336,7 +354,13 @@ def _stitched_saxs_payload(
         # does not shift the next group's data into its file name.
         index_match = re.search(r"_curve_(\d+)$", str(name))
         header_rows.append(
-            {"CF": 1.0, "Thickness": 1.0, "xrf_bkg": 0.0, "row_index": int(index_match.group(1)) if index_match else None}
+            {
+                "CF": 1.0,
+                "Thickness": 1.0,
+                "xrf_bkg": 0.0,
+                "row_index": int(index_match.group(1)) if index_match else None,
+                "group_index": int(curve.attrs["group_index"]) if "group_index" in curve.attrs else None,
+            }
         )
     if not q_rows:
         return None
@@ -365,6 +389,7 @@ def _detector_reduction_saxs_payload(
     sigma = np.asarray(group["sigma_I"][()], dtype=float) if "sigma_I" in group else np.full_like(intensity, np.nan)
     rows = int(intensity.shape[0]) if intensity.ndim > 1 else 1
     energy = np.asarray(group["energy"][()], dtype=float) if "energy" in group else np.full((rows,), np.nan)
+    groups = np.asarray(group["group_index"][()], dtype=int).reshape(-1) if "group_index" in group else None
     return (
         output_name or _analysis_output_name(analysis_h5),
         q,
@@ -372,7 +397,15 @@ def _detector_reduction_saxs_payload(
         sigma,
         energy,
         "/entry/process_01_reduction/data",
-        [{"CF": 1.0, "Thickness": 1.0, "xrf_bkg": 0.0} for _row in range(rows)],
+        [
+            {
+                "CF": 1.0,
+                "Thickness": 1.0,
+                "xrf_bkg": 0.0,
+                "group_index": int(groups[row]) if groups is not None and row < groups.size else None,
+            }
+            for row in range(rows)
+        ],
     )
 
 

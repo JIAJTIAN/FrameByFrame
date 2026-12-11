@@ -141,3 +141,51 @@ def test_saxs_name_from_settings_saved_before_the_name_field(tmp_path, monkeypat
     assert window.saxs_name_edit.text() == "old_saxs"
     assert window.builder_task().xanos_output_name() == "old_saxs"
     window.close()
+
+
+def test_saxs_only_names_each_group(tmp_path, monkeypatch) -> None:
+    from aswaxs_live.app import dashboard
+    from aswaxs_live.app.qt import QtWidgets
+
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = dashboard.DashboardWindow()
+    window._set_reduction_mode("saxs")
+    window.group_spin.setValue(4)
+    window.saxs_name_edit.setText("AuNP_series")
+    table = window.saxs_group_table
+    assert table.rowCount() == 4
+    assert [table.item(row, 0).text() for row in range(4)] == ["1", "2", "3", "4"]
+    assert window.builder_task().saxs_group_names == []  # nothing named yet
+
+    table.item(1, 1).setText("water")
+    table.item(2, 1).setText("AuNP 10nm")
+    app.processEvents()
+
+    assert table.item(1, 2).text() == "AuNP_series_002_water_final.dat"
+    assert table.item(2, 2).text() == "AuNP_series_003_AuNP_10nm_final.dat"
+    assert table.item(3, 2).text() == "AuNP_series_004_final.dat"
+    task = window.builder_task()
+    assert task.saxs_group_names == ["", "water", "AuNP 10nm", ""]
+    assert task.saxs_group_name_map() == {2: "water", 3: "AuNP 10nm"}
+
+    # Fewer groups hide the extra names but keep them; more groups bring them back.
+    window.group_spin.setValue(2)
+    assert table.rowCount() == 2 and window.builder_task().saxs_group_names == ["", "water"]
+    window.group_spin.setValue(4)
+    assert table.item(2, 1).text() == "AuNP 10nm"
+
+    # Saved with the builder settings, and loaded back with a queued task.
+    window.save_builder_settings()
+    other = dashboard.DashboardWindow()
+    assert other.saxs_group_table.item(2, 1).text() == "AuNP 10nm"
+    other.set_saxs_group_names([])
+    other.populate_builder_from_task(task)
+    assert other.builder_task().saxs_group_names == ["", "water", "AuNP 10nm", ""]
+
+    # ASAXS tasks carry no SAXS group names.
+    window._set_reduction_mode("asaxs")
+    assert window.builder_task().saxs_group_names == []
+    window.close()
+    other.close()

@@ -136,6 +136,7 @@ def task_from_json(payload: dict[str, object]) -> TaskSpec:
     clean.setdefault("eig1m_monitor_key", "WPDS")
     clean.setdefault("last_run_seconds", None)
     clean.setdefault("last_run_finished_at", "")
+    clean["saxs_group_names"] = [str(name) for name in clean.get("saxs_group_names") or []]
     saved_cores = int(clean.get("cores", 0) or 0)
     cpu_count = max(1, os.cpu_count() or 1)
     if saved_cores <= 1 and cpu_count > 1:
@@ -408,11 +409,19 @@ def run_task(
         raise RuntimeError("Stopped by user")
 
     if not task.is_asaxs_mode():
-        if combined_written or _xanos_dat_missing(task):
-            written = export_analysis_h5_to_xanos_format(combined, saxs_output_name=task.xanos_output_name(), force_saxs=True)
+        if combined_written or _xanos_dat_missing(task) or _saxs_dat_names_changed(task):
+            written = export_analysis_h5_to_xanos_format(
+                combined,
+                saxs_output_name=task.xanos_output_name(),
+                force_saxs=True,
+                saxs_group_names=task.saxs_group_name_map(),
+            )
             if not written:
                 raise RuntimeError("No SAXS XAnos files were written.")
+            removed = _remove_stale_saxs_dat(task, written)
             log(f"{task.task_name}: SAXS XAnos files written -> {_xanos_written_dir(written)}")
+            if removed:
+                log(f"{task.task_name}: removed {removed} SAXS file(s) left under old group names")
         else:
             log(f"{task.task_name}: SAXS XAnos files kept")
         progress(1.0, "Complete")
@@ -748,6 +757,43 @@ def _stitched_asaxs_settings(task: TaskSpec) -> StitchedAsaxsSettings:
         asaxs_pairs=tuple(pair.cli_value() for pair in task.asaxs_pairs),
         energy_offset_ev=float(task.energy_offset_ev or 0.0),
     )
+
+
+def _saxs_folder(task: TaskSpec) -> Path:
+    return task.output_path / XANOS_FOLDER_NAME / _xanos_output_folder_name(task.xanos_output_name() or task.task_name)
+
+
+def _saxs_dat_names_changed(task: TaskSpec) -> bool:
+    """SAXS: a group was named, renamed or unnamed since its file was written."""
+    folder = _saxs_folder(task)
+    if not folder.is_dir():
+        return False
+    present = {path.name for path in folder.glob("*_final.dat")}
+    prefix = _xanos_output_folder_name(task.xanos_output_name() or task.task_name)
+    names = task.saxs_group_name_map()
+    for name in present:
+        match = re.fullmatch(re.escape(prefix) + r"_(\d{3})(?:_(.+))?_final\.dat", name)
+        if match is None:
+            continue
+        expected = names.get(int(match.group(1)))
+        written = match.group(2)
+        if (expected and _xanos_output_folder_name(expected) != written) or (not expected and written):
+            return True
+    return False
+
+
+def _remove_stale_saxs_dat(task: TaskSpec, written: list[Path]) -> int:
+    """Delete this SAXS output's group files that were not just written (old names)."""
+    folder = _saxs_folder(task)
+    keep = {path.resolve() for path in written}
+    prefix = _xanos_output_folder_name(task.xanos_output_name() or task.task_name)
+    pattern = re.compile(re.escape(prefix) + r"(_\d{3}(_.+)?)?_final\.dat")
+    removed = 0
+    for path in folder.glob("*_final.dat"):
+        if path.resolve() not in keep and pattern.fullmatch(path.name):
+            path.unlink()
+            removed += 1
+    return removed
 
 
 def _xanos_dat_missing(task: TaskSpec) -> bool:

@@ -176,7 +176,7 @@ def calls(monkeypatch: pytest.MonkeyPatch) -> Calls:
             handle.require_group("entry").create_group("asaxs_outputs").create_group("sampleA")
         _write_dat(task.output_path, "sampleA")
 
-    def fake_export(path, saxs_output_name=None, force_saxs=False):
+    def fake_export(path, saxs_output_name=None, force_saxs=False, saxs_group_names=None):
         record.export += 1
         return [_write_dat(Path(path).parent, saxs_output_name or "sampleA")]
 

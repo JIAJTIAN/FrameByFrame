@@ -41,6 +41,7 @@ from aswaxs_live.tools.linkers.xmodfit import XModFitLinkerError, launch_xmodfit
 from aswaxs_live.app.setup_dialog import ExternalToolsSetupDialog, load_external_tool_paths
 from aswaxs_live.paths import PROJECT_DIR, legacy_settings_file, settings_file
 from aswaxs_live.reduction.stage_markers import AnalysisFileError
+from aswaxs_live.reduction.xanos_export import _safe_output_name, _xanos_curve_filename
 from aswaxs_live.workflows.file_timing import TimingBreak, TimingSummary, file_written_times, find_timing_breaks, format_duration
 from aswaxs_live.workflows.queue import (
     DEFAULT_QUEUE_PATH,
@@ -2312,14 +2313,29 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.saxs_name_edit.setToolTip("Name of the SAXS XAnoS output file.")
         saxs_name_form.addRow("Sample name", self.saxs_name_edit)
         saxs_name_note = QtWidgets.QLabel(
-            "SAXS only: the averaged curve of every measured group is written to one XAnoS file with this "
-            "name. There are no sample/solvent pairs, and no background subtraction or GC scaling."
+            "SAXS only: the averaged curve of every group is written to its own XAnoS file in a folder with "
+            "this name. Name each group's sample below; unnamed groups keep the group number only. There are "
+            "no sample/solvent pairs, and no background subtraction or GC scaling."
         )
         saxs_name_note.setWordWrap(True)
         saxs_name_note.setObjectName("BuilderReview")
         saxs_name_form.addRow(saxs_name_note)
+        self._saxs_group_name_values: list[str] = []
+        self.saxs_group_table = QtWidgets.QTableWidget(0, 3)
+        self.saxs_group_table.setHorizontalHeaderLabels(["Group", "Sample in this group", "Output file"])
+        self.saxs_group_table.verticalHeader().setVisible(False)
+        self.saxs_group_table.horizontalHeader().setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.saxs_group_table.horizontalHeader().setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.saxs_group_table.horizontalHeader().setSectionResizeMode(2, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        self.saxs_group_table.setToolTip(
+            "Type the sample measured in each group. The name is added to that group's file name and header; "
+            "the group number stays, so a sample measured twice keeps two files."
+        )
+        self.saxs_group_table.setMinimumHeight(220)
+        self.saxs_group_table.itemChanged.connect(self._saxs_group_item_changed)
+        saxs_name_form.addRow(self.saxs_group_table)
         self.saxs_name_panel.setVisible(False)
-        samples_columns.addWidget(self.saxs_name_panel, 1, QtCore.Qt.AlignmentFlag.AlignTop)
+        samples_columns.addWidget(self.saxs_name_panel, 1)
         pair_panel = QtWidgets.QWidget()
         self.pair_panel = pair_panel
         pair_layout = QtWidgets.QVBoxLayout(pair_panel)
@@ -2513,6 +2529,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
             spin.valueChanged.connect(self.schedule_save_builder_settings)
         self.pair_table.itemChanged.connect(self.schedule_save_builder_settings)
         self.saxs_name_edit.textChanged.connect(self.schedule_save_builder_settings)
+        self.saxs_name_edit.textChanged.connect(self._sync_saxs_group_rows)
+        self.task_name_edit.textChanged.connect(self._sync_saxs_group_rows)
+        self.group_spin.valueChanged.connect(self._sync_saxs_group_rows)
+        self._sync_saxs_group_rows()
 
     def schedule_save_builder_settings(self, *_args: object) -> None:
         if self._loading_builder_settings:
@@ -2537,6 +2557,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "detector_mode": self.detector_mode_combo.currentData(),
             "reduction_mode": self.reduction_mode_combo.currentData(),
             "saxs_output_name": self.saxs_name_edit.text(),
+            "saxs_group_names": list(self._saxs_group_name_values),
             "pil300k_files": [],
             "eig1m_files": [],
             "num_energies": self.energy_spin.value(),
@@ -2631,11 +2652,67 @@ class DashboardWindow(QtWidgets.QMainWindow):
                 # Settings saved before 6.2.4 kept the SAXS name in the first pair row.
                 saxs_name = next((str(p.get("output_name", "")) for p in pairs if isinstance(p, dict) and p.get("output_name")), "")
             self.saxs_name_edit.setText(str(saxs_name or ""))
+            names = payload.get("saxs_group_names")
+            self.set_saxs_group_names([str(name) for name in names] if isinstance(names, list) else [])
         finally:
             self._loading_builder_settings = False
         if not self.output_dir_edit.text().strip():
             self._update_auto_output_dir(force=True)
         self.scan_builder_folder()
+
+    def saxs_group_names(self) -> list[str]:
+        """SAXS only: the sample name of each group (1..Groups), "" where unnamed."""
+        count = self.group_spin.value()
+        names = [name.strip() for name in self._saxs_group_name_values[:count]]
+        names += [""] * (count - len(names))
+        return names if any(names) else []
+
+    def set_saxs_group_names(self, names: list[str]) -> None:
+        self._saxs_group_name_values = [str(name) for name in names]
+        self._sync_saxs_group_rows()
+
+    def _saxs_group_file_name(self, group: int, name: str) -> str:
+        output = self.saxs_name_edit.text().strip() or self.task_name_edit.text().strip() or "sample"
+        return _xanos_curve_filename(
+            _safe_output_name(output), group, self.group_spin.value(), False, group_name=name.strip()
+        )
+
+    def _sync_saxs_group_rows(self, *_args: object) -> None:
+        """One row per group; names typed for groups above the count are kept for later."""
+        table = self.saxs_group_table
+        count = self.group_spin.value()
+        table.blockSignals(True)
+        try:
+            table.setRowCount(count)
+            fixed = QtCore.Qt.ItemFlag.ItemIsEnabled | QtCore.Qt.ItemFlag.ItemIsSelectable
+            for row in range(count):
+                name = self._saxs_group_name_values[row] if row < len(self._saxs_group_name_values) else ""
+                group_item = QtWidgets.QTableWidgetItem(str(row + 1))
+                group_item.setFlags(fixed)
+                group_item.setTextAlignment(int(QtCore.Qt.AlignmentFlag.AlignCenter))
+                table.setItem(row, 0, group_item)
+                name_item = table.item(row, 1)
+                if name_item is None:
+                    name_item = QtWidgets.QTableWidgetItem()
+                    table.setItem(row, 1, name_item)
+                if name_item.text() != name:
+                    name_item.setText(name)
+                file_item = QtWidgets.QTableWidgetItem(self._saxs_group_file_name(row + 1, name))
+                file_item.setFlags(fixed)
+                file_item.setForeground(table.palette().brush(QtGui.QPalette.ColorGroup.Disabled, QtGui.QPalette.ColorRole.Text))
+                table.setItem(row, 2, file_item)
+        finally:
+            table.blockSignals(False)
+
+    def _saxs_group_item_changed(self, item: QtWidgets.QTableWidgetItem) -> None:
+        if item.column() != 1:
+            return
+        row = item.row()
+        values = self._saxs_group_name_values
+        values.extend([""] * (row + 1 - len(values)))
+        values[row] = item.text().strip()
+        self._sync_saxs_group_rows()
+        self.schedule_save_builder_settings()
 
     def remove_selected_pair(self) -> None:
         rows = sorted({index.row() for index in self.pair_table.selectedIndexes()}, reverse=True)
@@ -3174,6 +3251,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             empty_group=self._optional_group(self.empty_group_spin.value()),
             cores=self.core_spin.value(),
             asaxs_pairs=pairs,
+            saxs_group_names=[] if is_asaxs else self.saxs_group_names(),
             pil300k_count=pil,
             eig1m_count=eig,
         )
@@ -3293,6 +3371,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self._append_pair_row("10pYb", "5", "4")
             self._append_pair_row("5pYb", "6", "4")
             self.saxs_name_edit.clear()
+            self.set_saxs_group_names([])
             self.pil_count_label.setText("Pil300K: 0")
             self.eig_count_label.setText("Eig1M: 0")
         finally:
@@ -3856,6 +3935,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
                     )
             else:
                 self.saxs_name_edit.setText(task.xanos_output_name())
+            self.set_saxs_group_names(list(task.saxs_group_names))
             self.pil_count_label.setText(f"Pil300K: {task.pil300k_count}")
             self.eig_count_label.setText(f"Eig1M: {task.eig1m_count}")
         finally:

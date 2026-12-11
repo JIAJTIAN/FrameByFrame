@@ -72,6 +72,8 @@ class TaskSpec:
     npt: int = 1000
     unit: str = "q_A^-1"
     asaxs_pairs: list[AsaxsPair] = field(default_factory=list)
+    # SAXS only: the sample name of each group, in group order ("" = unnamed).
+    saxs_group_names: list[str] = field(default_factory=list)
     pil300k_count: int = 0
     eig1m_count: int = 0
     analysis_h5_path: str = ""
@@ -161,6 +163,14 @@ class TaskSpec:
 
     def is_saxs_mode(self) -> bool:
         return str(self.reduction_mode or "asaxs") == "saxs"
+
+    def saxs_group_name_map(self) -> dict[int, str]:
+        """1-based group number -> sample name, for the groups that have one."""
+        return {
+            index: str(name).strip()
+            for index, name in enumerate(self.saxs_group_names[: int(self.num_groups)], start=1)
+            if str(name).strip()
+        }
 
     def xanos_output_name(self) -> str:
         for pair in self.asaxs_pairs:
