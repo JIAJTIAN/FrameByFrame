@@ -22,7 +22,7 @@ from aswaxs_live.tools.online_reducer import app as app_module
 from aswaxs_live.tools.online_reducer.config import MODE_SAXS_WAXS, MODE_SINGLE, OnlineConfig
 from aswaxs_live.tools.online_reducer.engine import OnlineReductionEngine, online_task_summary
 from aswaxs_live.tools.online_reducer.workspace import OnlineAnalysisWorkspace
-from aswaxs_live.tools.online_reducer.zmq_receiver import ZmqReceiver, _names_other_detector, _shares_endpoint
+from aswaxs_live.tools.online_reducer.zmq_receiver import ZmqReceiver, _shares_endpoint
 
 
 SHAPE = (32, 32)
@@ -103,16 +103,12 @@ def test_single_settings_are_saved_apart_from_the_pair(tmp_path: Path) -> None:
 
 # ---- receiver ---------------------------------------------------------------
 
-def test_one_socket_is_not_a_shared_endpoint() -> None:
-    assert not _shares_endpoint({"a": "tcp://x:1"})
+def test_one_socket_filters_resources_like_a_shared_endpoint() -> None:
+    # One socket carries the whole run's document stream, like a shared endpoint.
+    assert _shares_endpoint({"a": "tcp://x:1"})
     assert _shares_endpoint({"a": "tcp://x:1", "b": "tcp://x:1"})
     assert not _shares_endpoint({"a": "tcp://x:1", "b": "tcp://x:2"})
 
-    own = ("Eig1M", "Eig1M")
-    assert not _names_other_detector(Path("/d/S/Eig1M/S_S_0140_0001.h5"), own)
-    assert not _names_other_detector(Path("/d/S/raw/S_S_0140_0001.h5"), own)
-    assert _names_other_detector(Path("/d/S/Pil300K/S_S_0140_0001.h5"), own)
-    assert _names_other_detector(Path("/d/S/raw/Pil300K_Sim_0001.h5"), own)
 
 
 def _free_port() -> int:
@@ -121,8 +117,13 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def test_single_detector_receiver_takes_beamline_resource_files_over_real_zmq() -> None:
-    """Local PUB socket: a beamline-named WAXS file is taken, the SAXS file of the same plan is skipped."""
+def test_single_detector_takes_frames_from_events_not_from_a_resource_document() -> None:
+    """Local PUB socket, beamline document order: the run's resource document is not an extra frame.
+
+    The frame paths come from each event's <name>_hdf1_full_file_name. A resource
+    document on the same stream (beamline name without the detector token) used to
+    be taken as one more file in single mode and always showed as 'failed'.
+    """
     _app()
     endpoint = f"tcp://127.0.0.1:{_free_port()}"
     context = zmq.Context.instance()
@@ -130,30 +131,41 @@ def test_single_detector_receiver_takes_beamline_resource_files_over_real_zmq() 
     publisher.bind(endpoint)
     receiver = ZmqReceiver({"Eig1M": endpoint}, bluesky_names={"Eig1M": "Eig1M"})
     received: list[str] = []
+    started: list[str] = []
     receiver.image_received.connect(lambda _det, path, _doc: received.append(path))
+    receiver.plan_started.connect(lambda _det, scan: started.append(scan))
     thread = threading.Thread(target=receiver.run, daemon=True)
     thread.start()
-    waxs = "/data/ASWAXS/User/P5W30/Eig1M/P5W30_S_0140_0001.h5"
-    saxs = "/data/ASWAXS/User/P5W30/Pil300K/P5W30_S_0140_0001.h5"
+    folder = "/data/ASWAXS/User/P5W30/Eig1M"
+    frames = [f"{folder}/P5W30_S_0140_{n:04d}.h5" for n in (1, 2, 3)]
+
+    def send(doc_type: str, body: dict) -> None:
+        publisher.send_multipart([b"", json.dumps([doc_type, body]).encode()])
+
+    def pump(seconds: float) -> None:
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            QtCore.QCoreApplication.processEvents()  # cross-thread signals may be queued
+            time.sleep(0.02)
+
     try:
         deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline and not received:
-            for path in (saxs, waxs):
-                doc = {"spec": "AD_HDF5", "resource_path": path, "path_semantics": "absolute", "root": ""}
-                publisher.send_multipart([b"", json.dumps(["resource", doc]).encode()])
-            time.sleep(0.1)
-            QtCore.QCoreApplication.processEvents()  # cross-thread signals may be queued
-        end = time.monotonic() + 0.3
-        while time.monotonic() < end:
-            QtCore.QCoreApplication.processEvents()
-            time.sleep(0.02)
+        while time.monotonic() < deadline and not started:  # wait out the PUB/SUB slow joiner
+            send("start", {"scan_id": 140, "plan_name": "count_w_time", "detectors": ["Eig1M"]})
+            pump(0.1)
+        send("resource", {"spec": "AD_HDF5", "resource_path": f"{folder}/P5W30_S_0140_000000.h5",
+                          "path_semantics": "absolute", "root": ""})
+        for path in frames:
+            send("event", {"data": {"Eig1M_hdf1_full_file_name": path, "Eig1M_stats1_total": 1.0}})
+        send("stop", {"exit_status": "success"})
+        pump(0.5)
     finally:
         receiver.stop()
         thread.join(3.0)
         publisher.close(0)
 
-    assert received, "no resource document reached the single-detector receiver"
-    assert {Path(path).as_posix() for path in received} == {waxs}
+    assert started
+    assert [Path(path).as_posix() for path in received] == frames
 
 
 # ---- engine -----------------------------------------------------------------
