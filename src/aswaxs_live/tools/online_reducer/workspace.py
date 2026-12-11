@@ -40,7 +40,11 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self._display_timer.setSingleShot(True)
         self._display_timer.setInterval(DISPLAY_INTERVAL_MS)
         self._display_timer.timeout.connect(self.flush_display)
+        # True while the live view changes the selection itself, so that only a
+        # selection made by the user pauses Follow Latest.
+        self._live_selecting = False
         self._build_ui()
+        self.curve_table.selectionModel().selectionChanged.connect(self._on_selection_changed)
         self.tabs.currentChanged.connect(lambda _index: self.flush_display())
 
     def _build_ui(self) -> None:
@@ -57,6 +61,17 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.browser_button.setArrowType(QtCore.Qt.ArrowType.DownArrow)
         self.browser_button.toggled.connect(self._set_browser_visible)
         view_bar.addWidget(self.browser_button)
+        self.follow_button = QtWidgets.QToolButton()
+        self.follow_button.setText("Follow Latest")
+        self.follow_button.setCheckable(True)
+        self.follow_button.setChecked(True)
+        self.follow_button.setToolTip(
+            "On: the plot shows each newest SAXS/WAXS pair as it is reduced.\n"
+            "Selecting rows or plotting your own selection turns it off, so your plot stays; "
+            "turn it on again to go back to the live view."
+        )
+        self.follow_button.toggled.connect(self._follow_toggled)
+        view_bar.addWidget(self.follow_button)
         view_bar.addStretch(1)
         root.addLayout(view_bar)
 
@@ -82,14 +97,14 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
         for column in (1, 2):
             header.setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        self.curve_table.doubleClicked.connect(lambda _index: self.plot_selected())
+        self.curve_table.doubleClicked.connect(lambda _index: self.plot_selected(user=True))
         list_layout.addWidget(self.curve_table, 1)
         buttons = QtWidgets.QGridLayout()
         buttons.setSpacing(5)
         self.plot_button = QtWidgets.QPushButton("Plot Selected")
         self.plot_button.setObjectName("PrimaryActionButton")
         self.plot_button.setToolTip("Plot the SAXS and WAXS curves of the selected rows.")
-        self.plot_button.clicked.connect(self.plot_selected)
+        self.plot_button.clicked.connect(lambda _checked=False: self.plot_selected(user=True))
         self.qc_buttons: dict[str, QtWidgets.QPushButton] = {}
         for column, detector in enumerate(("Pil300K", "Eig1M")):
             button = QtWidgets.QPushButton(f"QC {DETECTOR_LABELS[detector]}")
@@ -117,6 +132,37 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.splitter.setSizes([275, 1000])
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
+
+    @property
+    def following(self) -> bool:
+        return self.follow_button.isChecked()
+
+    def set_following(self, follow: bool) -> None:
+        self.follow_button.setChecked(follow)
+
+    def _follow_toggled(self, follow: bool) -> None:
+        if not follow:
+            self.selection_status.setText(
+                "Live view paused: your plot stays while new curves arrive. Turn on Follow Latest to resume."
+            )
+            return
+        row = self._newest_complete_row()
+        if row is not None:
+            self._pending_row = row
+            self.flush_display()
+            self.curve_table.scrollToItem(self.curve_table.item(row, 0))
+        else:
+            self.selection_status.setText("Following the newest curves.")
+
+    def _on_selection_changed(self, *_args: object) -> None:
+        if not self._live_selecting and self.following and self.selected_rows():
+            self.set_following(False)
+
+    def _newest_complete_row(self) -> int | None:
+        for row in range(self.curve_table.rowCount() - 1, -1, -1):
+            if all(self._row_curve_index(row, detector) is not None for detector in self._detectors):
+                return row
+        return None
 
     def _set_browser_visible(self, visible: bool) -> None:
         self.list_panel.setVisible(visible)
@@ -204,6 +250,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self._failed = {key: value for key, value in self._failed.items() if key[1] != detector}
         self._pending_row = None  # rows are rebuilt below
         self._rebuild_table()
+        self.set_following(True)  # the curves plotted by hand belonged to the old plan
         self.selection_status.setText(f"New plan started ({detector}) — waiting for reduced curves.")
 
     def _rebuild_table(self) -> None:
@@ -260,6 +307,8 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         record = self.store.add_payload(dict(payload))
         row = self._set_curve_cell(record, len(self.store.records) - 1)
         self._failed.pop((pair_key(record.source_path), record.detector), None)
+        if not self.following:
+            return  # paused: the user's plot, selection and scroll position stay
         self.curve_table.scrollToItem(self.curve_table.item(row, 0))
         # Live view: plot a SAXS/WAXS pair only once both files of the same
         # exposure are reduced; until then the previous pair stays on screen.
@@ -294,12 +343,14 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
     def flush_display(self) -> None:
         """Draw the newest pending pair and, if their tab is showing, the newest detector images."""
         self._display_timer.stop()
-        if self._pending_row is not None:
+        if self._pending_row is not None and self.following:
             row, self._pending_row = self._pending_row, None
-            self.curve_table.blockSignals(True)
-            self.curve_table.clearSelection()
-            self.curve_table.selectRow(row)
-            self.curve_table.blockSignals(False)
+            self._live_selecting = True
+            try:
+                self.curve_table.clearSelection()
+                self.curve_table.selectRow(row)
+            finally:
+                self._live_selecting = False
             self.plot_selected(switch_tab=False)
         if self._pending_images and self.tabs.currentIndex() == 1:
             pending, self._pending_images = self._pending_images, {}
@@ -333,11 +384,13 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         indices = [self._row_curve_index(row, detector) for row in self.selected_rows() for detector in detectors]
         return sorted(index for index in indices if index is not None)
 
-    def plot_selected(self, *, switch_tab: bool = True) -> None:
+    def plot_selected(self, *, switch_tab: bool = True, user: bool = False) -> None:
         indices = self.selected_indices()
         if not indices:
             self.selection_status.setText("Select one or more completed curves.")
             return
+        if user:
+            self.set_following(False)  # keep this plot while the scan goes on
         self.curve_axis.clear()
         # SAXS first, then WAXS, so a detector keeps the same colour from one
         # live update to the next regardless of which frame arrived last.
@@ -359,7 +412,8 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         if switch_tab:
             self.tabs.setCurrentIndex(0)
         suffix = " (first 100 shown)" if len(indices) > 100 else ""
-        self.selection_status.setText(f"Plotted {min(len(indices), 100)} selected curve(s){suffix}.")
+        paused = "" if self.following else " Live view paused; Follow Latest resumes it."
+        self.selection_status.setText(f"Plotted {min(len(indices), 100)} selected curve(s){suffix}.{paused}")
 
     def run_qc(self, detector: str) -> None:
         try:

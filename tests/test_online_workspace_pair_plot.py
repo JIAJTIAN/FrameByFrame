@@ -179,3 +179,62 @@ def test_qc_buttons_use_only_their_detector_from_selected_rows() -> None:
 
     workspace.plot_selected()
     assert len(workspace.curve_axis.get_lines()) == 4  # SAXS + WAXS of both rows
+
+
+def _select(workspace: OnlineAnalysisWorkspace, rows) -> None:
+    """What a click / Ctrl-click in the table does."""
+    workspace.curve_table.clearSelection()
+    for row in rows:
+        workspace.curve_table.selectionModel().select(
+            workspace.curve_table.model().index(row, 0),
+            QtCore.QItemSelectionModel.SelectionFlag.Select | QtCore.QItemSelectionModel.SelectionFlag.Rows,
+        )
+
+
+def test_plotting_a_selection_keeps_it_while_new_frames_arrive() -> None:
+    _app()
+    workspace = OnlineAnalysisWorkspace()
+    for number in (1, 2, 3):
+        workspace.add_curve(_payload("Pil300K", number))
+        workspace.add_curve(_payload("Eig1M", number))
+    assert _plotted(workspace) == _pair(3)
+    assert workspace.following  # live view moved the selection itself: still following
+
+    _select(workspace, [0, 2])
+    assert not workspace.following  # choosing rows pauses the live view
+    workspace.plot_button.click()
+    mine = _pair(1) [:1] + _pair(3)[:1] + _pair(1)[1:] + _pair(3)[1:]  # SAXS first, then WAXS
+    assert [line.get_label() for line in workspace.curve_axis.get_lines()] == mine
+
+    for number in (4, 5):
+        workspace.add_curve(_payload("Pil300K", number))
+        workspace.add_curve(_payload("Eig1M", number))
+    assert _plotted(workspace) == mine  # the scan goes on, the plot stays
+    assert workspace.selected_rows() == [0, 2]
+    assert workspace.curve_table.rowCount() == 5  # new rows are still listed
+
+    workspace.follow_button.click()  # back to the live view
+    assert workspace.following
+    assert _plotted(workspace) == _pair(5)
+    workspace.add_curve(_payload("Pil300K", 6))
+    workspace.add_curve(_payload("Eig1M", 6))
+    assert _plotted(workspace) == _pair(6)
+
+
+def test_double_click_plot_pauses_and_a_new_plan_resumes_following() -> None:
+    _app()
+    workspace = OnlineAnalysisWorkspace()
+    for number in (1, 2):
+        workspace.add_curve(_payload("Pil300K", number))
+        workspace.add_curve(_payload("Eig1M", number))
+    workspace.flush_display()
+    workspace.curve_table.doubleClicked.emit(workspace.curve_table.model().index(0, 0))
+    assert not workspace.following
+    assert "paused" in workspace.selection_status.text()
+
+    workspace.clear_detector("Pil300K")
+    workspace.clear_detector("Eig1M")
+    assert workspace.following
+    workspace.add_curve(_payload("Pil300K", 7))
+    workspace.add_curve(_payload("Eig1M", 7))
+    assert _plotted(workspace) == _pair(7)
