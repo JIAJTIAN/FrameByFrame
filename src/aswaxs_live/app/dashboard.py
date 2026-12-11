@@ -346,6 +346,29 @@ class Hdf5FileListModel(QtCore.QAbstractListModel):
         self._breaks = {}
         self.endResetModel()
 
+    def remove_rows(self, rows: set[int]) -> list[str]:
+        """Take rows out of the list (files on disk are untouched); return their paths.
+
+        Times already read stay with their files, and a timing check that was run
+        is redone on those times, so no file is read again.
+        """
+        rows = {row for row in rows if 0 <= row < len(self.paths)}
+        if not rows:
+            return []
+        removed = [self.paths[row] for row in sorted(rows)]
+        kept = [row for row in range(len(self.paths)) if row not in rows]
+        checked = self.timing is not None
+        self.beginResetModel()
+        self._times = {new: self._times[old] for new, old in enumerate(kept) if old in self._times}
+        self.paths = [self.paths[row] for row in kept]
+        if checked:
+            self.timing = find_timing_breaks([self._times.get(row) for row in range(len(self.paths))])
+            self._breaks = {found.row: found for found in self.timing.breaks}
+        else:
+            self._breaks = {}
+        self.endResetModel()
+        return removed
+
 
 class Hdf5FileTimeDelegate(QtWidgets.QStyledItemDelegate):
     """Draws the file name on the left and the time it was written on the right."""
@@ -419,6 +442,10 @@ class Hdf5FileTimeDelegate(QtWidgets.QStyledItemDelegate):
 class Hdf5FileListView(QtWidgets.QListView):
     textChanged = Signal()
     timingChecked = Signal()
+    # Delete key / context menu. The window decides what to remove, as in
+    # dual-detector mode the other list follows.
+    removeRequested = Signal()
+    undoRequested = Signal()
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -432,8 +459,102 @@ class Hdf5FileListView(QtWidgets.QListView):
         self.setVerticalScrollMode(QtWidgets.QAbstractItemView.ScrollMode.ScrollPerPixel)
 
     def set_file_paths(self, paths: list[str]) -> None:
+        self._undo: list[list[str]] = []
         self.file_model.set_paths([str(path) for path in paths if str(path).strip()])
         self.textChanged.emit()
+
+    def selected_rows(self) -> set[int]:
+        return {index.row() for index in self.selectionModel().selectedIndexes()}
+
+    def selected_names(self) -> list[str]:
+        return [_file_basename(self.file_model.paths[row]) for row in sorted(self.selected_rows())]
+
+    def remove_rows(self, rows: set[int]) -> list[str]:
+        """Remove rows from the list; the HDF5 files themselves are never touched."""
+        before = list(self.file_model.paths)
+        removed = self.file_model.remove_rows(rows)
+        if removed:
+            self._undo = [*getattr(self, "_undo", []), before][-20:]
+            next_row = min(min(rows), self.file_model.rowCount() - 1)
+            self.clearSelection()
+            if next_row >= 0:
+                self.setCurrentIndex(self.file_model.index(next_row, 0))
+            self.textChanged.emit()
+        return removed
+
+    def remove_names(self, names: list[str]) -> list[str]:
+        wanted = set(names)
+        rows = {row for row, path in enumerate(self.file_model.paths) if _file_basename(path) in wanted}
+        return self.remove_rows(rows)
+
+    def can_undo(self) -> bool:
+        return bool(getattr(self, "_undo", []))
+
+    def undo_remove(self) -> bool:
+        if not self.can_undo():
+            return False
+        previous = self._undo.pop()
+        removed = set(previous) - set(self.file_model.paths)
+        checked = self.file_model.timing is not None
+        stack = self._undo
+        self.file_model.set_paths(previous)
+        self._undo = stack
+        if checked:
+            self.file_model.check_timing()
+        self.textChanged.emit()
+        rows = [row for row, path in enumerate(previous) if path in removed]
+        if rows:
+            self.show_row(rows[0])
+            selection = QtCore.QItemSelection()
+            for row in rows:
+                selection.select(self.file_model.index(row, 0), self.file_model.index(row, 0))
+            self.selectionModel().select(selection, QtCore.QItemSelectionModel.SelectionFlag.ClearAndSelect)
+        return True
+
+    def keyPressEvent(self, event: QtGui.QKeyEvent) -> None:  # noqa: N802
+        if event.key() in (QtCore.Qt.Key.Key_Delete, QtCore.Qt.Key.Key_Backspace) and self.selected_rows():
+            self.removeRequested.emit()
+            return
+        if event.matches(QtGui.QKeySequence.StandardKey.Undo):
+            self.undoRequested.emit()
+            return
+        super().keyPressEvent(event)
+
+    def contextMenuEvent(self, event: QtGui.QContextMenuEvent) -> None:  # noqa: N802
+        count = len(self.selected_rows())
+        menu = QtWidgets.QMenu(self)
+        noun = "file" if count == 1 else "files"
+        remove = menu.addAction(f"Remove {count} selected {noun} from the list")
+        remove.setEnabled(count > 0)
+        undo = menu.addAction("Undo Remove")
+        undo.setEnabled(self.can_undo())
+        chosen = menu.exec(event.globalPos())
+        if chosen is remove:
+            self.removeRequested.emit()
+        elif chosen is undo:
+            self.undoRequested.emit()
+
+    def select_names(self, names: set[str], current: str | None = None) -> None:
+        """Select exactly the files with these names (used to mirror the other list)."""
+        rows = sorted(row for row, path in enumerate(self.file_model.paths) if _file_basename(path) in names)
+        selection = QtCore.QItemSelection()
+        start = previous = None
+        for row in rows + [None]:
+            if row is not None and previous is not None and row == previous + 1:
+                previous = row
+                continue
+            if start is not None:
+                selection.select(self.file_model.index(start, 0), self.file_model.index(previous, 0))
+            start = previous = row
+        flags = QtCore.QItemSelectionModel.SelectionFlag.ClearAndSelect
+        self.selectionModel().select(selection, flags)
+        if current is not None:
+            for row, path in enumerate(self.file_model.paths):
+                if _file_basename(path) == current:
+                    index = self.file_model.index(row, 0)
+                    self.selectionModel().setCurrentIndex(index, QtCore.QItemSelectionModel.SelectionFlag.NoUpdate)
+                    self.scrollTo(index)
+                    break
 
     def file_paths(self) -> list[str]:
         return list(self.file_model.paths)
@@ -1760,8 +1881,21 @@ class DashboardWindow(QtWidgets.QMainWindow):
         pil_file_buttons.addWidget(pil_clear)
         pil_timing = QtWidgets.QPushButton("Check Timing")
         pil_timing.setToolTip("Read when every Pil300K file was written and mark where the measurement was interrupted.")
-        pil_timing.clicked.connect(lambda: self.pil_files_edit.check_timing())
+        pil_timing.clicked.connect(lambda: self.check_detector_timing("Pil300K"))
         pil_file_buttons.addWidget(pil_timing)
+        pil_remove = QtWidgets.QPushButton("Remove Selected")
+        pil_remove.setToolTip(
+            "Take the selected files out of this task's Pil300K list (Delete key). With both detectors the "
+            "same files leave the other list too. Files on disk are not touched."
+        )
+        pil_remove.clicked.connect(lambda: self.remove_selected_files("Pil300K"))
+        pil_file_buttons.addWidget(pil_remove)
+        pil_undo = QtWidgets.QPushButton("Undo Remove")
+        pil_undo.setToolTip("Put back the files removed last (Ctrl+Z in the list).")
+        pil_undo.clicked.connect(lambda: self.undo_remove_files("Pil300K"))
+        pil_file_buttons.addWidget(pil_undo)
+        self.pil_files_edit.removeRequested.connect(lambda: self.remove_selected_files("Pil300K"))
+        self.pil_files_edit.undoRequested.connect(lambda: self.undo_remove_files("Pil300K"))
         pil_file_buttons.addStretch(1)
 
         self.eig_files_edit = Hdf5FileListView()
@@ -1776,8 +1910,29 @@ class DashboardWindow(QtWidgets.QMainWindow):
         eig_file_buttons.addWidget(eig_clear)
         eig_timing = QtWidgets.QPushButton("Check Timing")
         eig_timing.setToolTip("Read when every Eig1M file was written and mark where the measurement was interrupted.")
-        eig_timing.clicked.connect(lambda: self.eig_files_edit.check_timing())
+        eig_timing.clicked.connect(lambda: self.check_detector_timing("Eig1M"))
         eig_file_buttons.addWidget(eig_timing)
+        eig_remove = QtWidgets.QPushButton("Remove Selected")
+        eig_remove.setToolTip(
+            "Take the selected files out of this task's Eig1M list (Delete key). With both detectors the "
+            "same files leave the other list too. Files on disk are not touched."
+        )
+        eig_remove.clicked.connect(lambda: self.remove_selected_files("Eig1M"))
+        eig_file_buttons.addWidget(eig_remove)
+        eig_undo = QtWidgets.QPushButton("Undo Remove")
+        eig_undo.setToolTip("Put back the files removed last (Ctrl+Z in the list).")
+        eig_undo.clicked.connect(lambda: self.undo_remove_files("Eig1M"))
+        eig_file_buttons.addWidget(eig_undo)
+        self.eig_files_edit.removeRequested.connect(lambda: self.remove_selected_files("Eig1M"))
+        self.eig_files_edit.undoRequested.connect(lambda: self.undo_remove_files("Eig1M"))
+        self._syncing_file_selection = False
+        for source, target in ((self.pil_files_edit, self.eig_files_edit), (self.eig_files_edit, self.pil_files_edit)):
+            source.selectionModel().selectionChanged.connect(
+                lambda *_args, source=source, target=target: self._mirror_file_selection(source, target)
+            )
+            source.selectionModel().currentChanged.connect(
+                lambda *_args, source=source, target=target: self._mirror_file_selection(source, target)
+            )
         eig_file_buttons.addStretch(1)
 
         self.output_dir_edit = QtWidgets.QLineEdit()
@@ -2632,6 +2787,97 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self._update_auto_output_dir(force=True, sample_root=self._sample_root_from_files(sorted_files))
         self.scan_builder_folder()
         self.save_builder_settings()
+
+    def _files_view(self, detector: str) -> Hdf5FileListView:
+        return self.pil_files_edit if detector == "Pil300K" else self.eig_files_edit
+
+    def _detector_folder_files(self, detector: str) -> list[str]:
+        raw = self.raw_folder_edit.text().strip()
+        if not raw:
+            return []
+        folder = Path(raw).expanduser() / detector
+        if not folder.is_dir():
+            return []
+        return [str(path) for path in sort_h5_files([path for path in folder.glob("*.h5") if path.is_file()])]
+
+    def check_detector_timing(self, detector: str) -> None:
+        view = self._files_view(detector)
+        if not view.file_paths():
+            # Folder mode keeps no list; checking (and editing) needs one.
+            files = self._detector_folder_files(detector)
+            if not files:
+                self.statusBar().showMessage(f"{detector}: no files to check; choose files or a raw folder first.", 8000)
+                return
+            self._set_files_edit(view, files)
+            self.statusBar().showMessage(f"{detector}: listed the {len(files)} files of the raw folder so they can be checked and edited.", 8000)
+        summary = view.check_timing()
+        found = len(summary.breaks)
+        self.statusBar().showMessage(
+            f"{detector}: " + ("no interruption found." if not found else f"measurement interrupted {found} time(s)."), 8000
+        )
+
+    def _dual_detector_lists(self) -> bool:
+        return self.detector_mode_combo.currentData() == "both"
+
+    def _mirror_file_selection(self, source: Hdf5FileListView, target: Hdf5FileListView) -> None:
+        """Both detectors: selecting files in one list selects the same files in the other."""
+        if self._syncing_file_selection or not self._dual_detector_lists() or not target.file_paths():
+            return
+        current = source.currentIndex()
+        current_name = _file_basename(source.file_model.paths[current.row()]) if current.isValid() else None
+        self._syncing_file_selection = True
+        try:
+            target.select_names(set(source.selected_names()), current_name)
+        finally:
+            self._syncing_file_selection = False
+
+    def remove_selected_files(self, detector: str) -> None:
+        view = self._files_view(detector)
+        rows = view.selected_rows()
+        if not rows:
+            self.statusBar().showMessage(f"{detector}: select the files to remove first.", 8000)
+            return
+        names = view.selected_names()
+        targets = [(detector, view)]
+        if self._dual_detector_lists():
+            other_detector = "Eig1M" if detector == "Pil300K" else "Pil300K"
+            other = self._files_view(other_detector)
+            if other.file_paths():
+                targets.append((other_detector, other))
+        for name, target in targets:
+            left = {_file_basename(path) for path in target.file_paths()} - set(names)
+            if not left:
+                # An empty list means "use the whole raw folder", the opposite of removing.
+                self.statusBar().showMessage(f"{name}: that would remove every file; use Clear {name} Files instead.", 8000)
+                return
+        parts = []
+        self._syncing_file_selection = True
+        try:
+            for name, target in targets:
+                removed = target.remove_names(names)
+                parts.append(f"{name}: removed {len(removed)} file(s) from the list, {len(target.file_paths())} left")
+        finally:
+            self._syncing_file_selection = False
+        message = "; ".join(parts) + "."
+        self.statusBar().showMessage(message, 12000)
+        self.log(message)
+
+    def undo_remove_files(self, detector: str) -> None:
+        views = [(detector, self._files_view(detector))]
+        if self._dual_detector_lists():
+            other_detector = "Eig1M" if detector == "Pil300K" else "Pil300K"
+            views.append((other_detector, self._files_view(other_detector)))
+        done = []
+        self._syncing_file_selection = True
+        try:
+            for name, view in views:
+                if view.undo_remove():
+                    done.append(f"{name}: {len(view.file_paths())} files")
+        finally:
+            self._syncing_file_selection = False
+        self.statusBar().showMessage(
+            ("Put back the files removed last (" + "; ".join(done) + ").") if done else f"{detector}: nothing to undo.", 8000
+        )
 
     def clear_detector_files(self, detector: str) -> None:
         edit = self.pil_files_edit if detector == "Pil300K" else self.eig_files_edit

@@ -3,7 +3,9 @@ import os
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import h5py
-from aswaxs_live.app.qt import QtCore, QtWidgets
+from pathlib import Path
+
+from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets
 
 from aswaxs_live.app import dashboard
 from aswaxs_live.workflows.queue import TaskSpec
@@ -264,6 +266,111 @@ def test_check_timing_button_marks_where_the_measurement_was_interrupted(tmp_pat
     window._set_files_edit(view, paths[:10])
     app.processEvents()
     assert view.file_model.timing is None and label.isHidden()
+    window.close()
+
+
+def _two_detector_run(tmp_path, count: int = 40) -> tuple[list[str], list[str]]:
+    lists = []
+    for detector in ("Pil300K", "Eig1M"):
+        folder = tmp_path / "sample" / detector
+        folder.mkdir(parents=True)
+        paths = []
+        for index in range(1, count + 1):
+            path = folder / f"S_{index:04d}.h5"
+            path.write_bytes(b"raw")
+            paths.append(str(path))
+        lists.append(paths)
+    return lists[0], lists[1]
+
+
+def _select_rows(view, rows) -> None:
+    selection = QtCore.QItemSelection()
+    for row in rows:
+        selection.select(view.model().index(row, 0), view.model().index(row, 0))
+    view.selectionModel().select(selection, QtCore.QItemSelectionModel.SelectionFlag.ClearAndSelect)
+
+
+def test_dual_detector_lists_share_selection_and_removal(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    app = _app()
+    window = dashboard.DashboardWindow()
+    window.detector_mode_combo.setCurrentIndex(window.detector_mode_combo.findData("both"))
+    pil, eig = _two_detector_run(tmp_path)
+    window._set_files_edit(window.pil_files_edit, pil)
+    window._set_files_edit(window.eig_files_edit, eig)
+    app.processEvents()
+
+    # Repeated measurement after an interruption: files 32-36 in both detectors.
+    _select_rows(window.pil_files_edit, range(31, 36))
+    assert window.eig_files_edit.selected_names() == [f"S_{index:04d}.h5" for index in range(32, 37)]
+
+    remove = next(b for b in window.findChildren(QtWidgets.QPushButton) if b.text() == "Remove Selected" and "Pil300K" in b.toolTip())
+    remove.click()
+    app.processEvents()
+
+    names = [f"S_{index:04d}.h5" for index in range(1, 41) if not 32 <= index <= 36]
+    assert [dashboard._file_basename(path) for path in window._files_from_edit(window.pil_files_edit)] == names
+    assert [dashboard._file_basename(path) for path in window._files_from_edit(window.eig_files_edit)] == names
+    assert window.pil_count_label.text() == "Pil300K: 35 (selected)"
+    assert window.eig_count_label.text() == "Eig1M: 35 (selected)"
+    assert all(Path(path).read_bytes() == b"raw" for path in pil + eig)  # files on disk untouched
+
+    window.undo_remove_files("Eig1M")
+    app.processEvents()
+    assert window._files_from_edit(window.pil_files_edit) == pil
+    assert window._files_from_edit(window.eig_files_edit) == eig
+
+    # The Delete key in the Eig1M list removes from both lists as well.
+    _select_rows(window.eig_files_edit, [0])
+    window.eig_files_edit.setFocus()
+    press = QtGui.QKeyEvent(QtCore.QEvent.Type.KeyPress, QtCore.Qt.Key.Key_Delete, QtCore.Qt.KeyboardModifier.NoModifier)
+    QtWidgets.QApplication.sendEvent(window.eig_files_edit, press)
+    app.processEvents()
+    assert len(window._files_from_edit(window.pil_files_edit)) == 39
+    assert len(window._files_from_edit(window.eig_files_edit)) == 39
+
+    # Removing every file would turn the list into "use the whole folder": refused.
+    window.pil_files_edit.selectAll()
+    window.remove_selected_files("Pil300K")
+    assert len(window._files_from_edit(window.pil_files_edit)) == 39
+    window.close()
+
+
+def test_single_detector_list_selection_is_not_mirrored(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    app = _app()
+    window = dashboard.DashboardWindow()
+    window.detector_mode_combo.setCurrentIndex(window.detector_mode_combo.findData("pil300k"))
+    pil, eig = _two_detector_run(tmp_path, count=10)
+    window._set_files_edit(window.pil_files_edit, pil)
+    window._set_files_edit(window.eig_files_edit, eig)
+    app.processEvents()
+
+    _select_rows(window.pil_files_edit, [2, 3])
+    assert window.eig_files_edit.selected_names() == []
+    window.remove_selected_files("Pil300K")
+    assert len(window._files_from_edit(window.pil_files_edit)) == 8
+    assert window._files_from_edit(window.eig_files_edit) == eig
+    window.close()
+
+
+def test_check_timing_lists_the_raw_folder_when_no_files_were_chosen(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    app = _app()
+    window = dashboard.DashboardWindow()
+    pil, _eig = _two_detector_run(tmp_path, count=12)
+    window.raw_folder_edit.setText(str(tmp_path / "sample"))
+    app.processEvents()
+    assert window._files_from_edit(window.pil_files_edit) == []
+
+    window.check_detector_timing("Pil300K")
+    app.processEvents()
+
+    assert [Path(path) for path in window._files_from_edit(window.pil_files_edit)] == [Path(path) for path in pil]
+    assert window.pil_files_edit.file_model.timing is not None
     window.close()
 
 
