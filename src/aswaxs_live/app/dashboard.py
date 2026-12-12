@@ -85,6 +85,7 @@ except ImportError:
 
 
 BUILDER_SETTINGS_NAME = "aswaxs_v6_builder_settings.json"
+OLD_EXAMPLE_PAIRS = (("10pYb", "5", "4"), ("5pYb", "6", "4"))  # pre-6.7.0 default rows
 # Per-user, so it works from a pip install; the pre-6.2.1 file in the clone root is read once.
 BUILDER_SETTINGS_PATH = settings_file(BUILDER_SETTINGS_NAME)
 LEGACY_BUILDER_SETTINGS_PATH = legacy_settings_file(BUILDER_SETTINGS_NAME)
@@ -2377,8 +2378,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         navigation.addWidget(self.builder_next_button)
         layout.addLayout(navigation)
 
-        self._append_pair_row("10pYb", "5", "4")
-        self._append_pair_row("5pYb", "6", "4")
+        self._set_pair_rows([])
         self._connect_builder_autosave()
         raw_step = self.builder_stack.widget(1)
         self.builder_stack.removeWidget(raw_step)
@@ -2489,6 +2489,23 @@ class DashboardWindow(QtWidgets.QMainWindow):
         layout.addWidget(browse)
         return row
 
+    def _set_pair_rows(self, rows: list[tuple[str, str, str, str]]) -> None:
+        """Fill the sample/solvent pair table; with no rows, leave one empty row to type into."""
+        self.pair_table.setRowCount(0)
+        for name, sample, solvent, offset in rows:
+            self._append_pair_row(name, sample, solvent, offset)
+        if self.pair_table.rowCount() == 0:
+            self._append_pair_row("", "", "")
+
+    def _pair_row_values(self) -> list[tuple[str, str, str, str]]:
+        """The pair table's filled rows (empty rows left out)."""
+        rows = []
+        for row in range(self.pair_table.rowCount()):
+            values = tuple(self._table_text(self.pair_table, row, column).strip() for column in (0, 1, 2, PAIR_OFFSET_COLUMN))
+            if any(values[:3]):
+                rows.append(values)
+        return rows  # type: ignore[return-value]
+
     def _append_pair_row(self, name: str, sample: str, solvent: str, offset: str = "") -> None:
         row = self.pair_table.rowCount()
         self.pair_table.insertRow(row)
@@ -2540,16 +2557,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self._builder_save_timer.start()  # resets the 250 ms window on each call
 
     def builder_settings_payload(self) -> dict[str, object]:
-        pairs: list[dict[str, str]] = []
-        for row in range(self.pair_table.rowCount()):
-            pairs.append(
-                {
-                    "output_name": self._table_text(self.pair_table, row, 0),
-                    "sample_group": self._table_text(self.pair_table, row, 1),
-                    "solvent_group": self._table_text(self.pair_table, row, 2),
-                    "energy_offset_ev": self._table_text(self.pair_table, row, PAIR_OFFSET_COLUMN),
-                }
-            )
+        pairs = [  # filled rows only: the empty row to type into is not a remembered name
+            {"output_name": name, "sample_group": sample, "solvent_group": solvent, "energy_offset_ev": offset}
+            for name, sample, solvent, offset in self._pair_row_values()
+        ]
         return {
             "task_name": self.task_name_edit.text(),
             "raw_folder": self.raw_folder_edit.text(),
@@ -2636,21 +2647,27 @@ class DashboardWindow(QtWidgets.QMainWindow):
                 saved_cores = self.available_cores
             self.core_spin.setValue(min(max(1, saved_cores), self.available_cores))
             pairs = payload.get("pairs")
+            rows: list[tuple[str, str, str, str]] = []
             if isinstance(pairs, list):
-                self.pair_table.setRowCount(0)
-                for pair in pairs:
-                    if not isinstance(pair, dict):
-                        continue
-                    self._append_pair_row(
+                rows = [
+                    (
                         str(pair.get("output_name", "")),
                         str(pair.get("sample_group", "")),
                         str(pair.get("solvent_group", "")),
                         str(pair.get("energy_offset_ev", "") or ""),
                     )
+                    for pair in pairs
+                    if isinstance(pair, dict)
+                    and any(str(pair.get(key, "")).strip() for key in ("output_name", "sample_group", "solvent_group"))
+                ]
+                # Before 6.7.0 every reset wrote two example rows; they are not the user's names.
+                if [row[:3] for row in rows] == list(OLD_EXAMPLE_PAIRS) and not any(row[3] for row in rows):
+                    rows = []
+                self._set_pair_rows(rows)
             saxs_name = payload.get("saxs_output_name")
-            if saxs_name is None and payload.get("reduction_mode") == "saxs" and isinstance(pairs, list):
+            if saxs_name is None and payload.get("reduction_mode") == "saxs":
                 # Settings saved before 6.2.4 kept the SAXS name in the first pair row.
-                saxs_name = next((str(p.get("output_name", "")) for p in pairs if isinstance(p, dict) and p.get("output_name")), "")
+                saxs_name = next((row[0] for row in rows if row[0]), "")
             self.saxs_name_edit.setText(str(saxs_name or ""))
             names = payload.get("saxs_group_names")
             self.set_saxs_group_names([str(name) for name in names] if isinstance(names, list) else [])
@@ -2721,7 +2738,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.schedule_save_builder_settings()
 
     def clear_pair_rows(self) -> None:
-        self.pair_table.setRowCount(0)
+        self._set_pair_rows([])
         self.schedule_save_builder_settings()
 
     def _set_detector_mode(self, mode: str) -> None:
@@ -3322,18 +3339,40 @@ class DashboardWindow(QtWidgets.QMainWindow):
         last = self.tasks[-1]
         return (last.pil300k_poni, last.pil300k_mask, last.eig1m_poni, last.eig1m_mask)
 
+    def _previous_sample_names(self) -> tuple[list[tuple[str, str, str, str]], list[str]]:
+        """Sample/solvent pairs and SAXS group names of the task just built, else of the last queued task."""
+        pairs = self._pair_row_values()
+        names = [name for name in self._saxs_group_name_values]
+        if (pairs or any(name.strip() for name in names)) or not self.tasks:
+            return pairs, names
+        last = self.tasks[-1]
+        pairs = [
+            (
+                pair.output_name,
+                str(pair.sample_group),
+                str(pair.solvent_group),
+                "" if pair.energy_offset_ev is None else f"{pair.energy_offset_ev:g}",
+            )
+            for pair in last.asaxs_pairs
+        ]
+        return pairs, list(last.saxs_group_names)
+
     def clear_builder(self) -> None:
         self.editing_index = None
-        # A new task keeps the PONI and mask files: the samples of a beamtime share them.
+        # A new task keeps the PONI and mask files (the samples of a beamtime share them)
+        # and the last sample names, ready to edit.
         calibration = self._previous_calibration_files()
+        pairs, group_names = self._previous_sample_names()
         self.reset_builder_to_defaults()
         self._loading_builder_settings = True
         try:
             for edit, value in zip((self.pil_poni_edit, self.pil_mask_edit, self.eig_poni_edit, self.eig_mask_edit), calibration):
                 edit.setText(value)
+            self._set_pair_rows(pairs)
+            self.set_saxs_group_names(group_names)
         finally:
             self._loading_builder_settings = False
-        if any(calibration):
+        if any(calibration) or pairs or any(name.strip() for name in group_names):
             self.save_builder_settings()
         self._set_builder_step(0)
         self.tabs.setCurrentIndex(0)
@@ -3367,9 +3406,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.core_spin.setToolTip(f"Detected CPU cores: {self.available_cores}")
             self.detector_mode_combo.setCurrentIndex(0)
             self.reduction_mode_combo.setCurrentIndex(0)
-            self.pair_table.setRowCount(0)
-            self._append_pair_row("10pYb", "5", "4")
-            self._append_pair_row("5pYb", "6", "4")
+            self._set_pair_rows([])
             self.saxs_name_edit.clear()
             self.set_saxs_group_names([])
             self.pil_count_label.setText("Pil300K: 0")
@@ -3925,14 +3962,17 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.empty_group_spin.setValue(task.empty_group or 0)
             self.core_spin.setValue(task.cores)
             if task.is_asaxs_mode():
-                self.pair_table.setRowCount(0)
-                for pair in task.asaxs_pairs:
-                    self._append_pair_row(
-                        pair.output_name,
-                        str(pair.sample_group),
-                        str(pair.solvent_group),
-                        "" if pair.energy_offset_ev is None else f"{pair.energy_offset_ev:g}",
-                    )
+                self._set_pair_rows(
+                    [
+                        (
+                            pair.output_name,
+                            str(pair.sample_group),
+                            str(pair.solvent_group),
+                            "" if pair.energy_offset_ev is None else f"{pair.energy_offset_ev:g}",
+                        )
+                        for pair in task.asaxs_pairs
+                    ]
+                )
             else:
                 self.saxs_name_edit.setText(task.xanos_output_name())
             self.set_saxs_group_names(list(task.saxs_group_names))

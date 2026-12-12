@@ -27,6 +27,7 @@ IQ_VIEWER_LEFT_WIDTH = 390
 IQ_VIEWER_PLOT_WIDTH = 850
 IQ_X_LABEL = r"$q$ ($\mathrm{\AA}^{-1}$)"
 IQ_Y_LABEL = r"$I(q)$ (a.u.)"
+IQ_ABSOLUTE_Y_LABEL = r"$I(q)\times CF/t$ (cm$^{-1}$)"
 PUBLICATION_COLORS = [
     "#0072B2",  # blue
     "#D55E00",  # vermillion
@@ -259,6 +260,19 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         display_row.addWidget(QtWidgets.QLabel("Max"))
         display_row.addWidget(self.max_curves_spin)
         left_layout.addLayout(display_row)
+
+        self.absolute_check = QtWidgets.QCheckBox("Absolute scale: I × CF / thickness")
+        self.absolute_check.setToolTip(
+            "Plot each curve as I × CF / thickness (cm⁻¹), with the XAnoS calibration factor (CF)\n"
+            "and sample thickness stored for that curve and energy in the HDF5, the same scaling\n"
+            "XAnoS applies to the exported .dat files.\n"
+            "Final ASAXS curves and their solvent / empty / air references carry a CF. Other curves\n"
+            "(detector averages, stitched curves, SAXS only) are plotted unscaled and marked (no CF).\n"
+            "With a background subtracted, the result is scaled with the sample's CF and thickness.\n"
+            "Plot only: exported .dat files stay unscaled with CF and Thickness in their header."
+        )
+        self.absolute_check.stateChanged.connect(self._replot_current)
+        left_layout.addWidget(self.absolute_check)
 
         action_row = QtWidgets.QHBoxLayout()
         plot_button = QtWidgets.QPushButton("Plot Selected")
@@ -744,7 +758,34 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             item.setToolTip(f"Background curve\n{curve.label}")
         item.setText(label)
 
+    def _replot_current(self, _state: int | None = None) -> None:
+        if getattr(self, "_last_plot", "selected") == "pairs":
+            self.plot_pair_outputs()
+        else:
+            self.plot_selected()
+
+    def _absolute_scaled(
+        self, record: H5CurveRecord, default_path: Path, intensity: np.ndarray, sigma: np.ndarray | None, label: str
+    ) -> tuple[np.ndarray, np.ndarray | None, str, bool]:
+        """I × CF / thickness when the box is ticked and the curve has a CF; else unchanged."""
+        if not self.absolute_check.isChecked():
+            return intensity, sigma, label, True
+        h5_path = Path(record.h5_path) if record.h5_path else default_path
+        with h5py.File(h5_path, "r") as handle:
+            factors = curve_cf_thickness(handle, record)
+        if factors is None:
+            return intensity, sigma, f"{label} (no CF)", False
+        scale = factors[0] / factors[1]
+        return intensity * scale, None if sigma is None else sigma * scale, label, True
+
+    def _set_y_label(self, unscaled: int) -> None:
+        if self.absolute_check.isChecked() and not unscaled:
+            self.ax.set_ylabel(IQ_ABSOLUTE_Y_LABEL)
+        elif self.absolute_check.isChecked():
+            self.ax.set_ylabel(r"$I(q)\times CF/t$ (cm$^{-1}$); (no CF): a.u.")
+
     def plot_selected(self) -> None:
+        self._last_plot = "selected"
         self.ax.clear()
         self._plotted_points = []
         self.coordinate_label.setText("q: -, I: -")
@@ -758,9 +799,12 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             return
         background = self._background_curve_data()
         plotted = 0
+        unscaled = 0
         try:
             for record_index in selected:
-                q, intensity, sigma, label, _record = self._prepared_curve_data(record_index, path, background)
+                q, intensity, sigma, label, record = self._prepared_curve_data(record_index, path, background)
+                intensity, sigma, label, scaled = self._absolute_scaled(record, path, intensity, sigma, label)
+                unscaled += 0 if scaled else 1
                 mask = _plot_mask(q, intensity, self.log_q_check.isChecked(), self.log_i_check.isChecked())
                 if np.count_nonzero(mask) < 2:
                     continue
@@ -776,11 +820,12 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         self.ax.set_xscale("log" if self.log_q_check.isChecked() else "linear")
         self.ax.set_yscale("log" if self.log_i_check.isChecked() else "linear")
         _apply_iq_axes_style(self.ax)
+        self._set_y_label(unscaled)
         if plotted:
             self._update_plot_legend()
         self.canvas.draw_idle()
         suffix = " with background subtraction" if background is not None else ""
-        self.status_label.setText(f"Plotted {plotted}/{len(selected)} selected curves{suffix}.")
+        self.status_label.setText(f"Plotted {plotted}/{len(selected)} selected curves{suffix}.{_absolute_note(self, unscaled)}")
 
     def export_selected_curves(self) -> None:
         path = Path(self.path_edit.text().strip())
@@ -872,6 +917,7 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         self.pair_table.setRowCount(0)
 
     def plot_pair_outputs(self) -> None:
+        self._last_plot = "pairs"
         self.ax.clear()
         self._plotted_points = []
         self.coordinate_label.setText("q: -, I: -")
@@ -886,7 +932,15 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             self.canvas.draw_idle()
             return
         plotted = 0
-        for label, q, intensity, sigma, _record, _background_label, _factor in payloads:
+        unscaled = 0
+        path = Path(self.path_edit.text().strip())
+        for label, q, intensity, sigma, record, _background_label, _factor in payloads:
+            try:
+                intensity, sigma, label, scaled = self._absolute_scaled(record, path, intensity, sigma, label)
+            except Exception as exc:  # noqa: BLE001
+                self.status_label.setText(f"Could not read CF and thickness: {exc}")
+                return
+            unscaled += 0 if scaled else 1
             mask = _plot_mask(q, intensity, self.log_q_check.isChecked(), self.log_i_check.isChecked())
             if np.count_nonzero(mask) < 2:
                 continue
@@ -899,10 +953,11 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         self.ax.set_xscale("log" if self.log_q_check.isChecked() else "linear")
         self.ax.set_yscale("log" if self.log_i_check.isChecked() else "linear")
         _apply_iq_axes_style(self.ax)
+        self._set_y_label(unscaled)
         if plotted:
             self._update_plot_legend()
         self.canvas.draw_idle()
-        self.status_label.setText(f"Plotted {plotted}/{len(payloads)} pair-subtracted output(s).")
+        self.status_label.setText(f"Plotted {plotted}/{len(payloads)} pair-subtracted output(s).{_absolute_note(self, unscaled)}")
 
     def _update_plot_legend(self, _state: int | None = None) -> None:
         legend = self.ax.get_legend()
@@ -1277,6 +1332,61 @@ def read_curve_row(handle: h5py.File, record: H5CurveRecord) -> tuple[np.ndarray
     q_row = row if q_dataset.ndim > 1 and row < q_dataset.shape[0] else 0
     q = np.asarray(q_dataset[q_row] if q_dataset.ndim > 1 else q_dataset[()], dtype=float)
     return q, intensity, sigma
+
+
+_SAMPLE_PROCESS_GROUPS = (
+    "/entry/process_02_background_subtraction/data",
+    "/entry/process_03_glassy_carbon_normalization/data",
+)
+_NORMALIZATION_FACTORS = "/entry/process_03_glassy_carbon_normalization/normalization_factors"
+
+
+def curve_cf_thickness(handle: h5py.File, record: H5CurveRecord) -> tuple[float, float] | None:
+    """The XAnoS CF and sample thickness of one curve row, or None when the HDF5 has none for it.
+
+    Only curves the CF belongs to: the ``I`` of a group that stores its own per-energy
+    ``xanos_calibration_factor`` (final ASAXS outputs and their references), and the sample
+    curves of the background-subtraction / GC-normalization stages. Never a default of 1.
+    """
+    group = handle.get(record.group_path)
+    if not isinstance(group, h5py.Group):
+        return None
+    row = int(record.row or 0)
+    cf = thickness = np.nan
+    if record.y_name == "I" and "xanos_calibration_factor" in group:
+        cf = _row_value(group["xanos_calibration_factor"], row)
+        if "sample_thickness" in group:
+            thickness = _row_value(group["sample_thickness"], row)
+        else:
+            metadata = group.parent.get("metadata")
+            if isinstance(metadata, h5py.Group) and "sample_thickness" in metadata:
+                thickness = _row_value(metadata["sample_thickness"], 0)
+    elif record.group_path in _SAMPLE_PROCESS_GROUPS and record.y_name.startswith("I_sample"):
+        factors = handle.get(_NORMALIZATION_FACTORS)
+        if isinstance(factors, h5py.Group) and "xanos_calibration_factor" in factors and "sample_thickness" in factors:
+            cf = _row_value(factors["xanos_calibration_factor"], row)
+            thickness = _row_value(factors["sample_thickness"], row)
+    if np.isfinite(cf) and cf > 0 and np.isfinite(thickness) and thickness > 0:
+        return float(cf), float(thickness)
+    return None
+
+
+def _row_value(dataset: h5py.Dataset, row: int) -> float:
+    try:
+        values = np.asarray(dataset[()], dtype=float).reshape(-1)
+    except (TypeError, ValueError):
+        return np.nan
+    if values.size == 0:
+        return np.nan
+    return float(values[row]) if row < values.size else (float(values[0]) if values.size == 1 else np.nan)
+
+
+def _absolute_note(dialog: "H5IqViewerDialog", unscaled: int) -> str:
+    if not dialog.absolute_check.isChecked():
+        return ""
+    if unscaled:
+        return f" Scaled by CF / thickness; {unscaled} without a CF plotted unscaled (no CF)."
+    return " Scaled by CF / thickness."
 
 
 def _read_curve_from_h5_path(h5_path: Path, record: H5CurveRecord) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:

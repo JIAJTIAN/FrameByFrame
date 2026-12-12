@@ -507,3 +507,91 @@ def test_sequence_summary_and_navigation_follow_selected_mode(tmp_path, monkeypa
     window._set_detector_mode("pil300k")
     assert "12,000 total" in window.sequence_summary_label.text()
     window.close()
+
+
+def _pair_rows(window) -> list[tuple[str, ...]]:
+    return [
+        tuple(window._table_text(window.pair_table, row, column) for column in range(4))
+        for row in range(window.pair_table.rowCount())
+    ]
+
+
+def test_sample_pairs_start_as_one_empty_row_without_memory(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    monkeypatch.setattr(dashboard, "LEGACY_BUILDER_SETTINGS_PATH", tmp_path / "legacy.json")
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    _app()
+    window = dashboard.DashboardWindow()
+    assert _pair_rows(window) == [("", "", "", "")]
+
+    window._set_pair_rows([("Au", "5", "4", "")])
+    window.clear_pair_rows()
+    assert _pair_rows(window) == [("", "", "", "")]
+
+    window._set_pair_rows([("Au", "5", "4", "")])
+    window.reset_builder_to_defaults()
+    assert _pair_rows(window) == [("", "", "", "")]
+
+
+def test_new_task_keeps_the_last_sample_names(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    app = _app()
+    window = dashboard.DashboardWindow()
+    window._set_pair_rows([("Au_A", "5", "4", "2"), ("Au_B", "6", "4", "")])
+    window.set_saxs_group_names(["", "film A", "film B"])
+    window.save_builder_settings()
+
+    window.clear_builder()
+    app.processEvents()
+    assert _pair_rows(window) == [("Au_A", "5", "4", "2"), ("Au_B", "6", "4", "")]
+    assert window._saxs_group_name_values[:3] == ["", "film A", "film B"]
+
+    # Remembered across a restart too. (Save now: windows left open by other tests
+    # may have flushed their own autosave into this test's settings file.)
+    window.save_builder_settings()
+    reopened = dashboard.DashboardWindow()
+    assert _pair_rows(reopened) == [("Au_A", "5", "4", "2"), ("Au_B", "6", "4", "")]
+
+    # Emptied by hand: the last queued task's names are used.
+    window.clear_pair_rows()
+    window.set_saxs_group_names([])
+    window.tasks.append(
+        TaskSpec(
+            task_name="queued",
+            raw_folder=str(tmp_path),
+            output_dir=str(tmp_path / "out"),
+            num_energies=20,
+            num_groups=13,
+            num_frames=1,
+            pil300k_poni="",
+            pil300k_mask="",
+            eig1m_poni="",
+            eig1m_mask="",
+            asaxs_pairs=[dashboard.AsaxsPair("Pt", 7, 4, energy_offset_ev=None)],
+        )
+    )
+    window.clear_builder()
+    assert _pair_rows(window) == [("Pt", "7", "4", "")]
+
+
+def test_the_old_example_pairs_are_not_taken_as_remembered_names(tmp_path, monkeypatch) -> None:
+    import json
+
+    settings = tmp_path / "builder.json"
+    settings.write_text(
+        json.dumps(
+            {
+                "pairs": [
+                    {"output_name": "10pYb", "sample_group": "5", "solvent_group": "4", "energy_offset_ev": ""},
+                    {"output_name": "5pYb", "sample_group": "6", "solvent_group": "4", "energy_offset_ev": ""},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", settings)
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    _app()
+    window = dashboard.DashboardWindow()
+    assert _pair_rows(window) == [("", "", "", "")]

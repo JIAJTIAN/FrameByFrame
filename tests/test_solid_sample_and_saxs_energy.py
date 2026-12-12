@@ -101,6 +101,7 @@ def test_saxs_only_asks_for_one_sample_name_not_pairs(tmp_path, monkeypatch) -> 
     QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     window = dashboard.DashboardWindow()
     window.raw_folder_edit.setText(str(tmp_path / "film"))
+    window._set_pair_rows([("Au", "5", "4", "")])
     window._set_reduction_mode("asaxs")
     assert not window.pair_panel.isHidden() and window.saxs_name_panel.isHidden()
 

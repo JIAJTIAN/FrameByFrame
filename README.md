@@ -57,7 +57,7 @@ flowchart TD
 
 ## 5-Step Task Builder
 
-Click **New Task** on the dashboard to open the task builder. Navigate with **Back** and **Next**; click **Add to Queue** on the last step to submit.
+Click **New Task** on the dashboard to open the task builder. Navigate with **Back** and **Next**; click **Add to Queue** on the last step to submit. A new task keeps the PONI/mask files and the last sample names (ASAXS pairs, SAXS group names), ready to edit; with nothing remembered the pair table starts with one empty row.
 
 ### Step 1 — Select Raw Data
 
@@ -137,6 +137,8 @@ The **Tools** menu at the top of the dashboard opens additional utilities withou
 A full-featured curve viewer for analysis HDF5 files. Tabs cover single frames, group averages, final curves, and Frame Stability QC. Single-frame view modes include latest frame, a specific frame, the last N frames, all frames in a group, average overlaid with individual frames, and a heatmap of frame index versus q.
 
 Navigate between energies and groups using the selectors and arrow buttons, or use Alt ← / Alt →.
+
+**Absolute scale: I × CF / thickness** plots each curve with the XAnoS calibration factor and sample thickness stored for it in the HDF5 (cm⁻¹), as XAnoS does with the exported files. Final ASAXS curves and their solvent / empty / air references carry a CF; other curves are plotted unscaled and marked *(no CF)*. Exported .dat files are not changed.
 
 ### Frame Stability QC Tab
 
