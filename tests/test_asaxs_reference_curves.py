@@ -73,6 +73,10 @@ def test_solvent_empty_and_air_are_saved_with_the_sample_calibration(tmp_path: P
 
     with h5py.File(path, "r") as handle:
         sample = handle["/entry/asaxs_outputs/Au/corrected_I_q_E"]
+        metadata = handle["/entry/asaxs_outputs/Au/metadata"]
+        cf = sample["xanos_calibration_factor"][()]
+        assert np.isfinite(cf).all() and np.allclose(metadata["xanos_calibration_factor"][()], cf)
+        assert np.allclose(metadata["energy"][()], sample["energy"][()])
         references = handle["/entry/asaxs_outputs/Au/references"]
         assert sorted(references) == ["air", "empty", "solvent"]
         for name in ("solvent", "empty", "air"):

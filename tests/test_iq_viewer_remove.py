@@ -30,14 +30,13 @@ def _write(path: Path, names: list[str], level: float) -> Path:
 def _select(dialog: H5IqViewerDialog, texts: list[str]) -> None:
     wanted = {_index(dialog, text) for text in texts}
     dialog.curve_list.clearSelection()
-    for row in range(dialog.curve_list.count()):
-        item = dialog.curve_list.item(row)
-        if item.data(QtCore.Qt.ItemDataRole.UserRole) in wanted:
+    for item in dialog._curve_items():
+        if item.data(0, QtCore.Qt.ItemDataRole.UserRole) in wanted:
             item.setSelected(True)
 
 
 def _labels(dialog: H5IqViewerDialog) -> list[str]:
-    return [dialog.curve_list.item(row).text() for row in range(dialog.curve_list.count())]
+    return [dialog.curves[int(item.data(0, QtCore.Qt.ItemDataRole.UserRole))].label for item in dialog._curve_items()]
 
 
 def _loaded(tmp_path: Path, app) -> tuple[H5IqViewerDialog, Path, Path]:
@@ -57,7 +56,7 @@ def test_remove_curves_then_reload_brings_them_back(tmp_path: Path) -> None:
     dialog, _a, _b = _loaded(tmp_path, app)
     _select(dialog, ["film2", "air1"])
     dialog.remove_selected_curves()
-    assert len(dialog.curves) == 2 and dialog.curve_list.count() == 2
+    assert len(dialog.curves) == 2 and len(dialog._curve_items()) == 2
     assert not any("film2" in text or "air1" in text for text in _labels(dialog))
     assert dialog.files_label.text() == "2 HDF5 file(s), 2 curves"
 

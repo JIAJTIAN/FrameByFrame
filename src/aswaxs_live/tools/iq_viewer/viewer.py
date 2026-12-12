@@ -73,6 +73,23 @@ class H5CurveRecord:
     y_name: str
     sigma_path: str | None
     row: int | None
+    group_index: int | None = None  # measurement group of this row, when the HDF5 says
+    energy_kev: float | None = None
+    group_role: str = ""  # e.g. "GC", "empty", "solvent", the ASAXS output name
+
+
+# Left-list sections: (key, title, open by default). Final data first.
+CURVE_CATEGORIES = (
+    ("final", "Final results", True),
+    ("references", "References (solvent, empty, air)", False),
+    ("steps", "Processing steps", False),
+    ("original", "Original data (group averages)", False),
+    ("other", "Other curves", False),
+)
+REFERENCE_TITLES = {"solvent": "solvent", "empty": "empty", "air": "air"}
+CURVE_INDEX_ROLE = QtCore.Qt.ItemDataRole.UserRole
+NODE_PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole + 1
+ITEM_TEXT_ROLE = QtCore.Qt.ItemDataRole.UserRole + 2
 
 
 @dataclass(frozen=True)
@@ -317,10 +334,20 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         background_label_row.addWidget(self.background_label, 1)
         left_layout.addLayout(background_label_row)
 
-        self.curve_list = QtWidgets.QListWidget()
+        self.curve_list = QtWidgets.QTreeWidget()
+        self.curve_list.setHeaderHidden(True)
+        self.curve_list.setColumnCount(1)
+        self.curve_list.setUniformRowHeights(True)
         self.curve_list.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.curve_list.itemClicked.connect(self._maybe_set_clicked_background)
-        self.curve_list.itemDoubleClicked.connect(lambda _item: self.plot_selected())
+        self.curve_list.setToolTip(
+            "Curves grouped by what they are: final results first, then the solvent / empty / air\n"
+            "references, the processing steps and the original group averages.\n"
+            "Select a group heading to plot every curve in it (up to Max)."
+        )
+        self.curve_list.itemClicked.connect(lambda item, _column=0: self._maybe_set_clicked_background(item))
+        self.curve_list.itemDoubleClicked.connect(
+            lambda item, _column=0: self.plot_selected() if item.data(0, CURVE_INDEX_ROLE) is not None else None
+        )
         self.curve_list.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.curve_list.customContextMenuRequested.connect(self._show_curve_list_menu)
         delete_shortcut = QtGui.QShortcut(QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.Delete), self.curve_list)
@@ -554,6 +581,9 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         files_action = menu.addAction("Remove whole HDF5 file(s) of the selection", self.remove_selected_files)
         curves_action.setEnabled(count > 0)
         files_action.setEnabled(count > 0)
+        menu.addSeparator()
+        menu.addAction("Expand all", self.curve_list.expandAll)
+        menu.addAction("Collapse all", self.curve_list.collapseAll)
         menu.exec(self.curve_list.viewport().mapToGlobal(position))
 
     def remove_selected_curves(self) -> None:
@@ -606,10 +636,36 @@ class H5IqViewerDialog(QtWidgets.QDialog):
 
     def _select_curve_indices(self, indices: list[int]) -> None:
         wanted = set(indices)
-        for row in range(self.curve_list.count()):
-            item = self.curve_list.item(row)
-            if item.data(QtCore.Qt.ItemDataRole.UserRole) in wanted:
+        for item in self._curve_items():
+            if item.data(0, CURVE_INDEX_ROLE) in wanted:
                 item.setSelected(True)
+
+    def _curve_items(self) -> list[QtWidgets.QTreeWidgetItem]:
+        """Every curve row of the left tree, in display order (group headings left out)."""
+        items: list[QtWidgets.QTreeWidgetItem] = []
+
+        def walk(item: QtWidgets.QTreeWidgetItem) -> None:
+            if item.data(0, CURVE_INDEX_ROLE) is not None:
+                items.append(item)
+            for child in range(item.childCount()):
+                walk(item.child(child))
+
+        for top in range(self.curve_list.topLevelItemCount()):
+            walk(self.curve_list.topLevelItem(top))
+        return items
+
+    def _node_items(self) -> list[QtWidgets.QTreeWidgetItem]:
+        nodes: list[QtWidgets.QTreeWidgetItem] = []
+
+        def walk(item: QtWidgets.QTreeWidgetItem) -> None:
+            if item.data(0, CURVE_INDEX_ROLE) is None:
+                nodes.append(item)
+                for child in range(item.childCount()):
+                    walk(item.child(child))
+
+        for top in range(self.curve_list.topLevelItemCount()):
+            walk(self.curve_list.topLevelItem(top))
+        return nodes
 
     def _remap_pair_rows(self, old_keys: list[tuple[str, str, int | None]]) -> None:
         """After Reload, point pair rows at the same curves again; drop rows whose curve is gone."""
@@ -659,23 +715,76 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         self._frame_stability_source_dirty = False
 
     def _refill_curve_list(self, select_first: bool = False) -> None:
+        """Rebuild the left tree: final results, references, processing steps, original data."""
         if not isinstance(select_first, bool):
             select_first = False
         needle = self.filter_edit.text().strip().lower()
         source = self.source_combo.currentData() or "all"
+        # Keep what the user opened or closed, unless a new file was just opened.
+        expanded = {} if select_first else {
+            node.data(0, NODE_PATH_ROLE): node.isExpanded() for node in self._node_items()
+        }
         self.curve_list.clear()
+        base = self._base_curves if len(self._base_curves) == len(self.curves) else self.curves
+        final_files = {curve.h5_path or "" for curve in base if _is_final_record(curve)}
+        placed: list[tuple[int, H5CurveRecord, str, list[tuple[str, str]], str]] = []
         for index, curve in enumerate(self.curves):
             if not _curve_matches_source(curve, source):
                 continue
-            if needle and needle not in curve.label.lower() and needle not in curve.group_path.lower():
+            category, nodes, leaf = curve_tree_place(base[index], final_files)
+            if needle:
+                text = " ".join([curve.label, curve.group_path, leaf] + [title for _key, title in nodes]).lower()
+                if needle not in text:
+                    continue
+            placed.append((index, curve, category, nodes, leaf))
+        files_in = {}
+        for _index, curve, category, _nodes, _leaf in placed:
+            files_in.setdefault(category, set()).add(curve.h5_path or "")
+        prefixes = _file_prefixes([curve.h5_path for curve in self.curves if curve.h5_path])
+        bold = QtGui.QFont(self.curve_list.font())
+        bold.setBold(True)
+        for category, title, open_default in CURVE_CATEGORIES:
+            rows = [row for row in placed if row[2] == category]
+            if not rows:
                 continue
-            item = QtWidgets.QListWidgetItem(curve.label)
-            item.setData(QtCore.Qt.ItemDataRole.UserRole, index)
-            self._style_curve_list_item(item, curve)
-            self.curve_list.addItem(item)
+            top = _tree_node(title, (category,))
+            top.setFont(0, bold)
+            self.curve_list.addTopLevelItem(top)
+            made: dict[tuple[str, ...], QtWidgets.QTreeWidgetItem] = {}
+            for index, curve, _category, nodes, leaf in rows:
+                if len(files_in[category]) > 1:
+                    h5 = curve.h5_path or ""
+                    nodes = [(f"file:{h5}", prefixes.get(h5, Path(h5).stem or "file"))] + nodes
+                parent, path = top, (category,)
+                for key, node_title in nodes:
+                    path = path + (key,)
+                    node = made.get(path)
+                    if node is None:
+                        node = made[path] = _tree_node(node_title, path)
+                        parent.addChild(node)
+                    parent = node
+                item = QtWidgets.QTreeWidgetItem()
+                item.setData(0, CURVE_INDEX_ROLE, index)
+                item.setData(0, ITEM_TEXT_ROLE, leaf)
+                self._style_curve_list_item(item, curve)
+                parent.addChild(item)
+            _fold_single_curve_nodes(top)
+            _label_node_counts(top)
+        for node in self._node_items():
+            path = node.data(0, NODE_PATH_ROLE)
+            if needle:
+                node.setExpanded(True)
+            elif path in expanded:
+                node.setExpanded(expanded[path])
+            else:
+                category = str(path).split(NODE_PATH_SEPARATOR, 1)[0]
+                node.setExpanded(next((opened for key, _t, opened in CURVE_CATEGORIES if key == category), False))
+        self._refresh_curve_list_marks()
         if select_first:
-            if self.curve_list.count():
-                self.curve_list.item(0).setSelected(True)
+            items = self._curve_items()
+            if items:
+                items[0].setSelected(True)
+                self.curve_list.scrollToItem(items[0])
 
     def select_background(self) -> None:
         self._saved_sample_selection = self._selected_curve_indices()
@@ -692,10 +801,10 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         self._refresh_curve_list_marks()
         self.plot_selected()
 
-    def _maybe_set_clicked_background(self, item: QtWidgets.QListWidgetItem) -> None:
+    def _maybe_set_clicked_background(self, item: QtWidgets.QTreeWidgetItem) -> None:
         if not self._background_pick_mode:
             return
-        value = item.data(QtCore.Qt.ItemDataRole.UserRole)
+        value = item.data(0, CURVE_INDEX_ROLE)
         if value is None:
             return
         self._set_background_from_record_index(int(value))
@@ -730,33 +839,29 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         self.curve_list.blockSignals(True)
         self.curve_list.clearSelection()
         saved = set(self._saved_sample_selection)
-        for row in range(self.curve_list.count()):
-            item = self.curve_list.item(row)
-            record_index = item.data(QtCore.Qt.ItemDataRole.UserRole)
+        for item in self._curve_items():
+            record_index = item.data(0, CURVE_INDEX_ROLE)
             if record_index in saved and not self._is_background_record(self.curves[int(record_index)]):
                 item.setSelected(True)
         self.curve_list.blockSignals(False)
 
     def _refresh_curve_list_marks(self) -> None:
-        for row in range(self.curve_list.count()):
-            item = self.curve_list.item(row)
-            record_index = item.data(QtCore.Qt.ItemDataRole.UserRole)
-            if record_index is None:
-                continue
+        for item in self._curve_items():
+            record_index = item.data(0, CURVE_INDEX_ROLE)
             self._style_curve_list_item(item, self.curves[int(record_index)])
 
     def _is_background_record(self, curve: H5CurveRecord) -> bool:
         return self.background_record_key is not None and _record_key(curve) == self.background_record_key
 
-    def _style_curve_list_item(self, item: QtWidgets.QListWidgetItem, curve: H5CurveRecord) -> None:
-        label = curve.label
-        item.setBackground(QtGui.QBrush())
-        item.setToolTip(curve.label)
+    def _style_curve_list_item(self, item: QtWidgets.QTreeWidgetItem, curve: H5CurveRecord) -> None:
+        label = item.data(0, ITEM_TEXT_ROLE) or curve.label
+        item.setBackground(0, QtGui.QBrush())
+        item.setToolTip(0, curve.label)
         if self._is_background_record(curve):
-            label = f"[BG] {curve.label}"
-            item.setBackground(QtGui.QColor("#fff2a8"))
-            item.setToolTip(f"Background curve\n{curve.label}")
-        item.setText(label)
+            label = f"[BG] {label}"
+            item.setBackground(0, QtGui.QColor("#fff2a8"))
+            item.setToolTip(0, f"Background curve\n{curve.label}")
+        item.setText(0, label)
 
     def _replot_current(self, _state: int | None = None) -> None:
         if getattr(self, "_last_plot", "selected") == "pairs":
@@ -775,6 +880,7 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             factors = curve_cf_thickness(handle, record)
         if factors is None:
             return intensity, sigma, f"{label} (no CF)", False
+        self._plotted_factors.append(factors)
         scale = factors[0] / factors[1]
         return intensity * scale, None if sigma is None else sigma * scale, label, True
 
@@ -786,6 +892,7 @@ class H5IqViewerDialog(QtWidgets.QDialog):
 
     def plot_selected(self) -> None:
         self._last_plot = "selected"
+        self._plotted_factors: list[tuple[float, float]] = []
         self.ax.clear()
         self._plotted_points = []
         self.coordinate_label.setText("q: -, I: -")
@@ -800,9 +907,11 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         background = self._background_curve_data()
         plotted = 0
         unscaled = 0
+        with_file = len({self.curves[index].h5_path for index in selected}) > 1
         try:
             for record_index in selected:
                 q, intensity, sigma, label, record = self._prepared_curve_data(record_index, path, background)
+                label = self._legend_label(record_index, with_file, background is not None)
                 intensity, sigma, label, scaled = self._absolute_scaled(record, path, intensity, sigma, label)
                 unscaled += 0 if scaled else 1
                 mask = _plot_mask(q, intensity, self.log_q_check.isChecked(), self.log_i_check.isChecked())
@@ -892,7 +1001,7 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             return
         elif len(selected) >= 2:
             current_item = self.curve_list.currentItem()
-            current_index = current_item.data(QtCore.Qt.ItemDataRole.UserRole) if current_item is not None else None
+            current_index = current_item.data(0, CURVE_INDEX_ROLE) if current_item is not None else None
             sample_index = int(current_index) if current_index in selected else selected[0]
             background_candidates = [index for index in selected if index != sample_index]
             background_index = background_candidates[0]
@@ -918,6 +1027,7 @@ class H5IqViewerDialog(QtWidgets.QDialog):
 
     def plot_pair_outputs(self) -> None:
         self._last_plot = "pairs"
+        self._plotted_factors = []
         self.ax.clear()
         self._plotted_points = []
         self.coordinate_label.setText("q: -, I: -")
@@ -1015,8 +1125,22 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         self.status_label.setText(f"Exported {len(targets)} pair-subtracted output(s).")
 
     def _selected_curve_indices(self) -> list[int]:
-        rows = sorted({index.row() for index in self.curve_list.selectedIndexes()})
-        return [int(self.curve_list.item(row).data(QtCore.Qt.ItemDataRole.UserRole)) for row in rows]
+        """Selected curves in display order; a selected group heading stands for all its curves."""
+        indices: list[int] = []
+        seen: set[int] = set()
+
+        def walk(item: QtWidgets.QTreeWidgetItem, inherited: bool) -> None:
+            selected = inherited or item.isSelected()
+            value = item.data(0, CURVE_INDEX_ROLE)
+            if value is not None and selected and int(value) not in seen:
+                seen.add(int(value))
+                indices.append(int(value))
+            for child in range(item.childCount()):
+                walk(item.child(child), selected)
+
+        for top in range(self.curve_list.topLevelItemCount()):
+            walk(self.curve_list.topLevelItem(top), False)
+        return indices
 
     def _append_pair_row(self, sample_index: int, background_index: int) -> None:
         sample = self.curves[sample_index]
@@ -1083,6 +1207,19 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             if _record_key(curve) == key:
                 return index
         return None
+
+    def _legend_label(self, record_index: int, with_file: bool, subtracted: bool) -> str:
+        """Short legend text, the names shown in the tree: "Mo132-2 · 8.4440 keV  (#001)"."""
+        base = self._base_curves[record_index] if len(self._base_curves) == len(self.curves) else self.curves[record_index]
+        final_files = {curve.h5_path or "" for curve in self._base_curves if _is_final_record(curve)}
+        _category, nodes, leaf = curve_tree_place(base, final_files)
+        label = " · ".join([title for _key, title in nodes] + [leaf])
+        if with_file and base.h5_path:
+            prefix = _file_prefixes([curve.h5_path for curve in self.curves if curve.h5_path]).get(base.h5_path, "")
+            label = f"{Path(prefix).name} | {label}" if prefix else label
+        if subtracted:
+            label += f" - {self.background_factor_spin.value():.5g} x BG"
+        return label
 
     def _prepared_curve_data(
         self,
@@ -1277,6 +1414,7 @@ class H5StructureViewerDialog(QtWidgets.QDialog):
 
 def discover_iq_curves(handle: h5py.File, source_path: Path | None = None, source_label: str = "") -> list[H5CurveRecord]:
     records: list[H5CurveRecord] = []
+    roles = group_roles(handle)
 
     def visitor(name: str, obj: h5py.Group | h5py.Dataset) -> None:
         if not isinstance(obj, h5py.Group):
@@ -1297,6 +1435,7 @@ def discover_iq_curves(handle: h5py.File, source_path: Path | None = None, sourc
                 label = _curve_label(obj, y_name, row_index, energy)
                 if source_label:
                     label = f"{source_label} | {label}"
+                group_index = _row_number(obj, "group_index", row_index)
                 records.append(
                     H5CurveRecord(
                         label=label,
@@ -1307,6 +1446,9 @@ def discover_iq_curves(handle: h5py.File, source_path: Path | None = None, sourc
                         y_name=y_name,
                         sigma_path=sigma_path,
                         row=row_index,
+                        group_index=group_index,
+                        energy_kev=_row_energy(obj, energy, row_index),
+                        group_role=roles.get(group_index, "") if group_index is not None else "",
                     )
                 )
 
@@ -1334,6 +1476,174 @@ def read_curve_row(handle: h5py.File, record: H5CurveRecord) -> tuple[np.ndarray
     return q, intensity, sigma
 
 
+def _row_number(group: h5py.Group, name: str, row: int | None) -> int | None:
+    """An integer per curve row (dataset) or per curve (attribute), e.g. group_index."""
+    value: object = None
+    child = group.get(name)
+    try:
+        if isinstance(child, h5py.Dataset):
+            values = np.asarray(child[()]).reshape(-1)
+            if values.size:
+                value = values[row] if row is not None and row < values.size else (values[0] if values.size == 1 else None)
+        elif name in group.attrs:
+            value = np.asarray(group.attrs[name]).reshape(-1)[0]
+        return None if value is None else int(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+
+
+def _row_energy(group: h5py.Group, energy: object, row: int | None) -> float | None:
+    value: object = None
+    try:
+        if isinstance(energy, h5py.Dataset) and energy.ndim <= 1 and energy.size:
+            values = np.asarray(energy[()], dtype=float).reshape(-1)
+            value = values[row] if row is not None and row < values.size else (values[0] if values.size == 1 else None)
+        elif "energy_kev" in group.attrs:
+            value = float(np.asarray(group.attrs["energy_kev"]).reshape(-1)[0])
+        value = None if value is None else float(value)
+    except (TypeError, ValueError, IndexError):
+        return None
+    return value if value is not None and np.isfinite(value) else None
+
+
+def group_roles(handle: h5py.File) -> dict[int, str]:
+    """What each measurement group is, from the task (GC, air, empty, ASAXS samples and solvents)."""
+    roles: dict[int, list[str]] = {}
+
+    def add(raw: object, name: str) -> None:
+        try:
+            group = int(np.asarray(raw).reshape(-1)[0])
+        except (TypeError, ValueError, IndexError):
+            return
+        if group > 0 and name and name not in roles.setdefault(group, []):
+            roles[group].append(name)
+
+    task_roles = handle.get("/entry/task/sample_roles")
+    if isinstance(task_roles, h5py.Group):
+        for key, name in (("gc_group", "GC"), ("air_group", "air"), ("empty_group", "empty")):
+            if isinstance(task_roles.get(key), h5py.Dataset):
+                add(task_roles[key][()], name)
+        pairs = task_roles.get("asaxs_pairs")
+        for item in pairs.values() if isinstance(pairs, h5py.Group) else ():
+            if not isinstance(item, h5py.Group):
+                continue
+            if isinstance(item.get("sample_group"), h5py.Dataset):
+                name = _value_preview(item["output_name"][()]) if isinstance(item.get("output_name"), h5py.Dataset) else "sample"
+                add(item["sample_group"][()], name)
+            if isinstance(item.get("solvent_group"), h5py.Dataset):
+                add(item["solvent_group"][()], "solvent")
+    outputs = handle.get("/entry/asaxs_outputs")
+    for output in outputs.values() if isinstance(outputs, h5py.Group) else ():
+        metadata = output.get("metadata") if isinstance(output, h5py.Group) else None
+        if not isinstance(metadata, h5py.Group):
+            continue
+        for key, name in (
+            ("gc_group", "GC"),
+            ("air_group", "air"),
+            ("empty_group", "empty"),
+            ("sample_group", str(output.attrs.get("output_name", output.name.rsplit("/", 1)[-1]))),
+            ("solvent_group", "solvent"),
+        ):
+            if isinstance(metadata.get(key), h5py.Dataset):
+                add(metadata[key][()], name)
+    return {group: " / ".join(names) for group, names in roles.items()}
+
+
+NODE_PATH_SEPARATOR = "\x1f"
+
+
+def _is_final_record(record: H5CurveRecord) -> bool:
+    path = record.group_path
+    return path.startswith("/entry/asaxs_outputs/") and "/references/" not in path or path.startswith("/entry/final/")
+
+
+def curve_tree_place(record: H5CurveRecord, final_files: set[str]) -> tuple[str, list[tuple[str, str]], str]:
+    """Where a curve goes in the left tree: (section, [(node key, node title), ...], row text).
+
+    Final results come first: the ASAXS outputs (or, for a SAXS-only task whose file has
+    none, the stitched group averages). References, processing steps and the original
+    group averages follow in their own sections.
+    """
+    parts = record.group_path.strip("/").split("/")
+    y_name = record.y_name
+    leaf = _tree_leaf_text(record)
+    group_node = [(f"group:{record.group_index}", _group_title(record))] if record.group_index is not None else []
+    if parts[:2] == ["entry", "asaxs_outputs"] and len(parts) >= 3:
+        name = parts[2]
+        if len(parts) >= 5 and parts[3] == "references":
+            reference = parts[4]
+            return "references", [(f"output:{name}", name), (f"reference:{reference}", REFERENCE_TITLES.get(reference, reference))], leaf
+        extra = [] if y_name == "I" else [(f"y:{y_name}", y_name)]
+        return "final", [(f"output:{name}", name)] + extra, leaf
+    if parts[:2] == ["entry", "final"]:
+        return "final", [("legacy", "Legacy final")], leaf
+    if "process_03_glassy_carbon_normalization" in parts:
+        return "steps", [(f"gc:{y_name}", f"GC normalized · {_short_y_name(y_name)}")], leaf
+    if "process_02_background_subtraction" in parts:
+        return "steps", [(f"bg:{y_name}", f"Background corrected · {_short_y_name(y_name)}")], leaf
+    if "stitched_averages" in parts:
+        if (record.h5_path or "") in final_files:
+            return "original", [("stitched", "Stitched group averages")] + group_node, leaf
+        return "final", group_node or [("stitched", "Stitched curves")], leaf
+    if "process_01_reduction" in parts:
+        title = "Detector group averages" + ("" if y_name == "I" else f" · {y_name}")
+        return "original", [(f"detector:{y_name}", title)] + group_node, leaf
+    return "other", [(f"other:{record.group_path}:{y_name}", f"{_friendly_group_label(record.group_path)} · {y_name}")], leaf
+
+
+def _group_title(record: H5CurveRecord) -> str:
+    title = f"Group {record.group_index}"
+    return f"{title} · {record.group_role}" if record.group_role else title
+
+
+def _short_y_name(y_name: str) -> str:
+    text = y_name[2:] if y_name.startswith("I_") else y_name
+    for suffix in ("_normalized", "_corrected"):
+        if text.endswith(suffix):
+            text = text[: -len(suffix)]
+    return {"gc": "GC"}.get(text, text)
+
+
+def _tree_leaf_text(record: H5CurveRecord) -> str:
+    energy = f"{record.energy_kev:.4f} keV" if record.energy_kev is not None else ""
+    if record.row is not None:
+        number = f"#{record.row + 1:03d}"
+        return f"{energy}  ({number})" if energy else number
+    return energy or record.group_path.rsplit("/", 1)[-1]
+
+
+def _tree_node(title: str, path: tuple[str, ...]) -> QtWidgets.QTreeWidgetItem:
+    node = QtWidgets.QTreeWidgetItem([title])
+    node.setData(0, NODE_PATH_ROLE, NODE_PATH_SEPARATOR.join(path))
+    node.setData(0, ITEM_TEXT_ROLE, title)
+    return node
+
+
+def _fold_single_curve_nodes(item: QtWidgets.QTreeWidgetItem) -> None:
+    """A heading holding just one curve is replaced by that curve ("Group 3 · empty · 8.9440 keV")."""
+    for row in reversed(range(item.childCount())):
+        child = item.child(row)
+        if child.data(0, CURVE_INDEX_ROLE) is not None:
+            continue
+        _fold_single_curve_nodes(child)
+        if child.childCount() == 1 and child.child(0).data(0, CURVE_INDEX_ROLE) is not None:
+            leaf = child.takeChild(0)
+            text = f"{child.data(0, ITEM_TEXT_ROLE)} · {leaf.data(0, ITEM_TEXT_ROLE)}"
+            leaf.setData(0, ITEM_TEXT_ROLE, text)
+            leaf.setText(0, text)  # the [BG] mark is put back by _refresh_curve_list_marks
+            item.takeChild(row)
+            item.insertChild(row, leaf)
+
+
+def _label_node_counts(item: QtWidgets.QTreeWidgetItem) -> int:
+    count = 0
+    for row in range(item.childCount()):
+        child = item.child(row)
+        count += 1 if child.data(0, CURVE_INDEX_ROLE) is not None else _label_node_counts(child)
+    item.setText(0, f"{item.data(0, ITEM_TEXT_ROLE)}  ({count})")
+    return count
+
+
 _SAMPLE_PROCESS_GROUPS = (
     "/entry/process_02_background_subtraction/data",
     "/entry/process_03_glassy_carbon_normalization/data",
@@ -1354,18 +1664,30 @@ def curve_cf_thickness(handle: h5py.File, record: H5CurveRecord) -> tuple[float,
     row = int(record.row or 0)
     cf = thickness = np.nan
     if record.y_name == "I" and "xanos_calibration_factor" in group:
-        cf = _row_value(group["xanos_calibration_factor"], row)
-        if "sample_thickness" in group:
-            thickness = _row_value(group["sample_thickness"], row)
-        else:
-            metadata = group.parent.get("metadata")
-            if isinstance(metadata, h5py.Group) and "sample_thickness" in metadata:
-                thickness = _row_value(metadata["sample_thickness"], 0)
+        return group_row_cf_thickness(group, row)
     elif record.group_path in _SAMPLE_PROCESS_GROUPS and record.y_name.startswith("I_sample"):
         factors = handle.get(_NORMALIZATION_FACTORS)
         if isinstance(factors, h5py.Group) and "xanos_calibration_factor" in factors and "sample_thickness" in factors:
             cf = _row_value(factors["xanos_calibration_factor"], row)
             thickness = _row_value(factors["sample_thickness"], row)
+    if np.isfinite(cf) and cf > 0 and np.isfinite(thickness) and thickness > 0:
+        return float(cf), float(thickness)
+    return None
+
+
+def group_row_cf_thickness(group: h5py.Group | None, row: int) -> tuple[float, float] | None:
+    """CF and thickness of one row of a group that stores ``xanos_calibration_factor`` per row
+    (an ASAXS ``corrected_I_q_E`` or reference curve), or None when it has no usable CF."""
+    if not isinstance(group, h5py.Group) or "xanos_calibration_factor" not in group:
+        return None
+    cf = _row_value(group["xanos_calibration_factor"], row)
+    thickness = np.nan
+    if "sample_thickness" in group:
+        thickness = _row_value(group["sample_thickness"], row)
+    else:
+        metadata = group.parent.get("metadata")
+        if isinstance(metadata, h5py.Group) and "sample_thickness" in metadata:
+            thickness = _row_value(metadata["sample_thickness"], 0)
     if np.isfinite(cf) and cf > 0 and np.isfinite(thickness) and thickness > 0:
         return float(cf), float(thickness)
     return None
@@ -1384,9 +1706,18 @@ def _row_value(dataset: h5py.Dataset, row: int) -> float:
 def _absolute_note(dialog: "H5IqViewerDialog", unscaled: int) -> str:
     if not dialog.absolute_check.isChecked():
         return ""
+    factors = getattr(dialog, "_plotted_factors", [])
+    used = f" ({_factor_range('CF', [cf for cf, _t in factors])}, {_factor_range('t', [t for _cf, t in factors])} cm)" if factors else ""
     if unscaled:
-        return f" Scaled by CF / thickness; {unscaled} without a CF plotted unscaled (no CF)."
-    return " Scaled by CF / thickness."
+        return f" Scaled by CF / thickness{used}; {unscaled} without a CF plotted unscaled (no CF)."
+    return f" Scaled by CF / thickness{used}."
+
+
+def _factor_range(name: str, values: list[float]) -> str:
+    low, high = min(values), max(values)
+    if np.isclose(low, high, rtol=1e-6):
+        return f"{name} = {low:.5g}"
+    return f"{name} = {low:.5g} to {high:.5g}"
 
 
 def _read_curve_from_h5_path(h5_path: Path, record: H5CurveRecord) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
@@ -1400,6 +1731,22 @@ def _read_curve_from_h5_path(h5_path: Path, record: H5CurveRecord) -> tuple[np.n
     if sigma is not None:
         sigma = np.asarray(sigma, dtype=float).reshape(-1)[:n]
     return q, intensity, sigma
+
+
+def _file_prefixes(paths: list[str]) -> dict[str, str]:
+    """Each file's path relative to the folder all of them share, without .h5."""
+    files = sorted(set(paths))
+    if not files:
+        return {}
+    try:
+        common = os.path.commonpath([str(Path(path).parent) for path in files])
+    except ValueError:  # different drives
+        common = ""
+    prefixes: dict[str, str] = {}
+    for path in files:
+        prefix = _source_label(Path(common), Path(path)) if common else Path(path).stem
+        prefixes[path] = prefix[: -len(".hdf5")] if prefix.endswith(".hdf5") else prefix
+    return prefixes
 
 
 def _with_file_labels(records: list[H5CurveRecord]) -> list[H5CurveRecord]:
@@ -1699,6 +2046,9 @@ def _dataset_metadata_value(dataset: h5py.Dataset) -> str:
     try:
         if dataset.shape == () or dataset.size <= 8:
             return _value_preview(dataset[()])
+        if dataset.ndim == 1 and dataset.size <= 64 and np.issubdtype(dataset.dtype, np.number):
+            # Per-energy values such as the XAnoS CF: show them all.
+            return "[" + ", ".join(f"{value:.6g}" for value in np.asarray(dataset[()], dtype=float)) + "]"
     except Exception:  # noqa: BLE001
         pass
     return f"shape={dataset.shape}, dtype={dataset.dtype}"

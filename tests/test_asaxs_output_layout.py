@@ -66,8 +66,11 @@ def test_named_output_metadata_holds_typed_per_sample_scalars(tmp_path: Path) ->
         assert metadata["sample_thickness"][()] == 0.15
         assert metadata["gc_group"][()].decode() == "unknown"
         assert metadata["output_name"][()].decode() == "P5W30 Zn60mM"
-        for per_energy in ("xanos_calibration_factor", "absolute_scale_factor", "fluorescence_background", "water_group"):
+        for per_energy in ("fluorescence_background", "water_group"):
             assert per_energy not in metadata
+        # 6.8.0: the per-energy CF is also kept in metadata, one value per row of corrected_I_q_E.
+        assert np.allclose(metadata["xanos_calibration_factor"][()], [1.1, 1.2])
+        assert np.allclose(metadata["absolute_scale_factor"][()], [1.1 / 0.15, 1.2 / 0.15])
 
         data = handle["/entry/asaxs_outputs/P5W30_Zn60mM/corrected_I_q_E"]
         assert np.allclose(data["xanos_calibration_factor"][()], [1.1, 1.2])

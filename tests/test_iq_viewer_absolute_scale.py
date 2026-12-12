@@ -62,15 +62,15 @@ def test_ticking_the_box_replots_in_absolute_units(app, tmp_path: Path) -> None:
     dialog.open_file(path)
     for _ in range(200):
         app.processEvents()
-        if dialog.h5_load_worker is None and dialog.curve_list.count():
+        if dialog.h5_load_worker is None and dialog._curve_items():
             break
         if dialog.h5_load_worker is not None:
             dialog.h5_load_worker.wait(50)
-    curves = [dialog.curves[int(dialog.curve_list.item(i).data(256))] for i in range(dialog.curve_list.count())]
-    rows = {curve.group_path + str(curve.row): i for i, curve in enumerate(curves)}
+    items = dialog._curve_items()
+    rows = {dialog.curves[int(item.data(0, 256))].group_path + str(dialog.curves[int(item.data(0, 256))].row): item for item in items}
     dialog.curve_list.clearSelection()
     for key in ("/entry/asaxs_outputs/Au/corrected_I_q_E1", "/entry/stitched_averages/curves/curve_0001None"):
-        dialog.curve_list.item(rows[key]).setSelected(True)
+        rows[key].setSelected(True)
     dialog.plot_selected()
     before = {line.get_label(): line.get_ydata()[0] for line in dialog.ax.get_lines()}
     assert sorted(before.values()) == [1.0, 2.0]

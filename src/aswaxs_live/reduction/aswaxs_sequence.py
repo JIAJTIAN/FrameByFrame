@@ -1975,7 +1975,8 @@ def _write_named_asaxs_outputs(analysis_path: Path, final_outputs: list[FinalOut
             data.create_dataset("absolute_scale_factor", data=_float_or_nan_array([item.metadata.get("absolute_scale_factor") for item in outputs]))
             data.create_dataset("sample_thickness", data=np.asarray([item.metadata.get("sample_thickness", np.nan) for item in outputs], dtype=float))
             data.create_dataset("fluorescence_background", data=np.asarray([item.metadata.get("fluorescence_background", 0.0) or 0.0 for item in outputs], dtype=float))
-            # Per-energy factors live as arrays in corrected_I_q_E; metadata holds per-sample scalars only.
+            # Per-energy factors are arrays in corrected_I_q_E (one per row) and, so the CF is
+            # found where people look for it, also in metadata next to the per-sample scalars.
             first = outputs[0].metadata
             metadata = group.create_group("metadata")
             for key, value in (
@@ -1990,6 +1991,13 @@ def _write_named_asaxs_outputs(analysis_path: Path, final_outputs: list[FinalOut
                 ("xanos_scale_formula", first.get("xanos_scale_formula")),
             ):
                 _write_metadata_scalar(metadata, key, value)
+            for key in ("energy", "energy_index", "xanos_calibration_factor", "absolute_scale_factor"):
+                metadata.create_dataset(key, data=data[key][()])
+            metadata["energy"].attrs["units"] = "keV"
+            metadata["xanos_calibration_factor"].attrs["description"] = (
+                "XAnoS CF per energy (GC - Air), one value per row of corrected_I_q_E and of every "
+                "reference curve; I_absolute = I * CF / sample_thickness."
+            )
             _write_reference_curves(group, outputs)
 
 

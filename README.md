@@ -125,6 +125,7 @@ The right panel of the dashboard plots I(q) curves for the selected task as it r
 - Click to plot one curve; Ctrl-click to overlay multiple; Shift-click to select a range.
 - Axes use log-q / log-I by default with interactive zoom and coordinate readout.
 - **Auto-refresh** keeps the curve list current without disturbing manually selected plots.
+- **× CF / thickness** (Final Reduced Curves panel) plots the final ASAXS curves as I × CF / thickness in cm⁻¹, with each curve's own CF per energy; the status line shows the CF range and thickness used. SAXS-only results have no CF and are marked *(no CF)*.
 
 ---
 
@@ -138,7 +139,18 @@ A full-featured curve viewer for analysis HDF5 files. Tabs cover single frames, 
 
 Navigate between energies and groups using the selectors and arrow buttons, or use Alt ← / Alt →.
 
-**Absolute scale: I × CF / thickness** plots each curve with the XAnoS calibration factor and sample thickness stored for it in the HDF5 (cm⁻¹), as XAnoS does with the exported files. Final ASAXS curves and their solvent / empty / air references carry a CF; other curves are plotted unscaled and marked *(no CF)*. Exported .dat files are not changed.
+The curve list is a tree, final data first:
+
+- **Final results** (open): each ASAXS output with its energies. For a SAXS-only task, the stitched group averages.
+- **References (solvent, empty, air)**: per output, Solvent − Empty, Empty and Air at every energy.
+- **Processing steps**: background-corrected and GC-normalized curves.
+- **Original data (group averages)**: stitched and per-detector group averages, by group ("Group 3 · empty").
+
+Select a heading to plot every curve in it (up to Max). Filter matches names in the tree too. Plot legends use the tree names ("Mo132-2 · air · 8.8246 keV"). Right-click: Expand all / Collapse all.
+
+**Absolute scale: I × CF / thickness** plots each curve with the XAnoS calibration factor and sample thickness stored for it in the HDF5 (cm⁻¹), as XAnoS does with the exported files. Final ASAXS curves and their solvent / empty / air references carry a CF; other curves are plotted unscaled and marked *(no CF)*. The status line shows the CF and thickness used. Exported .dat files are not changed.
+
+The per-energy CF is stored in `corrected_I_q_E/xanos_calibration_factor` and, from 6.8.0, also in `/entry/asaxs_outputs/<name>/metadata` (with `energy`, `energy_index`, `absolute_scale_factor`). Files made before 6.8.0 have it in `corrected_I_q_E` only (the viewer and Dashboard read it from there); **Redo Analysis** adds it to metadata.
 
 ### Frame Stability QC Tab
 

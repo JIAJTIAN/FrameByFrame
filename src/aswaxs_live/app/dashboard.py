@@ -34,6 +34,7 @@ _pg_gi.GraphicsItem._updateView = _pg_updateView_silent
 
 from aswaxs_live.tools.iq_viewer import H5IqViewerDialog
 from aswaxs_live.tools.iq_viewer import H5StructureViewerDialog
+from aswaxs_live.tools.iq_viewer.viewer import group_row_cf_thickness
 from aswaxs_live.tools.rack_builder import RackBuilderDialog
 from aswaxs_live.tools.linkers.sample_position import SamplePositionBridgeError, launch_sample_position_app
 from aswaxs_live.tools.linkers.xanos import XAnoSLinkerError as XAnoSBridgeError, open_xanos_components_window
@@ -1677,6 +1678,15 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.curve_log_y_check.setChecked(True)
         self.curve_log_y_check.stateChanged.connect(self.refresh_current_curves)
         controls.addWidget(self.curve_log_y_check)
+
+        self.curve_absolute_check = QtWidgets.QCheckBox("× CF / thickness")
+        self.curve_absolute_check.setToolTip(
+            "Plot the final ASAXS curves as I × CF / thickness (cm⁻¹), with the XAnoS calibration\n"
+            "factor (CF) and sample thickness stored for each curve and energy in the analysis HDF5.\n"
+            "Curves without a CF (SAXS-only tasks, tasks with no GC group) stay unscaled, marked (no CF)."
+        )
+        self.curve_absolute_check.stateChanged.connect(self.refresh_current_curves)
+        controls.addWidget(self.curve_absolute_check)
 
         refresh = QtWidgets.QPushButton("Refresh")
         refresh.clicked.connect(self.refresh_current_curves)
@@ -3643,6 +3653,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.current_curve_plot.setLabel("left", "I(q)", units="a.u.")
         self.current_curve_plot.getAxis("bottom").enableAutoSIPrefix(False)
         self.current_curve_plot.getAxis("left").enableAutoSIPrefix(False)
+        self._curve_factors_used: list[tuple[float, float]] = []
         index = self.selected_index()
         if index is None:
             self.current_curve_plot.setTitle("No task selected")
@@ -3675,7 +3686,19 @@ class DashboardWindow(QtWidgets.QMainWindow):
             plotted += 1
         title = f"{task.task_name} - {source_label}"
         self.current_curve_plot.setTitle(title)
-        self.current_curve_status.setText(f"{plotted}/{len(curves)} curves shown from {analysis_h5}")
+        note = ""
+        if self._curve_absolute():
+            unscaled = sum(1 for label, _q, _i in curves if label.endswith("(no CF)"))
+            factors = self._curve_factors_used
+            if factors:
+                cfs = [cf for cf, _t in factors]
+                thicknesses = sorted({round(t, 6) for _cf, t in factors})
+                note = f" × CF / t (CF {min(cfs):.5g} to {max(cfs):.5g}, t {', '.join(f'{t:g}' for t in thicknesses)} cm)"
+            if unscaled:
+                note += f"; {unscaled} without a CF unscaled"
+            if not unscaled:
+                self.current_curve_plot.setLabel("left", "I(q) × CF / t", units="cm⁻¹")
+        self.current_curve_status.setText(f"{plotted}/{len(curves)} curves shown from {analysis_h5}{note}")
 
     def _current_curve_payloads(self, task: TaskSpec) -> tuple[list[tuple[str, np.ndarray, np.ndarray]], str, Path]:
         analysis_h5 = self._find_task_analysis_h5(task)
@@ -3697,10 +3720,17 @@ class DashboardWindow(QtWidgets.QMainWindow):
         candidates = sorted(task.output_path.glob("*_analysis.h5"), key=lambda path: path.stat().st_mtime_ns if path.exists() else 0)
         return candidates[-1] if candidates else None
 
+    def _curve_absolute(self) -> bool:
+        check = getattr(self, "curve_absolute_check", None)
+        return bool(check is not None and check.isChecked())
+
     def _read_final_curve_payloads(self, handle: h5py.File, include_saxs_final: bool = False) -> list[tuple[str, np.ndarray, np.ndarray]]:
         if include_saxs_final:
             curves = self._read_stitched_curve_payloads(handle)
-            return curves if curves else self._read_detector_reduction_payloads(handle)
+            curves = curves if curves else self._read_detector_reduction_payloads(handle)
+            if self._curve_absolute():  # SAXS-only results carry no XAnoS CF
+                curves = [(f"{label} (no CF)", q, intensity) for label, q, intensity in curves]
+            return curves
 
         curves: list[tuple[str, np.ndarray, np.ndarray]] = []
         named = handle.get("/entry/asaxs_outputs")
@@ -3762,7 +3792,15 @@ class DashboardWindow(QtWidgets.QMainWindow):
             q_row = self._q_for_curve_row(q, row)
             energy_value = float(energy[row]) if row < energy.size else float("nan")
             energy_label = f" {energy_value:.4f} keV" if np.isfinite(energy_value) else f" row {row + 1:03d}"
-            rows.append((f"{label_prefix}{energy_label}", q_row, intensity[row]))
+            values = intensity[row]
+            if self._curve_absolute():
+                factors = group_row_cf_thickness(group, row)
+                if factors is None:
+                    energy_label += " (no CF)"
+                else:
+                    getattr(self, "_curve_factors_used", []).append(factors)
+                    values = values * (factors[0] / factors[1])
+            rows.append((f"{label_prefix}{energy_label}", q_row, values))
         return rows
 
     @staticmethod
