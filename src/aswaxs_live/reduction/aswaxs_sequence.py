@@ -1990,6 +1990,75 @@ def _write_named_asaxs_outputs(analysis_path: Path, final_outputs: list[FinalOut
                 ("xanos_scale_formula", first.get("xanos_scale_formula")),
             ):
                 _write_metadata_scalar(metadata, key, value)
+            _write_reference_curves(group, outputs)
+
+
+# Reference curves saved next to each sample: (name, component, error component, group key, what it is).
+REFERENCE_CURVES = (
+    ("solvent", "I_water_minus_empty", "I_water_minus_empty_err", "water_group", "solvent - empty"),
+    ("empty", "I_empty_avg_norm", "I_empty_err", "empty_group", "empty"),
+    ("air", "I_air_avg_norm", "I_air_err", "air_group", "air"),
+)
+
+
+def reference_curve_rows(outputs: list[FinalOutput]) -> dict[str, tuple[list[np.ndarray], list[np.ndarray]]]:
+    """Solvent - Empty, Empty and Air of one sample's outputs, per energy, on the sample's q.
+
+    They come from the same averages, energy offset and q grid as the sample, so the
+    sample's CF and thickness apply to them unchanged. The solvent is skipped when it
+    is the Empty group itself (Solvent - Empty would be zero).
+    """
+    first = outputs[0].metadata
+    curves: dict[str, tuple[list[np.ndarray], list[np.ndarray]]] = {}
+    for name, component, error_component, group_key, _description in REFERENCE_CURVES:
+        if first.get(group_key) is None:
+            continue
+        if name == "solvent" and first.get("water_group") == first.get("empty_group"):
+            continue
+        intensities: list[np.ndarray] = []
+        errors: list[np.ndarray] = []
+        for item in outputs:
+            columns = _component_dict(item.component_names, item.component_columns)
+            if component not in columns or error_component not in columns:
+                break
+            intensities.append(np.asarray(columns[component], dtype=float))
+            errors.append(np.asarray(columns[error_component], dtype=float))
+        else:
+            curves[name] = (intensities, errors)
+    return curves
+
+
+def _write_reference_curves(group: h5py.Group, outputs: list[FinalOutput]) -> None:
+    curves = reference_curve_rows(outputs)
+    if not curves:
+        return
+    root = group.create_group("references")
+    root.attrs["NX_class"] = "NXcollection"
+    root.attrs["description"] = (
+        "Solvent - Empty, Empty and Air on the sample's q grid and energies; "
+        "the sample's XAnoS CF and thickness apply (I is not CF/thickness scaled)."
+    )
+    first = outputs[0].metadata
+    descriptions = {name: (group_key, description) for name, _c, _e, group_key, description in REFERENCE_CURVES}
+    for name, (intensities, errors) in curves.items():
+        group_key, description = descriptions[name]
+        data = root.create_group(name)
+        data.attrs["NX_class"] = "NXdata"
+        data.attrs["signal"] = "I"
+        data.attrs["axes"] = np.asarray(["energy", "q"], dtype=h5py.string_dtype("utf-8"))
+        data.attrs["curve"] = description
+        data.attrs["group_index"] = int(first.get(group_key))
+        if name == "solvent" and first.get("empty_group") is not None:
+            data.attrs["empty_group"] = int(first.get("empty_group"))
+        data.create_dataset("q", data=stack_ragged_rows([item.q for item in outputs]))
+        data.create_dataset("energy", data=np.asarray([np.nan if item.energy_kev is None else item.energy_kev for item in outputs], dtype=float))
+        data.create_dataset("energy_index", data=np.asarray([item.energy_index for item in outputs], dtype=int))
+        data.create_dataset("I", data=stack_ragged_rows(intensities))
+        data.create_dataset("sigma_I", data=stack_ragged_rows(errors))
+        data.create_dataset("xanos_calibration_factor", data=np.asarray([item.metadata.get("xanos_calibration_factor", np.nan) for item in outputs], dtype=float))
+        data.create_dataset("absolute_scale_factor", data=_float_or_nan_array([item.metadata.get("absolute_scale_factor") for item in outputs]))
+        data.create_dataset("sample_thickness", data=np.asarray([item.metadata.get("sample_thickness", np.nan) for item in outputs], dtype=float))
+        data.create_dataset("fluorescence_background", data=np.zeros(len(outputs), dtype=float))
 
 
 def _float_or_nan_array(values: list[object]) -> np.ndarray:

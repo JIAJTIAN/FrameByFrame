@@ -73,7 +73,7 @@ Select the card that matches your experiment:
 
 | Mode | When to use |
 |------|-------------|
-| **ASAXS / XAnoS** | Anomalous SAXS: data collected at 3+ energies near an element's absorption edge. FrameByFrame reduces all energies and exports XAnoS-format `.dat` files for component extraction. |
+| **ASAXS / XAnoS** | Anomalous SAXS: data collected at 3+ energies near an element's absorption edge. FrameByFrame reduces all energies and exports XAnoS-format `.dat` files for component extraction. Next to each sample, the solvent − empty, empty and air curves are saved in `XAnos format/<name>/solvent`, `/empty` and `/air` (`energy_001_<name>_solvent.dat`, ...), with the sample's CF, thickness and energy in their headers, so they are calibrated exactly like the sample. |
 | **SAXS Only** | Single-energy SAXS or WAXS. Standard azimuthal integration with background subtraction and optional absolute scaling. Each group can be named with its sample on the Samples page; the name is added to that group's XAnoS file (`<name>_005_<sample>_final.dat`). |
 
 A **Task Name** field at the top of this step names the queue entry.

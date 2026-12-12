@@ -80,6 +80,7 @@ def export_analysis_h5_to_xanos_format(
                                 use_energy_prefix=True,
                             )
                         )
+                        written.extend(_write_reference_payloads(handle, path, named_root[output_name], output_name))
                     return written
 
             group = handle.get("/entry/final/corrected_I_q_E")
@@ -122,6 +123,52 @@ def export_analysis_h5_to_xanos_format(
     )
 
 
+def _write_reference_payloads(handle: h5py.File, analysis_h5: Path, output_group: h5py.Group, output_name: str) -> list[Path]:
+    """Solvent - Empty, Empty and Air of one sample, each in a subfolder of the sample's folder.
+
+    Their headers carry the sample's CF and thickness, so XAnoS calibrates them the
+    same way as the sample.
+    """
+    references = output_group.get("references")
+    if not isinstance(references, h5py.Group):
+        return []
+    written: list[Path] = []
+    for reference in REFERENCE_ORDER:
+        group = references.get(reference)
+        if not isinstance(group, h5py.Group) or "q" not in group or "I" not in group:
+            continue
+        intensity = np.asarray(group["I"][()], dtype=float)
+        rows = int(intensity.shape[0]) if intensity.ndim > 1 else 1
+        extra: dict[str, object] = {"reference": reference, "curve": _attr_text(group, "curve", reference)}
+        for key in ("group_index", "empty_group"):
+            if key in group.attrs:
+                extra[key] = int(group.attrs[key])
+        written.extend(
+            _write_xanos_payload(
+                analysis_h5,
+                output_name,
+                np.asarray(group["q"][()], dtype=float),
+                intensity,
+                np.asarray(group["sigma_I"][()], dtype=float) if "sigma_I" in group else None,
+                np.asarray(group["energy"][()], dtype=float) if "energy" in group else None,
+                group.name,
+                _xanos_header_rows(handle, group, rows),
+                use_energy_prefix=True,
+                reference=reference,
+                metadata_extra=extra,
+            )
+        )
+    return written
+
+
+REFERENCE_ORDER = ("solvent", "empty", "air")
+
+
+def _attr_text(group: h5py.Group, name: str, default: str) -> str:
+    value = group.attrs.get(name, default)
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
 def _write_xanos_payload(
     analysis_h5: Path,
     output_name: str,
@@ -133,6 +180,8 @@ def _write_xanos_payload(
     header_rows: list[dict[str, float | str | None]] | None = None,
     use_energy_prefix: bool = True,
     group_names: dict[int, str] | None = None,
+    reference: str = "",
+    metadata_extra: dict[str, object] | None = None,
 ) -> list[Path]:
     output_name = _safe_output_name(output_name)
     group_names = {int(group): str(name).strip() for group, name in (group_names or {}).items() if str(name).strip()}
@@ -151,6 +200,8 @@ def _write_xanos_payload(
     header_rows = header_rows or [{} for _row in range(intensity.shape[0])]
 
     output_dir = analysis_h5.parent / XANOS_FOLDER_NAME / output_name
+    if reference:
+        output_dir = output_dir / reference
     output_dir.mkdir(parents=True, exist_ok=True)
 
     written: list[Path] = []
@@ -168,9 +219,15 @@ def _write_xanos_payload(
         file_row = header_info.get("row_index") or row
         group_index = int(header_info.get("group_index") or file_row)
         group_name = group_names.get(group_index, "")
-        out_path = output_dir / _xanos_curve_filename(
-            output_name, file_row, intensity.shape[0], use_energy_prefix, group_name=group_name
-        )
+        if reference:
+            out_path = output_dir / f"energy_{file_row:03d}_{output_name}_{reference}.dat"
+        else:
+            out_path = output_dir / _xanos_curve_filename(
+                output_name, file_row, intensity.shape[0], use_energy_prefix, group_name=group_name
+            )
+        row_extra = dict(metadata_extra or {})
+        if group_name:
+            row_extra.update({"group_index": group_index, "group_name": group_name})
         write_xanos_curve_file(
             out_path,
             q_row,
@@ -184,7 +241,7 @@ def _write_xanos_payload(
             cf=cf,
             thickness=thickness,
             xrf_bkg=xrf_bkg,
-            metadata_extra={"group_index": group_index, "group_name": group_name} if group_name else None,
+            metadata_extra=row_extra or None,
         )
         written.append(out_path)
 
