@@ -2005,15 +2005,16 @@ def reference_curve_rows(outputs: list[FinalOutput]) -> dict[str, tuple[list[np.
     """Solvent - Empty, Empty and Air of one sample's outputs, per energy, on the sample's q.
 
     They come from the same averages, energy offset and q grid as the sample, so the
-    sample's CF and thickness apply to them unchanged. The solvent is skipped when it
-    is the Empty group itself (Solvent - Empty would be zero).
+    sample's CF and thickness apply to them unchanged. There is no solvent curve when the
+    pair's solvent group is the shared Empty or Air group (a solid sample's background):
+    it would be Empty - Empty = 0, or Air - Empty, and Empty and Air are saved anyway.
     """
     first = outputs[0].metadata
     curves: dict[str, tuple[list[np.ndarray], list[np.ndarray]]] = {}
     for name, component, error_component, group_key, _description in REFERENCE_CURVES:
         if first.get(group_key) is None:
             continue
-        if name == "solvent" and first.get("water_group") == first.get("empty_group"):
+        if name == "solvent" and first.get("water_group") in {first.get("empty_group"), first.get("air_group")}:
             continue
         intensities: list[np.ndarray] = []
         errors: list[np.ndarray] = []
@@ -2046,10 +2047,12 @@ def _write_reference_curves(group: h5py.Group, outputs: list[FinalOutput]) -> No
         data.attrs["NX_class"] = "NXdata"
         data.attrs["signal"] = "I"
         data.attrs["axes"] = np.asarray(["energy", "q"], dtype=h5py.string_dtype("utf-8"))
-        data.attrs["curve"] = description
         data.attrs["group_index"] = int(first.get(group_key))
-        if name == "solvent" and first.get("empty_group") is not None:
+        if name == "solvent" and first.get("empty_group") is None:
+            description = "solvent"  # no Empty group: nothing was subtracted
+        elif name == "solvent":
             data.attrs["empty_group"] = int(first.get("empty_group"))
+        data.attrs["curve"] = description
         data.create_dataset("q", data=stack_ragged_rows([item.q for item in outputs]))
         data.create_dataset("energy", data=np.asarray([np.nan if item.energy_kev is None else item.energy_kev for item in outputs], dtype=float))
         data.create_dataset("energy_index", data=np.asarray([item.energy_index for item in outputs], dtype=int))

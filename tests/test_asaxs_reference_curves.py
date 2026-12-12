@@ -38,12 +38,12 @@ def _combined(tmp_path: Path) -> Path:
     return path
 
 
-def _settings(pairs: tuple[str, ...]) -> StitchedAsaxsSettings:
+def _settings(pairs: tuple[str, ...], empty_group: int | None = EMPTY) -> StitchedAsaxsSettings:
     return StitchedAsaxsSettings(
         num_groups=5,
         sample_group=None,
         air_group=AIR,
-        empty_group=EMPTY,
+        empty_group=empty_group,
         water_group=None,
         gc_group=GC,
         gc_reference_file=None,
@@ -122,12 +122,41 @@ def test_no_solvent_curve_when_the_solvent_is_the_empty_group(tmp_path: Path) ->
     assert (folder / "empty" / "energy_001_film_empty.dat").is_file()
 
 
+def test_no_solvent_curve_when_the_solvent_is_the_air_group(tmp_path: Path) -> None:
+    # A solid sample measured against air: there is no solvent; Air - Empty is not one.
+    path = _combined(tmp_path)
+    assert write_stitched_asaxs_outputs(path, _settings((f"foil:{SAMPLE}:{AIR}",)))
+    with h5py.File(path, "r") as handle:
+        assert sorted(handle["/entry/asaxs_outputs/foil/references"]) == ["air", "empty"]
+        sample = handle["/entry/asaxs_outputs/foil/corrected_I_q_E/I"][0]
+    assert np.allclose(sample, _curve(SAMPLE, 1) - _curve(AIR, 1))
+    assert not (tmp_path / "XAnos format" / "foil" / "solvent").exists()
+
+
+def test_without_an_empty_group_the_solvent_curve_is_the_solvent_alone(tmp_path: Path) -> None:
+    path = _combined(tmp_path)
+    assert write_stitched_asaxs_outputs(path, _settings((f"Au:{SAMPLE}:{SOLVENT}",), empty_group=None))
+    with h5py.File(path, "r") as handle:
+        references = handle["/entry/asaxs_outputs/Au/references"]
+        assert sorted(references) == ["air", "solvent"]
+        assert references["solvent"].attrs["curve"] == "solvent"
+        assert "empty_group" not in references["solvent"].attrs
+        assert np.allclose(references["solvent/I"][0], _curve(SOLVENT, 1))
+
+
 def test_each_pair_gets_its_own_references(tmp_path: Path) -> None:
     path = _combined(tmp_path)
-    pairs = (f"Au:{SAMPLE}:{SOLVENT}", f"buffer_check:{SOLVENT}:{AIR}")
+    pairs = (f"Au:{SAMPLE}:{SOLVENT}", f"Au_offset:{SAMPLE}:{SOLVENT}:5")
     assert write_stitched_asaxs_outputs(path, _settings(pairs))
     with h5py.File(path, "r") as handle:
-        second = handle["/entry/asaxs_outputs/buffer_check/references"]
-        # Air is that pair's solvent: Air - Empty is saved as its solvent curve.
-        assert np.allclose(second["solvent/I"][0], _curve(AIR, 1) - _curve(EMPTY, 1))
-    assert (tmp_path / "XAnos format" / "buffer_check" / "air" / "energy_001_buffer_check_air.dat").is_file()
+        first = handle["/entry/asaxs_outputs/Au"]
+        second = handle["/entry/asaxs_outputs/Au_offset"]
+        # Same groups, but the second pair is evaluated 5 eV higher: its references move with it.
+        assert np.allclose(second["references/solvent/energy"][()], first["references/solvent/energy"][()] + 0.005)
+        assert np.allclose(second["references/solvent/q"][0], first["references/solvent/q"][0] * (ENERGIES[0] + 0.005) / ENERGIES[0])
+        assert np.allclose(second["references/solvent/I"][0], first["references/solvent/I"][0])
+        assert np.allclose(
+            second["references/solvent/xanos_calibration_factor"][()],
+            second["corrected_I_q_E/xanos_calibration_factor"][()],
+        )
+    assert (tmp_path / "XAnos format" / "Au_offset" / "air" / "energy_001_Au_offset_air.dat").is_file()
