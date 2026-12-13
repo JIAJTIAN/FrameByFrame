@@ -274,3 +274,54 @@ def test_start_distance_edit_reaches_calib2_until_it_has_a_geometry(tmp_path: Pa
     assert abs(geometry.distance().value() - 0.9) < 1e-12
     assert window.sent_distance_label.text() == "900.0 mm (entered)"
     window.close()
+
+
+def test_file_buttons_still_work_after_the_window_is_closed_and_reopened(tmp_path: Path) -> None:
+    """The Dashboard keeps one setup window and shows it again after Close. calib2's
+    load/save mask and PONI buttons find their file dialog through its context
+    singleton; when Close released it, every one of them raised inside its click
+    handler and silently did nothing."""
+    from pyFAI.gui.ApplicationContext import ApplicationContext
+    from pyFAI.gui.CalibrationContext import CalibrationContext
+    from pyFAI.gui.tasks.IntegrationTask import createSaveDialog
+
+    from aswaxs_live.app.qt import QtWidgets
+    from aswaxs_live.tools.pyfai_setup import gui
+    from aswaxs_live.tools.pyfai_setup.embedded import TASK_EXPERIMENT
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = gui.PreprocessingWindow()
+    window.show()
+    _pump(app)
+    window.close()
+    _pump(app)
+    window.show()  # Dashboard: Tools > pyFAI PONI / Mask Setup, second time
+    _pump(app)
+
+    calib2 = window.embedded_calib2
+    assert CalibrationContext.instance() is calib2.context
+    assert ApplicationContext.instance() is calib2.context
+    experiment = calib2.window._stack.widget(TASK_EXPERIMENT)
+    experiment.createImageDialog("Load mask image", forMask=True).deleteLater()  # Experiment settings: mask "..."
+    createSaveDialog(calib2.window, "Save PONI file", poni=True).deleteLater()  # Cake & integration: Save
+    window.close()
+
+
+def test_a_second_window_takes_the_context_and_the_first_takes_it_back(tmp_path: Path) -> None:
+    from pyFAI.gui.CalibrationContext import CalibrationContext
+
+    from aswaxs_live.app.qt import QtWidgets
+    from aswaxs_live.tools.pyfai_setup import gui
+
+    app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    first = gui.PreprocessingWindow()
+    first.show()
+    second = gui.PreprocessingWindow()
+    second.show()
+    _pump(app)
+    assert CalibrationContext.instance() is second.embedded_calib2.context
+    first.activateWindow()
+    first.embedded_calib2.claim_context()
+    assert CalibrationContext.instance() is first.embedded_calib2.context
+    second.close()
+    first.close()

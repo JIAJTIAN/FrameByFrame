@@ -110,6 +110,22 @@ Click **Add to Queue** to submit the task.
 
 ---
 
+## Commands and Shortcuts
+
+The Dashboard follows the usual desktop layout (6.11.0):
+
+| Menu | Commands |
+|------|----------|
+| **File** (the queue file) | New Queue (Ctrl+Shift+N), Open Queue… (Ctrl+O), Save Queue (Ctrl+S), Save Queue As… (Ctrl+Shift+S), Recover Completed Results…, Exit (Ctrl+Q) |
+| **Edit** | Copy / Paste / Duplicate Task (Ctrl+C / Ctrl+V / Ctrl+D), Delete Task (Del) |
+| **Task** | New Task (Ctrl+N), Select Raw Data, Edit Task… (Ctrl+E), Move Up / Down (Ctrl+↑ / Ctrl+↓), Set Status… |
+| **Queue** | Start Queue (F5), Stop Queue (Shift+F5), Run Task (Ctrl+F5), Redo Analysis, Clear Queue |
+| **Analysis** | Review Frame Outliers…, Send to XAnoS Components, HDF5 I-q Plot Viewer (Ctrl+I), HDF5 Metadata, Open Output Folder |
+| **Tools** | pyFAI PONI / Mask Setup, Online 1-D Reducer, Sample Position / Pair Planner, XAnoS Components, XModFit, Settings… |
+| **View** | Task Builder (Ctrl+1), Dashboard (Ctrl+2) |
+
+The toolbar holds the everyday commands in workflow order: New Task, Edit Task | Start Queue, Stop, Redo Analysis | I-q Viewer, Frame Outliers, Output Folder. Destructive commands (Clear Queue, Delete Task) are only in menus, away from Start/Stop. Commands that need a selected task are greyed out without one, and Stop only while the queue runs. The queue right-click menu lists task commands in the same groups, Edit Task first and Delete last.
+
 ## Task Queue
 
 Tasks appear as rows showing name, status, detector configuration, sequence geometry, and number of pairs. They can be added, edited, reordered, and removed while the queue is running.
@@ -138,7 +154,7 @@ On the 2026-12 data, the trend check changed only three energies:
 
 Five other Mo132 tasks were unchanged.
 
-**Review Frame Outliers…** (queue right-click menu, or **Frame Outliers…** above the Final Reduced Curves):
+**Review Frame Outliers…** (Analysis menu, the **Frame Outliers** toolbar button, or the queue right-click menu):
 - One panel per group shows every frame's ∫ I dq (monitor normalized) against energy: kept frames, rejected frames (red ×), the mean of kept frames, and the listed energies (orange band).
 - The table lists energies the trend check flagged, or where the frames split into populations. Selecting a row colours that energy's populations and plots each population's mean I(q) next to the neighbouring energies' averages.
 - In **Use**, pick *Automatic (trend)*, a population (1 = largest), or *All frames (plain filter)*. **Save Choices** stores them in the task; **Redo Analysis** applies them (`--population-choice GROUP:ENERGY=POP`), and the within-energy filter then runs around your choice.
@@ -191,11 +207,11 @@ Automatically computed before each group average and loaded from the analysis HD
 
 ### HDF5 Metadata Tab
 
-The metadata viewer is a tab of the I-q viewer (6.10.0; it was a separate window). It shows the internal tree of an HDF5 file — datasets, attributes, shapes and dtypes — with a search box, the selected item (for a group, its datasets and attributes) and a summary of all metadata/parameter groups. The file is opened read-only. Right-click a curve in the I-q list and choose **Show HDF5 metadata of this curve** to open its file with the curve's group selected. **Open HDF5...** shows any other file. Dashboard: Tools → HDF5 Metadata opens the tab on the selected task's analysis file.
+The metadata viewer is a tab of the I-q viewer (6.10.0; it was a separate window). It shows the internal tree of an HDF5 file — datasets, attributes, shapes and dtypes — with a search box, the selected item (for a group, its datasets and attributes) and a summary of all metadata/parameter groups. The file is opened read-only. Right-click a curve in the I-q list and choose **Show HDF5 metadata of this curve** to open its file with the curve's group selected. **Open HDF5...** shows any other file. Dashboard: Analysis → HDF5 Metadata opens the tab on the selected task's analysis file.
 
 ### pyFAI PONI / Mask Setup
 
-pyFAI-calib2 runs inside this window with its own steps: Experiment settings, Mask, Peak picking, Geometry fitting, Cake & integration. Open a calibrant HDF5 file (e.g. AgBH); optionally sum more frames and enhance the rings for peak picking. The frame, detector, energy, detector-gap mask and start distance are sent to calib2, and the Mask step shows the original frame. Save the mask (.msk) in the Mask step and the PONI in Cake & integration with calib2's own buttons. The side panel shows everything sent to calib2 and everything that came back (mask, picked rings, fitted geometry, saved PONI); a saved PONI's distance becomes the next start distance for that detector. The .msk and .poni files are used in Step 4 of the task builder.
+pyFAI-calib2 runs inside this window with its own steps: Experiment settings, Mask, Peak picking, Geometry fitting, Cake & integration. Open a calibrant HDF5 file (e.g. AgBH); optionally sum more frames and enhance the rings for peak picking. The frame, detector, energy, detector-gap mask and start distance are sent to calib2, and the Mask step shows the original frame. Save the mask (.msk) in the Mask step and the PONI in Cake & integration with calib2's own buttons. The side panel shows everything sent to calib2 and everything that came back (mask, picked rings, fitted geometry, saved PONI); a saved PONI's distance becomes the next start distance for that detector. The .msk and .poni files are used in Step 4 of the task builder. Closing and reopening the window keeps calib2's load/save buttons working (6.11.0; before, Close released calib2's shared context and the reopened window's Load/Save mask, Save PONI and other file buttons did nothing).
 
 ### Online 1-D Reducer
 

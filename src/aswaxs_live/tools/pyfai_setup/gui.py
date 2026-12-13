@@ -598,6 +598,12 @@ class PreprocessingWindow(QtWidgets.QMainWindow):
             self.embedded_calib2.shutdown()
         super().closeEvent(event)
 
+    def changeEvent(self, event) -> None:  # noqa: N802  Qt name
+        # With two setup windows open, the active one owns calib2's context (file dialogs).
+        if event.type() == QtCore.QEvent.Type.ActivationChange and self.isActiveWindow() and self.embedded_calib2 is not None:
+            self.embedded_calib2.claim_context()
+        super().changeEvent(event)
+
 
 def run_app(initial_path: str | None = None) -> int:
     app = QtWidgets.QApplication(sys.argv)

@@ -124,7 +124,6 @@ class EmbeddedCalib2(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(self.window)
-        self._closed = False
         self._calib_image: tuple[np.ndarray, str] | None = None
         self._mask_image: tuple[np.ndarray, str] | None = None
         self._gap_pixels = 0
@@ -175,6 +174,25 @@ class EmbeddedCalib2(QtWidgets.QWidget):
                     return result
 
                 setattr(tools, name, wrapped)
+
+    def claim_context(self) -> None:
+        """Make this window's context calib2's current one.
+
+        calib2 finds its file dialogs (load mask / image / PONI, save PONI) and units
+        through a per-process singleton. If it is missing or belongs to another window,
+        those buttons raise inside their click handler and do nothing. So the window
+        takes it back whenever it is shown or activated.
+        """
+        from pyFAI.gui.ApplicationContext import ApplicationContext
+        from pyFAI.gui.CalibrationContext import CalibrationContext
+
+        # pyFAI offers no public setter; these are its own (name-mangled) singleton slots.
+        ApplicationContext._ApplicationContext__instance = self.context
+        CalibrationContext._CalibrationContext__instance = self.context
+
+    def showEvent(self, event) -> None:  # noqa: N802  Qt name
+        self.claim_context()
+        super().showEvent(event)
 
     def _remember_mask_file(self) -> None:
         filename = self.model.experimentSettingsModel().mask().filename()
@@ -390,17 +408,10 @@ class EmbeddedCalib2(QtWidgets.QWidget):
         return path if path.is_file() else None
 
     def shutdown(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        """Window closed: keep calib2's preferences. The context stays registered, because
+        the Dashboard shows the same window again (releasing it broke every file button
+        of the reopened window); a new window replaces it."""
         try:
             self.context.saveSettings()
         except Exception:  # noqa: BLE001  colormap/unit preferences only
-            pass
-        from pyFAI.gui.CalibrationContext import CalibrationContext
-
-        try:
-            if CalibrationContext.instance() is self.context:
-                CalibrationContext._releaseSingleton()
-        except RuntimeError:
             pass

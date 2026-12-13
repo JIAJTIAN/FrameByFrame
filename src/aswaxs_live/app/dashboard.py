@@ -1093,6 +1093,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self._load_default_queue()
         self._fit_to_available_screen()
         self._restore_window_layout()
+        self._update_action_states()
 
     def _fit_to_available_screen(self) -> None:
         fit_window_to_available_screen(self, (1480, 900), minimum=(900, 560), margin=72)
@@ -1440,7 +1441,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.run_all_action.triggered.connect(self.run_all)
         self.stop_current_action = QtGui.QAction("Stop Queue", self)
         self.stop_current_action.triggered.connect(self.stop_current_queue)
-        self.open_output_action = QtGui.QAction("Open Output", self)
+        self.open_output_action = QtGui.QAction("Open Output Folder", self)
         self.open_output_action.triggered.connect(self.open_selected_output)
         self.h5_iq_viewer_action = QtGui.QAction("HDF5 I-q Plot Viewer", self)
         self.h5_iq_viewer_action.triggered.connect(self.open_h5_iq_viewer)
@@ -1466,84 +1467,138 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.send_to_xanos_action.triggered.connect(self.send_selected_task_to_xanos)
         self.frame_stability_help_action = QtGui.QAction("Frame Stability QC Guide", self)
         self.frame_stability_help_action.triggered.connect(self.open_frame_stability_help)
-        self.setup_action = QtGui.QAction("Setup…", self)
+        self.setup_action = QtGui.QAction("Settings…", self)
+        self.setup_action.setToolTip("External tool locations and other application settings.")
         self.setup_action.triggered.connect(self.open_setup)
+        self.exit_action = QtGui.QAction("Exit", self)
+        self.exit_action.triggered.connect(self.close)
+        self._decorate_actions()
+
+    def _decorate_actions(self) -> None:
+        """Standard shortcuts, toolbar icons and status tips (Windows desktop conventions:
+        Ctrl+N/O/S, F5 run, Shift+F5 stop)."""
+        sp = QtWidgets.QStyle.StandardPixmap
+        style = self.style()
+        key = QtGui.QKeySequence
+        for action, shortcut, icon, tip in (
+            (self.new_task_action, key.StandardKey.New, sp.SP_FileIcon, "Start a new task in the Task Builder."),
+            (self.new_queue_action, key("Ctrl+Shift+N"), None, "Start an empty queue."),
+            (self.open_queue_action, key.StandardKey.Open, sp.SP_DialogOpenButton, "Open a saved queue file."),
+            (self.save_queue_action, key.StandardKey.Save, sp.SP_DialogSaveButton, "Save the queue."),
+            (self.save_queue_as_action, key("Ctrl+Shift+S"), None, "Save the queue to another file."),
+            (self.exit_action, key("Ctrl+Q"), None, "Close FrameByFrame."),
+            (self.edit_task_action, key("Ctrl+E"), sp.SP_FileDialogDetailedView, "Open the selected task in the Task Builder."),
+            (self.move_up_action, key("Ctrl+Up"), sp.SP_ArrowUp, "Move the selected task up the queue."),
+            (self.move_down_action, key("Ctrl+Down"), sp.SP_ArrowDown, "Move the selected task down the queue."),
+            (self.run_all_action, key("F5"), sp.SP_MediaPlay, "Run every Ready task in queue order."),
+            (self.stop_current_action, key("Shift+F5"), sp.SP_MediaStop, "Stop the running queue."),
+            (self.run_selected_action, key("Ctrl+F5"), None, "Run the selected task; finished stages are kept."),
+            (self.redo_selected_action, None, sp.SP_BrowserReload, "Delete the selected task's analysis and run it again."),
+            (self.clear_queue_action, None, None, "Remove every task from the queue (data and outputs are not touched)."),
+            (self.remove_task_action, None, sp.SP_TrashIcon, "Remove the selected task from the queue."),
+            (self.open_output_action, None, sp.SP_DirOpenIcon, "Open the selected task's output folder."),
+            (self.h5_iq_viewer_action, key("Ctrl+I"), sp.SP_FileDialogContentsView, "Plot I(q) curves from analysis HDF5 files."),
+            (self.frame_outliers_action, None, sp.SP_FileDialogInfoView, None),
+        ):
+            if shortcut is not None:
+                action.setShortcut(key(shortcut) if not isinstance(shortcut, key) else shortcut)
+            if icon is not None:
+                action.setIcon(style.standardIcon(icon))
+            if tip:
+                action.setStatusTip(tip)
+                if not action.toolTip() or action.toolTip() == action.text().replace("&", ""):
+                    action.setToolTip(f"{tip} ({action.shortcut().toString()})" if not action.shortcut().isEmpty() else tip)
+        # Short toolbar labels; menus keep the full names.
+        for action, short in (
+            (self.h5_iq_viewer_action, "I-q Viewer"),
+            (self.frame_outliers_action, "Frame Outliers"),
+            (self.open_output_action, "Output Folder"),
+            (self.run_all_action, "Start Queue"),
+            (self.stop_current_action, "Stop"),
+            (self.redo_selected_action, "Redo Analysis"),
+        ):
+            action.setIconText(short)
 
     def _build_menus(self) -> None:
+        """Menus in the usual desktop order: File (the queue file), Edit (clipboard), Task,
+        Queue (run control), Analysis (results), Tools, View, Help."""
         menu = self.menuBar()
-        file_menu = self.file_menu = menu.addMenu("File")
-        file_menu.addAction(self.new_task_action)
-        raw_data_menu = self.raw_data_menu = file_menu.addMenu("Select Raw Data")
-        raw_data_menu.addAction(self.add_folder_action)
-        raw_data_menu.addAction(self.add_files_action)
+        file_menu = self.file_menu = menu.addMenu("&File")
+        file_menu.addActions([self.new_queue_action, self.open_queue_action])
         file_menu.addSeparator()
-        file_menu.addActions([self.new_queue_action, self.clear_queue_action, self.open_queue_action, self.save_queue_action, self.save_queue_as_action])
+        file_menu.addActions([self.save_queue_action, self.save_queue_as_action])
+        file_menu.addSeparator()
         file_menu.addAction(self.recover_results_action)
         file_menu.addSeparator()
-        file_menu.addAction(self.open_output_action)
-        file_menu.addSeparator()
-        file_menu.addAction("Exit", self.close)
+        file_menu.addAction(self.exit_action)
 
-        task_menu = self.task_menu = menu.addMenu("Task")
+        edit_menu = self.edit_menu = menu.addMenu("&Edit")
+        edit_menu.addActions([self.copy_task_action, self.paste_task_action, self.duplicate_task_action])
+        edit_menu.addSeparator()
+        edit_menu.addAction(self.remove_task_action)
+
+        task_menu = self.task_menu = menu.addMenu("&Task")
+        task_menu.addAction(self.new_task_action)
+        raw_data_menu = self.raw_data_menu = task_menu.addMenu("Select Raw Data")
+        raw_data_menu.addAction(self.add_folder_action)
+        raw_data_menu.addAction(self.add_files_action)
         task_menu.addAction(self.edit_task_action)
         task_menu.addSeparator()
-        task_menu.addActions([self.run_selected_action, self.redo_selected_action, self.run_all_action])
         task_menu.addActions([self.move_up_action, self.move_down_action])
         task_menu.addSeparator()
-        task_menu.addAction(self.stop_current_action)
-        task_menu.addSeparator()
-        task_menu.addAction(self.copy_task_action)
-        task_menu.addAction(self.paste_task_action)
-        task_menu.addAction(self.duplicate_task_action)
-        task_menu.addSeparator()
         task_menu.addAction(self.set_status_action)
-        task_menu.addAction(self.remove_task_action)
 
-        view_menu = self.view_menu = menu.addMenu("View")
-        for index, label in enumerate(["Task Builder", "Dashboard"]):
+        queue_menu = self.queue_menu = menu.addMenu("&Queue")
+        queue_menu.addActions([self.run_all_action, self.stop_current_action])
+        queue_menu.addSeparator()
+        queue_menu.addActions([self.run_selected_action, self.redo_selected_action])
+        queue_menu.addSeparator()
+        queue_menu.addAction(self.clear_queue_action)
+
+        analysis_menu = self.analysis_menu = menu.addMenu("&Analysis")
+        analysis_menu.addActions([self.frame_outliers_action, self.send_to_xanos_action])
+        analysis_menu.addSeparator()
+        analysis_menu.addActions([self.h5_iq_viewer_action, self.h5_structure_viewer_action])
+        analysis_menu.addSeparator()
+        analysis_menu.addAction(self.open_output_action)
+        analysis_menu.aboutToShow.connect(self._update_send_to_xanos_action)
+
+        tools_menu = self.tools_menu = menu.addMenu("T&ools")
+        tools_menu.addActions([self.pyfai_setup_action, self.online_reducer_action, self.sample_position_action])
+        tools_menu.addSeparator()
+        tools_menu.addActions([self.xanos_components_action, self.xmodfit_action])
+        tools_menu.addSeparator()
+        tools_menu.addAction(self.setup_action)
+
+        view_menu = self.view_menu = menu.addMenu("&View")
+        for index, (label, shortcut) in enumerate([("Task Builder", "Ctrl+1"), ("Dashboard", "Ctrl+2")]):
             action = QtGui.QAction(label, self)
+            action.setShortcut(QtGui.QKeySequence(shortcut))
             action.triggered.connect(lambda _checked=False, tab=index: self.tabs.setCurrentIndex(tab))
             view_menu.addAction(action)
 
-        tools_menu = self.tools_menu = menu.addMenu("Tools")
-        tools_menu.addAction(self.h5_iq_viewer_action)
-        tools_menu.addAction(self.h5_structure_viewer_action)
-        tools_menu.addAction(self.online_reducer_action)
-        tools_menu.addSeparator()
-        tools_menu.addAction(self.xanos_components_action)
-        tools_menu.addAction(self.xmodfit_action)
-        tools_menu.addAction(self.sample_position_action)
-        tools_menu.addSeparator()
-        tools_menu.addAction(self.pyfai_setup_action)
-
-        setup_menu = self.setup_menu = menu.addMenu("Setup")
-        setup_menu.addAction(self.setup_action)
-
-        help_menu = self.help_menu = menu.addMenu("Help")
+        help_menu = self.help_menu = menu.addMenu("&Help")
         help_menu.addAction(self.frame_stability_help_action)
         help_menu.addSeparator()
         help_menu.addAction("About FrameByFrame-ASWAXS", self.about)
 
     def _build_queue_toolbar(self) -> None:
-        toolbar = self.addToolBar("Queue")
+        """Icons with text, grouped by workflow: task | run control | results. Destructive
+        commands (Clear Queue, Delete) stay in menus, away from Start/Stop."""
+        toolbar = self.queue_toolbar = self.addToolBar("Queue")
+        toolbar.setObjectName("QueueToolbar")
         toolbar.setMovable(False)
+        toolbar.setIconSize(QtCore.QSize(18, 18))
         toolbar.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
-        self._add_toolbar_label(toolbar, "Task")
-        toolbar.addAction(self.new_task_action)
+        toolbar.addActions([self.new_task_action, self.edit_task_action])
         toolbar.addSeparator()
-        self._add_toolbar_label(toolbar, "Queue")
         toolbar.addAction(self.run_all_action)
         start_queue_button = toolbar.widgetForAction(self.run_all_action)
         if start_queue_button is not None:
             start_queue_button.setObjectName("PrimaryActionButton")
-        toolbar.addAction(self.stop_current_action)
-        toolbar.addAction(self.clear_queue_action)
+        toolbar.addActions([self.stop_current_action, self.redo_selected_action])
         toolbar.addSeparator()
-        self._add_toolbar_label(toolbar, "Output")
-        toolbar.addAction(self.open_output_action)
-        toolbar.addSeparator()
-        self._add_toolbar_label(toolbar, "Tools")
-        toolbar.addAction(self.h5_iq_viewer_action)
+        toolbar.addActions([self.h5_iq_viewer_action, self.frame_outliers_action, self.open_output_action])
 
     @staticmethod
     def _add_toolbar_label(toolbar: QtWidgets.QToolBar, text: str) -> None:
@@ -1694,17 +1749,11 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.curve_absolute_check.stateChanged.connect(self.refresh_current_curves)
         controls.addWidget(self.curve_absolute_check)
 
+        controls.addStretch(1)
         refresh = QtWidgets.QPushButton("Refresh")
+        refresh.setToolTip("Read the selected task's final curves again.")
         refresh.clicked.connect(self.refresh_current_curves)
         controls.addWidget(refresh)
-        frame_outliers = QtWidgets.QPushButton("Frame Outliers…")
-        frame_outliers.setToolTip(
-            "Review the selected task's frames: integrated intensity against energy per group,\n"
-            "energies flagged by the energy-trend check, and which frame population each uses."
-        )
-        frame_outliers.clicked.connect(self.review_frame_outliers)
-        controls.addWidget(frame_outliers)
-        controls.addStretch(1)
 
         self.current_curve_plot = pg.PlotWidget()
         self._style_current_curve_plot()
@@ -3498,6 +3547,12 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.save_builder_settings()
 
     def refresh_queue(self, select_row: int | None = None, select_rows: list[int] | None = None) -> None:
+        try:
+            self._refresh_queue_rows(select_row, select_rows)
+        finally:
+            self._update_action_states()
+
+    def _refresh_queue_rows(self, select_row: int | None, select_rows: list[int] | None) -> None:
         if select_rows is None and select_row is None:
             select_rows = self.selected_indices()
         self.queue_table.setRowCount(len(self.tasks))
@@ -3578,6 +3633,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             if locked
             else ""
         )
+        self._update_action_states()
 
     def _queue_mutation_blocked(self, action: str) -> bool:
         if not self.queue_locked:
@@ -3626,7 +3682,33 @@ class DashboardWindow(QtWidgets.QMainWindow):
         return values
 
     def _sync_selection_from_table(self) -> None:
+        self._update_action_states()
         self.refresh_current_curves()
+
+    def _update_action_states(self) -> None:
+        """Commands that need a selected task are off without one; Stop only while running."""
+        if not hasattr(self, "queue_table"):
+            return
+        locked = bool(getattr(self, "queue_locked", False))
+        has_selection = bool(self.selected_indices())
+        for action in (
+            self.edit_task_action,
+            self.run_selected_action,
+            self.redo_selected_action,
+            self.copy_task_action,
+            self.duplicate_task_action,
+            self.remove_task_action,
+            self.set_status_action,
+            self.move_up_action,
+            self.move_down_action,
+        ):
+            action.setEnabled(has_selection and not locked)
+        # Reading results is fine while the queue runs.
+        self.open_output_action.setEnabled(has_selection)
+        self.frame_outliers_action.setEnabled(has_selection and not locked)
+        self.run_all_action.setEnabled(not locked and bool(self.tasks))
+        self.clear_queue_action.setEnabled(not locked and bool(self.tasks))
+        self.stop_current_action.setEnabled(locked)
 
     def _style_queue_item(self, item: QtWidgets.QTableWidgetItem, status: str) -> None:
         palette = {
@@ -3998,24 +4080,20 @@ class DashboardWindow(QtWidgets.QMainWindow):
         selected = self.selected_indices()
         if row >= 0 and row not in selected:
             self.queue_table.selectRow(row)
+        # Primary command first, then run, results, clipboard, arrangement; Delete last.
+        # (No Stop Queue here: the menu is off while the queue runs; Stop is on the toolbar.)
         menu = QtWidgets.QMenu(self)
         menu.addAction(self.edit_task_action)
+        menu.setDefaultAction(self.edit_task_action)
         menu.addSeparator()
-        menu.addAction(self.run_selected_action)
-        menu.addAction(self.redo_selected_action)
-        menu.addAction(self.stop_current_action)
+        menu.addActions([self.run_selected_action, self.redo_selected_action])
         menu.addSeparator()
-        menu.addAction(self.copy_task_action)
-        menu.addAction(self.paste_task_action)
-        menu.addAction(self.duplicate_task_action)
+        menu.addActions([self.frame_outliers_action, self.send_to_xanos_action, self.open_output_action])
         menu.addSeparator()
-        menu.addAction(self.move_up_action)
-        menu.addAction(self.move_down_action)
-        menu.addAction(self.open_output_action)
-        menu.addAction(self.frame_outliers_action)
-        menu.addAction(self.send_to_xanos_action)
+        menu.addActions([self.copy_task_action, self.paste_task_action, self.duplicate_task_action])
         menu.addSeparator()
-        menu.addAction(self.set_status_action)
+        menu.addActions([self.move_up_action, self.move_down_action, self.set_status_action])
+        menu.addSeparator()
         menu.addAction(self.remove_task_action)
         self._update_send_to_xanos_action()
         menu.exec(self.queue_table.viewport().mapToGlobal(position))
