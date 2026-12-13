@@ -74,6 +74,9 @@ class TaskSpec:
     asaxs_pairs: list[AsaxsPair] = field(default_factory=list)
     # SAXS only: the sample name of each group, in group order ("" = unnamed).
     saxs_group_names: list[str] = field(default_factory=list)
+    # A person's frame-population choices from the Frame Outliers review:
+    # "<detector>:<group>:<energy>" -> population number (1 = largest) or "all".
+    population_choices: dict[str, str] = field(default_factory=dict)
     pil300k_count: int = 0
     eig1m_count: int = 0
     analysis_h5_path: str = ""
@@ -163,6 +166,39 @@ class TaskSpec:
 
     def is_saxs_mode(self) -> bool:
         return str(self.reduction_mode or "asaxs") == "saxs"
+
+    def role_groups(self) -> dict[str, int]:
+        """GC / air / empty group numbers, ASAXS only.
+
+        SAXS only runs no GC, air or empty correction and the Samples page hides
+        those fields, so whatever they hold (the defaults 1, 2, 3) means nothing.
+        """
+        if not self.is_asaxs_mode():
+            return {}
+        return {
+            role: int(group)
+            for role, group in (("GC", self.gc_group), ("air", self.air_group), ("empty", self.empty_group))
+            if group
+        }
+
+    def saxs_group_name_list(self) -> list[str]:
+        """SAXS only: one sample name per group (empty for unnamed groups)."""
+        names = self.saxs_group_name_map()
+        return [names.get(index, "") for index in range(1, int(self.num_groups) + 1)]
+
+    def detector_population_choices(self, detector: str) -> list[str]:
+        """The reducer's ``--population-choice`` values for one detector, sorted by group and energy."""
+        values = []
+        for key, pop in self.population_choices.items():
+            parts = str(key).split(":")
+            if len(parts) != 3 or parts[0] != detector:
+                continue
+            try:
+                group, energy = int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
+            values.append((group, energy, str(pop).strip().lower()))
+        return [f"{group}:{energy}={pop}" for group, energy, pop in sorted(values)]
 
     def saxs_group_name_map(self) -> dict[int, str]:
         """1-based group number -> sample name, for the groups that have one."""

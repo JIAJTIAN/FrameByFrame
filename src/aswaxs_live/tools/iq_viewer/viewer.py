@@ -203,6 +203,8 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         self.viewer_tabs.addTab(curves_page, "I-q Curves")
         self.frame_stability_widget = FrameStabilityWidget(self, show_file_controls=False, compact=True)
         self.viewer_tabs.addTab(self.frame_stability_widget, "Frame Stability QC")
+        self.metadata_panel = H5MetadataPanel(self)
+        self.viewer_tabs.addTab(self.metadata_panel, "HDF5 Metadata")
         self.viewer_tabs.currentChanged.connect(self._viewer_tab_changed)
         root.addWidget(self.viewer_tabs, 1)
 
@@ -581,10 +583,44 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         files_action = menu.addAction("Remove whole HDF5 file(s) of the selection", self.remove_selected_files)
         curves_action.setEnabled(count > 0)
         files_action.setEnabled(count > 0)
+        record = self._context_curve_record(item)
+        metadata_action = menu.addAction("Show HDF5 metadata of this curve", lambda: self.show_curve_metadata(record))
+        metadata_action.setEnabled(record is not None and bool(record.h5_path))
+        if record is not None and record.h5_path:
+            metadata_action.setToolTip(f"{record.h5_path}\n{record.group_path}")
         menu.addSeparator()
         menu.addAction("Expand all", self.curve_list.expandAll)
         menu.addAction("Collapse all", self.curve_list.collapseAll)
         menu.exec(self.curve_list.viewport().mapToGlobal(position))
+
+    def _context_curve_record(self, item: QtWidgets.QTreeWidgetItem | None) -> H5CurveRecord | None:
+        """The curve right-clicked on; for a heading, its first curve."""
+        while item is not None:
+            value = item.data(0, CURVE_INDEX_ROLE)
+            if value is not None and 0 <= int(value) < len(self.curves):
+                return self.curves[int(value)]
+            item = item.child(0) if item.childCount() else None
+        selected = self._selected_curve_indices()
+        return self.curves[selected[0]] if selected else None
+
+    def show_curve_metadata(self, record: H5CurveRecord | None = None) -> None:
+        """Open the curve's HDF5 file in the HDF5 Metadata tab, with the curve's group selected."""
+        if record is None:
+            record = self._context_curve_record(None)
+        if record is None or not record.h5_path:
+            self.status_label.setText("Select a curve from an HDF5 file to see its metadata.")
+            return
+        self.metadata_panel.load(record.h5_path, select=record.group_path)
+        self.viewer_tabs.setCurrentWidget(self.metadata_panel)
+
+    def open_metadata_tab(self, path: Path | str | None = None) -> None:
+        """Show the HDF5 Metadata tab, on ``path`` when given."""
+        if path is not None:
+            self.metadata_panel.load(path)
+        self.viewer_tabs.setCurrentWidget(self.metadata_panel)
+        self.show()
+        self.raise_()
+        self.activateWindow()
 
     def remove_selected_curves(self) -> None:
         """Take the selected curves out of the list; Reload brings them back."""
@@ -706,6 +742,10 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         self.curve_controls_action.setEnabled(index == 0)
         if index == 1 and self._frame_stability_source_dirty:
             self._load_frame_stability_source()
+        if self.viewer_tabs.widget(index) is self.metadata_panel and self.metadata_panel.current_path is None:
+            record = self._context_curve_record(None) or (self.curves[0] if self.curves else None)
+            if record is not None and record.h5_path:
+                self.metadata_panel.load(record.h5_path, select=record.group_path)
 
     def _load_frame_stability_source(self) -> None:
         path_text = self.path_edit.text().strip()
@@ -1282,29 +1322,35 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         )
 
 
-class H5StructureViewerDialog(QtWidgets.QDialog):
-    """Read-only HDF5 structure and metadata browser."""
+class H5MetadataPanel(QtWidgets.QWidget):
+    """Read-only HDF5 structure and metadata browser: the I-q viewer's "HDF5 Metadata" tab.
+
+    Right-click a curve in the I-q list and choose "Show HDF5 metadata" to open its file
+    here with the curve's group selected.
+    """
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("FrameByFrame-ASWAXS HDF5 Structure / Metadata Viewer")
+        self.current_path: Path | None = None
         self._build_ui()
-        apply_tool_theme(self)
-        fit_window_to_available_screen(self, (1180, 760), minimum=(760, 520))
 
     def _build_ui(self) -> None:
         root = QtWidgets.QVBoxLayout(self)
-        root.setContentsMargins(10, 10, 10, 10)
+        root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(8)
-        self.path_edit = QtWidgets.QLineEdit(self)
-        self.path_edit.hide()
-        menu_bar = QtWidgets.QMenuBar(self)
-        root.setMenuBar(menu_bar)
-        file_menu = self.file_menu = menu_bar.addMenu("File")
-        file_menu.addAction("Open HDF5...", self.browse_file, QtGui.QKeySequence.StandardKey.Open)
-        file_menu.addAction("Reload", self.load_file, QtGui.QKeySequence.StandardKey.Refresh)
-        file_menu.addSeparator()
-        file_menu.addAction("Close", self.close, QtGui.QKeySequence.StandardKey.Close)
+
+        file_row = QtWidgets.QHBoxLayout()
+        self.file_label = QtWidgets.QLabel("No file. Right-click a curve and choose Show HDF5 metadata, or open a file.")
+        self.file_label.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse)
+        self.file_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+        open_button = QtWidgets.QPushButton("Open HDF5...")
+        open_button.clicked.connect(self.browse_file)
+        reload_button = QtWidgets.QPushButton("Reload")
+        reload_button.clicked.connect(lambda: self.load(self.current_path) if self.current_path else None)
+        file_row.addWidget(self.file_label, 1)
+        file_row.addWidget(open_button)
+        file_row.addWidget(reload_button)
+        root.addLayout(file_row)
 
         search_row = QtWidgets.QHBoxLayout()
         self.search_edit = QtWidgets.QLineEdit()
@@ -1321,40 +1367,44 @@ class H5StructureViewerDialog(QtWidgets.QDialog):
         self.tree.setColumnCount(5)
         self.tree.setHeaderLabels(["Name", "Kind", "Shape", "Dtype", "Preview / attrs"])
         self.tree.header().setStretchLastSection(True)
+        for column, width in enumerate((300, 70, 90, 80)):
+            self.tree.setColumnWidth(column, width)
+        self.tree.itemExpanded.connect(lambda _item: self._fit_name_column())
         self.tree.itemSelectionChanged.connect(self._show_selected_details)
         splitter.addWidget(self.tree)
 
-        right = QtWidgets.QTabWidget()
+        self.detail_tabs = QtWidgets.QTabWidget()
         self.details_text = QtWidgets.QPlainTextEdit()
         self.details_text.setReadOnly(True)
         self.metadata_text = QtWidgets.QPlainTextEdit()
         self.metadata_text.setReadOnly(True)
-        right.addTab(self.details_text, "Selected Item")
-        right.addTab(self.metadata_text, "Metadata Summary")
-        splitter.addWidget(right)
+        self.detail_tabs.addTab(self.details_text, "Selected Item")
+        self.detail_tabs.addTab(self.metadata_text, "Metadata Summary")
+        splitter.addWidget(self.detail_tabs)
         splitter.setStretchFactor(0, 3)
         splitter.setStretchFactor(1, 2)
 
-        self.status_label = QtWidgets.QLabel("Choose an HDF5 file.")
+        self.status_label = QtWidgets.QLabel("")
         self.status_label.setObjectName("ToolStatus")
         root.addWidget(self.status_label)
 
-    def open_file(self, path: Path | str) -> None:
-        self.path_edit.setText(str(path))
-        self.load_file()
-        self.show()
-        self.raise_()
-        self.activateWindow()
-
     def browse_file(self) -> None:
-        start = Path(self.path_edit.text()).parent if self.path_edit.text().strip() else Path.home()
-        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open HDF5 structure viewer", str(start), H5_FILTER)
+        start = self.current_path.parent if self.current_path else Path.home()
+        path, _ = QtWidgets.QFileDialog.getOpenFileName(self, "Open HDF5 metadata", str(start), H5_FILTER)
         if path:
-            self.path_edit.setText(path)
-            self.load_file()
+            self.load(path)
 
-    def load_file(self) -> None:
-        path = Path(self.path_edit.text().strip())
+    def load(self, path: Path | str, select: str | None = None) -> None:
+        """Show ``path`` (read-only); ``select`` is an HDF5 path to select and reveal, e.g. a curve's group."""
+        path = Path(path)
+        if self.current_path != path or self.tree.topLevelItemCount() == 0:
+            self._load_tree(path)
+        if select:
+            self.select_path(select)
+
+    def _load_tree(self, path: Path) -> None:
+        self.current_path = path
+        self.file_label.setText(str(path))
         self.tree.clear()
         self.details_text.clear()
         self.metadata_text.clear()
@@ -1374,8 +1424,40 @@ class H5StructureViewerDialog(QtWidgets.QDialog):
             self.status_label.setText(f"Could not read HDF5: {exc}")
             return
         suffix = " Tree truncated for speed." if counter["truncated"] else ""
-        self.status_label.setText(f"Loaded {counter['items']} HDF5 items from {path}.{suffix}")
+        self.status_label.setText(f"Loaded {counter['items']} HDF5 items.{suffix}")
         self._apply_tree_filter()
+
+    def select_path(self, h5_path: str) -> bool:
+        """Select the tree item of ``h5_path`` (or its nearest listed parent) and reveal it."""
+        target = "/" + h5_path.strip("/")
+        found: QtWidgets.QTreeWidgetItem | None = None
+        best = -1
+        iterator = QtWidgets.QTreeWidgetItemIterator(self.tree)
+        while iterator.value() is not None:
+            item = iterator.value()
+            value = str(item.data(0, QtCore.Qt.ItemDataRole.UserRole) or "")
+            if value == target or (value != "/" and target.startswith(value + "/")) or value == "/":
+                if len(value) > best:
+                    found, best = item, len(value)
+            iterator += 1
+        if found is None:
+            return False
+        self.search_edit.clear()
+        parent = found.parent()
+        while parent is not None:
+            parent.setExpanded(True)
+            parent = parent.parent()
+        found.setExpanded(True)
+        self._fit_name_column()
+        self.tree.setCurrentItem(found)
+        self.tree.scrollToItem(found, QtWidgets.QAbstractItemView.ScrollHint.PositionAtCenter)
+        self.detail_tabs.setCurrentWidget(self.details_text)
+        return str(found.data(0, QtCore.Qt.ItemDataRole.UserRole)) == target
+
+    def _fit_name_column(self) -> None:
+        """Names in full (nested groups are deep), within reason."""
+        self.tree.resizeColumnToContents(0)
+        self.tree.setColumnWidth(0, max(300, min(self.tree.columnWidth(0) + 12, 520)))
 
     def _show_selected_details(self) -> None:
         items = self.tree.selectedItems()
@@ -1392,7 +1474,21 @@ class H5StructureViewerDialog(QtWidgets.QDialog):
             "",
             item.text(4),
         ]
+        if item.text(1) in {"group", "file"} and self.current_path is not None:
+            lines.extend(["", *self._group_contents(str(path))])
         self.details_text.setPlainText("\n".join(line for line in lines if line is not None))
+
+    def _group_contents(self, h5_path: str) -> list[str]:
+        """A group's datasets with their values (short ones) and its attributes."""
+        try:
+            with h5py.File(self.current_path, "r") as handle:
+                group = handle[h5_path]
+                if not isinstance(group, h5py.Group):
+                    return []
+                lines = _metadata_group_lines(group)
+        except Exception as exc:  # noqa: BLE001 - show the problem in the panel
+            return [f"Could not read {h5_path}: {exc}"]
+        return ["Contents:", *lines] if lines else []
 
     def _apply_tree_filter(self) -> None:
         needle = self.search_edit.text().strip().lower()
@@ -1507,7 +1603,12 @@ def _row_energy(group: h5py.Group, energy: object, row: int | None) -> float | N
 
 
 def group_roles(handle: h5py.File) -> dict[int, str]:
-    """What each measurement group is, from the task (GC, air, empty, ASAXS samples and solvents)."""
+    """What each measurement group is, from the task (GC, air, empty, ASAXS samples and solvents).
+
+    SAXS only has no GC, air or empty group: files written before 6.10.0 still list the
+    hidden defaults (1, 2, 3), so they are ignored there, and the group sample names
+    (stored since 6.10.0) are used instead.
+    """
     roles: dict[int, list[str]] = {}
 
     def add(raw: object, name: str) -> None:
@@ -1518,8 +1619,15 @@ def group_roles(handle: h5py.File) -> dict[int, str]:
         if group > 0 and name and name not in roles.setdefault(group, []):
             roles[group].append(name)
 
+    mode = handle.get("/entry/task/reduction_mode")
+    saxs_only = isinstance(mode, h5py.Dataset) and _value_preview(mode[()]).strip().lower() == "saxs"
     task_roles = handle.get("/entry/task/sample_roles")
-    if isinstance(task_roles, h5py.Group):
+    if isinstance(task_roles, h5py.Group) and saxs_only:
+        names = task_roles.get("saxs_group_names")
+        if isinstance(names, h5py.Dataset) and names.ndim == 1 and names.dtype.kind in {"S", "O", "U"}:
+            for index, name in enumerate(names[()], start=1):
+                add(index, _value_preview(name).strip())
+    elif isinstance(task_roles, h5py.Group):
         for key, name in (("gc_group", "GC"), ("air_group", "air"), ("empty_group", "empty")):
             if isinstance(task_roles.get(key), h5py.Dataset):
                 add(task_roles[key][()], name)
@@ -1532,7 +1640,7 @@ def group_roles(handle: h5py.File) -> dict[int, str]:
                 add(item["sample_group"][()], name)
             if isinstance(item.get("solvent_group"), h5py.Dataset):
                 add(item["solvent_group"][()], "solvent")
-    outputs = handle.get("/entry/asaxs_outputs")
+    outputs = None if saxs_only else handle.get("/entry/asaxs_outputs")
     for output in outputs.values() if isinstance(outputs, h5py.Group) else ():
         metadata = output.get("metadata") if isinstance(output, h5py.Group) else None
         if not isinstance(metadata, h5py.Group):

@@ -83,6 +83,8 @@ def reduction_input_record(
     outlier_zmax: float,
     delta_energy_percent: float,
     energy_offset_ev: float = 0.0,
+    energy_trend_tolerance: float | None = None,
+    population_choices: Sequence[str] | None = None,
 ) -> dict:
     record = {
         "stage": "reduction",
@@ -103,6 +105,14 @@ def reduction_input_record(
     # Only recorded when used, so files made without an offset still match a task without one.
     if energy_offset_ev:
         record["energy_offset_ev"] = float(energy_offset_ev)
+    # Same rule for the energy-trend check: only a non-default tolerance is recorded, so files
+    # reduced before the check existed still match (Redo Analysis applies the check to them).
+    from aswaxs_live.reduction.energy_trend import DEFAULT_TOLERANCE  # pylint: disable=import-outside-toplevel
+
+    if energy_trend_tolerance is not None and float(energy_trend_tolerance) != DEFAULT_TOLERANCE:
+        record["energy_trend_tolerance"] = float(energy_trend_tolerance)
+    if population_choices:
+        record["population_choices"] = sorted(str(value) for value in population_choices)
     return record
 
 

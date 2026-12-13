@@ -6,7 +6,7 @@ import h5py
 import numpy as np
 import pytest
 
-from aswaxs_live.app.qt import QtWidgets
+from aswaxs_live.app.qt import QtCore, QtWidgets
 from aswaxs_live.tools.iq_viewer.viewer import H5IqViewerDialog, discover_iq_curves, metadata_summary
 
 Q = np.linspace(0.01, 0.3, 30)
@@ -139,3 +139,21 @@ def test_metadata_summary_lists_per_energy_cf(tmp_path: Path) -> None:
     with h5py.File(path, "r") as handle:
         assert "xanos_calibration_factor: [100, 200, 300," in metadata_summary(handle)
         assert "2000]" in metadata_summary(handle)
+
+
+def test_right_click_shows_curve_metadata_in_merged_tab(app, tmp_path: Path) -> None:
+    path = _asaxs_file(tmp_path)
+    dialog = _open(app, path)
+    index = next(i for i, record in enumerate(dialog.curves) if record.group_path.startswith("/entry/asaxs_outputs/Au/corrected"))
+    record = dialog.curves[index]
+
+    dialog.show_curve_metadata(record)
+    app.processEvents()
+
+    panel = dialog.metadata_panel
+    assert dialog.viewer_tabs.currentWidget() is panel
+    assert panel.current_path == Path(record.h5_path)
+    current = panel.tree.currentItem()
+    assert current.data(0, QtCore.Qt.ItemDataRole.UserRole) == record.group_path
+    assert "Path: /entry/asaxs_outputs/Au/corrected_I_q_E" in panel.details_text.toPlainText()
+    dialog.close()

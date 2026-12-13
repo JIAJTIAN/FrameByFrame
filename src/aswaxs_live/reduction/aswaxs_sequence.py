@@ -42,6 +42,20 @@ from aswaxs_live.reduction.analysis_h5 import (
     write_glassy_carbon_normalization_to_analysis_h5,
     write_reduction_to_analysis_h5,
 )
+from aswaxs_live.reduction.energy_trend import (
+    DEFAULT_TOLERANCE as DEFAULT_ENERGY_TREND_TOLERANCE,
+    BAND_NAMES as ENERGY_TREND_BANDS,
+    CHOICE_ALL_FRAMES,
+    STATUS_HUMAN,
+    STATUS_NOT_CHECKED,
+    STATUS_OFF_TREND,
+    STATUS_SWITCHED,
+    EnergyFrames,
+    band_features,
+    excess_text,
+    reject_outliers,
+    select_group_frames,
+)
 from aswaxs_live.reduction.frame_curves import FrameCurveLookup, energies_match, frame_curve_lookup_for_args
 from aswaxs_live.reduction.stage_markers import (
     REDUCTION_GROUP,
@@ -125,6 +139,19 @@ class GroupAverage:
     frame_qc_status: str = "complete"
     frame_qc_shard: str | None = None
     frame_qc_group: str | None = None
+    # Per-frame values (frame order) kept for the energy-trend selection after all energies.
+    frame_sequence_indices: list[int] | None = None
+    frame_totals: np.ndarray | None = None
+    frame_features: np.ndarray | None = None
+    frame_norm_totals: np.ndarray | None = None  # integrated monitor-normalized I per frame (for display)
+    frame_population: np.ndarray | None = None  # per frame: population index, -1 = in none
+    rejection_reasons: dict[int, str] | None = None
+    # Energy-trend result for this energy/group (see energy_trend.py).
+    trend_status: str = STATUS_NOT_CHECKED
+    trend_population_sizes: list[int] | None = None
+    trend_chosen_population: int = 0
+    trend_excess: np.ndarray | None = None
+    trend_tolerance: float = float("nan")
 
 
 @dataclass
@@ -269,6 +296,26 @@ def build_parser() -> argparse.ArgumentParser:
         help="Override monitor normalization key. Defaults: Pil300K -> SPDS, Eig1M -> WPDS.",
     )
     parser.add_argument("--outlier-zmax", type=float, default=3.5, help="MAD modified-z threshold for bad-frame rejection.")
+    parser.add_argument(
+        "--energy-trend-tolerance",
+        type=float,
+        default=DEFAULT_ENERGY_TREND_TOLERANCE,
+        help=(
+            "Per group, an energy must lie between its neighbouring energies within this fraction "
+            "(twice this at the first/last energy); off-trend majorities are replaced by an on-trend "
+            "population. 0 turns the energy-trend check off."
+        ),
+    )
+    parser.add_argument(
+        "--population-choice",
+        action="append",
+        default=[],
+        metavar="GROUP:ENERGY=POP",
+        help=(
+            "A person's frame choice for one group and energy: POP is the population number "
+            "(1 = largest) or 'all' for every frame. Repeat for more energies."
+        ),
+    )
     parser.add_argument("--sample-group", type=int, help="Group index for sample.")
     parser.add_argument("--asaxs-output-name", default="sample", help="Output name for the single sample-group workflow.")
     parser.add_argument(
@@ -642,19 +689,6 @@ def read_frame_inputs(path: Path, dataset_path: str, monitor_key: str) -> tuple[
     return raw_energy_kev, image, monitor_value, timings
 
 
-def reject_outliers(total_intensities: np.ndarray, zmax: float) -> np.ndarray:
-    finite = np.isfinite(total_intensities)
-    if np.count_nonzero(finite) == 0:
-        return np.zeros_like(total_intensities, dtype=bool)
-    median = np.median(total_intensities[finite])
-    mad = np.median(np.abs(total_intensities[finite] - median))
-    if mad == 0:
-        return finite
-    modified_z = np.full_like(total_intensities, np.inf, dtype=float)
-    modified_z[finite] = 0.6745 * (total_intensities[finite] - median) / mad
-    return np.abs(modified_z) <= zmax
-
-
 def resample_to_q(q_target: np.ndarray, q_source: np.ndarray, values: np.ndarray) -> np.ndarray:
     mask = np.isfinite(q_source) & np.isfinite(values)
     if np.count_nonzero(mask) < 2:
@@ -994,60 +1028,217 @@ def reduce_manifest_frames_parallel(
     return sorted(averages, key=lambda avg: (avg.energy_index, avg.group_index))
 
 
-def average_groups(curves: list[FrameCurve], zmax: float) -> list[GroupAverage]:
-    """Reject repeated-frame outliers and average accepted frames by group."""
+def average_groups(
+    curves: list[FrameCurve],
+    zmax: float,
+    keep_override: Mapping[tuple[int, int], np.ndarray] | None = None,
+    rejection_reasons: Mapping[tuple[int, int], Mapping[int, str]] | None = None,
+) -> list[GroupAverage]:
+    """Reject repeated-frame outliers and average accepted frames by group.
+
+    ``keep_override`` (per (energy, group), one bool per frame in frame order) replaces the
+    within-energy filter; the energy-trend selection uses it after it has seen all energies.
+    """
     grouped: dict[tuple[int, int], list[FrameCurve]] = {}
     for curve in curves:
         grouped.setdefault((curve.item.energy_index, curve.item.group_index), []).append(curve)
 
     averages: list[GroupAverage] = []
-    for (energy_index, group_index), group_curves in sorted(grouped.items()):
-        frame_qc = analyze_frame_series(frame_series_from_curves(group_curves)) if len(group_curves) > 1 else None
-        frame_qc_status = "complete" if frame_qc is not None else "not_applicable_single_frame"
+    for key, group_curves in sorted(grouped.items()):
+        group_curves = sorted(group_curves, key=lambda curve: curve.item.frame_index)
         totals = np.asarray([curve.total_intensity for curve in group_curves], dtype=float)
-        keep = reject_outliers(totals, zmax)
-        if np.count_nonzero(keep) == 0:
-            raise ValueError(f"All frames rejected for energy {energy_index}, group {group_index}")
-        kept_curves = [curve for curve, keep_one in zip(group_curves, keep) if keep_one]
-        q_ref = kept_curves[0].q
-        kept_stack = np.vstack([resample_to_q(q_ref, curve.q, curve.normalized_intensity) for curve in kept_curves])
-        kept_error_stack = np.vstack([resample_to_q(q_ref, curve.q, curve.normalized_error) for curve in kept_curves])
-        avg_intensity = np.nanmean(kept_stack, axis=0)
-        raw_error = np.sqrt(np.nansum(kept_error_stack**2, axis=0)) / max(1, len(kept_curves))
-        if len(kept_curves) > 1:
-            # Uncertainty of the mean: frame-to-frame spread / sqrt(frames in that q bin).
-            # (The spread alone is ~sqrt(N) too large and disagreed with the 1-frame Poisson case.)
-            frames_per_bin = np.sum(np.isfinite(kept_stack), axis=0)
-            with np.errstate(invalid="ignore", divide="ignore"):
-                spread = np.nanstd(kept_stack, axis=0, ddof=1)
-                avg_error = spread / np.sqrt(frames_per_bin)
-            avg_error = np.where(np.isfinite(avg_error) & (frames_per_bin > 1), avg_error, raw_error)
+        if keep_override is not None and key in keep_override:
+            keep = np.asarray(keep_override[key], dtype=bool)
+            if keep.shape != totals.shape:
+                raise ValueError(f"Frame selection for energy {key[0]}, group {key[1]} does not match its frames")
         else:
-            avg_error = raw_error
-        energy_values = [curve.energy_kev for curve in kept_curves if curve.energy_kev is not None]
-        monitor_values = [curve.monitor_value for curve in kept_curves]
-        averages.append(
-            GroupAverage(
-                energy_index=energy_index,
-                group_index=group_index,
-                q=q_ref,
-                energy_kev=float(np.mean(energy_values)) if energy_values else None,
-                avg_intensity=avg_intensity,
-                avg_error=avg_error,
-                frame_count=len(group_curves),
-                kept_count=len(kept_curves),
-                dropped_count=len(group_curves) - len(kept_curves),
-                kept_sequence_indices=[curve.item.sequence_index for curve in kept_curves],
-                dropped_sequence_indices=[
-                    curve.item.sequence_index for curve, keep_one in zip(group_curves, keep) if not keep_one
-                ],
-                avg_total_intensity=_integrated_intensity(q_ref, avg_intensity),
-                avg_monitor_value=float(np.mean(monitor_values)),
-                frame_qc=frame_qc,
-                frame_qc_status=frame_qc_status,
-            )
-        )
+            keep = reject_outliers(totals, zmax)
+        reasons = None if rejection_reasons is None else rejection_reasons.get(key)
+        averages.append(_average_selected_frames(key, group_curves, totals, keep, reasons))
     return averages
+
+
+def _average_selected_frames(
+    key: tuple[int, int],
+    group_curves: list[FrameCurve],
+    totals: np.ndarray,
+    keep: np.ndarray,
+    reasons: Mapping[int, str] | None = None,
+) -> GroupAverage:
+    energy_index, group_index = key
+    frame_qc = analyze_frame_series(frame_series_from_curves(group_curves)) if len(group_curves) > 1 else None
+    frame_qc_status = "complete" if frame_qc is not None else "not_applicable_single_frame"
+    if np.count_nonzero(keep) == 0:
+        raise ValueError(f"All frames rejected for energy {energy_index}, group {group_index}")
+    kept_curves = [curve for curve, keep_one in zip(group_curves, keep) if keep_one]
+    q_ref = kept_curves[0].q
+    kept_stack = np.vstack([resample_to_q(q_ref, curve.q, curve.normalized_intensity) for curve in kept_curves])
+    kept_error_stack = np.vstack([resample_to_q(q_ref, curve.q, curve.normalized_error) for curve in kept_curves])
+    avg_intensity = np.nanmean(kept_stack, axis=0)
+    raw_error = np.sqrt(np.nansum(kept_error_stack**2, axis=0)) / max(1, len(kept_curves))
+    if len(kept_curves) > 1:
+        # Uncertainty of the mean: frame-to-frame spread / sqrt(frames in that q bin).
+        # (The spread alone is ~sqrt(N) too large and disagreed with the 1-frame Poisson case.)
+        frames_per_bin = np.sum(np.isfinite(kept_stack), axis=0)
+        with np.errstate(invalid="ignore", divide="ignore"):
+            spread = np.nanstd(kept_stack, axis=0, ddof=1)
+            avg_error = spread / np.sqrt(frames_per_bin)
+        avg_error = np.where(np.isfinite(avg_error) & (frames_per_bin > 1), avg_error, raw_error)
+    else:
+        avg_error = raw_error
+    energy_values = [curve.energy_kev for curve in kept_curves if curve.energy_kev is not None]
+    monitor_values = [curve.monitor_value for curve in kept_curves]
+    sequence = [curve.item.sequence_index for curve in group_curves]
+    normalized_stack = np.vstack([resample_to_q(q_ref, curve.q, curve.normalized_intensity) for curve in group_curves])
+    dropped = [index for index, keep_one in zip(sequence, keep) if not keep_one]
+    return GroupAverage(
+        energy_index=energy_index,
+        group_index=group_index,
+        q=q_ref,
+        energy_kev=float(np.mean(energy_values)) if energy_values else None,
+        avg_intensity=avg_intensity,
+        avg_error=avg_error,
+        frame_count=len(group_curves),
+        kept_count=len(kept_curves),
+        dropped_count=len(group_curves) - len(kept_curves),
+        kept_sequence_indices=[curve.item.sequence_index for curve in kept_curves],
+        dropped_sequence_indices=dropped,
+        avg_total_intensity=_integrated_intensity(q_ref, avg_intensity),
+        avg_monitor_value=float(np.mean(monitor_values)),
+        frame_qc=frame_qc,
+        frame_qc_status=frame_qc_status,
+        frame_sequence_indices=sequence,
+        frame_totals=totals,
+        frame_features=band_features(normalized_stack),
+        frame_norm_totals=np.asarray([_integrated_intensity(q_ref, row) for row in normalized_stack], dtype=float),
+        rejection_reasons={
+            index: (reasons or {}).get(index, "total_intensity_outlier") for index in dropped
+        },
+    )
+
+
+def parse_population_choices(values: list[str]) -> dict[int, dict[int, int]]:
+    """``["3:11=2", "6:4=all"]`` -> {group: {energy: population index (0-based) or CHOICE_ALL_FRAMES}}."""
+    choices: dict[int, dict[int, int]] = {}
+    for text in values:
+        match = re.fullmatch(r"\s*(\d+)\s*:\s*(\d+)\s*=\s*(all|\d+)\s*", str(text), flags=re.IGNORECASE)
+        if match is None:
+            raise ValueError(f"--population-choice must look like GROUP:ENERGY=POP or GROUP:ENERGY=all, got {text!r}")
+        group, energy, pop = int(match.group(1)), int(match.group(2)), match.group(3).lower()
+        if pop != "all" and int(pop) < 1:
+            raise ValueError(f"--population-choice population numbers start at 1, got {text!r}")
+        choices.setdefault(group, {})[energy] = CHOICE_ALL_FRAMES if pop == "all" else int(pop) - 1
+    return choices
+
+
+def _choice_text(decision) -> str:
+    if decision.chosen_population == CHOICE_ALL_FRAMES:
+        return "all frames (plain filter)"
+    size = decision.population_sizes[decision.chosen_population]
+    return f"population {decision.chosen_population + 1} ({size} frames)"
+
+
+def apply_energy_trend_selection(
+    averages: list[GroupAverage],
+    items: list[ManifestItem],
+    args: argparse.Namespace,
+    monitor_key: str,
+) -> tuple[list[GroupAverage], list[str]]:
+    """Check every group's trend across adjacent energies and fix majority-bad energies.
+
+    Returns the (possibly rebuilt) averages and one log line per energy that switched to a
+    smaller on-trend population or is off the trend. Groups are never compared with each
+    other. Rebuilt groups are integrated again from the raw files so they are exact.
+    """
+    tolerance = float(getattr(args, "energy_trend_tolerance", DEFAULT_ENERGY_TREND_TOLERANCE) or 0.0)
+    zmax = float(args.outlier_zmax)
+    choices = parse_population_choices(getattr(args, "population_choice", None) or [])
+    by_group: dict[int, list[GroupAverage]] = {}
+    for average in averages:
+        by_group.setdefault(average.group_index, []).append(average)
+    replacements: dict[tuple[int, int], GroupAverage] = {}
+    messages: list[str] = []
+    items_by_key: dict[tuple[int, int], list[ManifestItem]] = {}
+    for item in items:
+        items_by_key.setdefault((item.energy_index, item.group_index), []).append(item)
+    for group_index, group_averages in sorted(by_group.items()):
+        usable = [avg for avg in group_averages if avg.frame_totals is not None and avg.frame_features is not None]
+        if len(usable) != len(group_averages):
+            continue
+        frames = [
+            EnergyFrames(avg.energy_index, avg.group_index, avg.energy_kev, avg.frame_totals, avg.frame_features)
+            for avg in group_averages
+        ]
+        decisions = select_group_frames(frames, zmax, tolerance, choices.get(group_index))
+        for average, decision in zip(group_averages, decisions):
+            average.trend_status = decision.status
+            average.trend_population_sizes = list(decision.population_sizes)
+            average.trend_chosen_population = int(decision.chosen_population)
+            average.trend_excess = np.asarray(decision.excess, dtype=float)
+            average.trend_tolerance = float(decision.tolerance)
+            average.frame_population = np.asarray(decision.frame_population, dtype=int)
+            energy_text = f"{average.energy_kev:.4f} keV" if average.energy_kev is not None else "energy unknown"
+            label = f"group {group_index} energy {average.energy_index:03d} ({energy_text})"
+            worst = float(np.nanmax(decision.excess)) if np.any(np.isfinite(decision.excess)) else float("nan")
+            if decision.off_trend:
+                messages.append(
+                    f"Energy trend: {label} is off its neighbours' trend by {excess_text(worst)} and no frame "
+                    f"population fits; frames kept, check this energy"
+                )
+            kept_now = set(average.kept_sequence_indices)
+            current_keep = np.asarray(
+                [index in kept_now for index in average.frame_sequence_indices or []], dtype=bool
+            )
+            if np.array_equal(current_keep, decision.keep):
+                if decision.status == STATUS_HUMAN:
+                    messages.append(
+                        f"Energy trend: {label}: your choice, {_choice_text(decision)}; "
+                        f"same frames as before ({average.kept_count} kept)"
+                    )
+                continue
+            key = (average.energy_index, average.group_index)
+            group_items = sorted(items_by_key.get(key, []), key=lambda item: item.frame_index)
+            if len(group_items) != decision.keep.size:
+                messages.append(f"Energy trend: {label} could not be rebuilt (frame count changed); kept as is")
+                average.trend_status = STATUS_OFF_TREND
+                continue
+            curves = reduce_manifest_frames(group_items, args, monitor_key)
+            sequence = [item.sequence_index for item in group_items]
+            chosen = decision.population_sizes[decision.chosen_population] if decision.chosen_population >= 0 else decision.keep.size
+            members = set(int(row) for row in decision.chosen_members)
+            # Frames outside the chosen population were dropped by the trend; frames inside it that the
+            # within-energy filter dropped keep the usual reason.
+            reasons = {
+                index: (
+                    "total_intensity_outlier"
+                    if row in members
+                    else ("human_choice_other_population" if decision.status == STATUS_HUMAN else "energy_trend_off_trend_population")
+                )
+                for row, index in enumerate(sequence)
+            }
+            rebuilt = average_groups(curves, zmax, keep_override={key: decision.keep}, rejection_reasons={key: reasons})[0]
+            for field_name in (
+                "trend_status",
+                "trend_population_sizes",
+                "trend_chosen_population",
+                "trend_excess",
+                "trend_tolerance",
+                "frame_population",
+            ):
+                setattr(rebuilt, field_name, getattr(average, field_name))
+            replacements[key] = rebuilt
+            if decision.status == STATUS_HUMAN:
+                messages.append(
+                    f"Energy trend: {label}: your choice, {_choice_text(decision)}; {rebuilt.kept_count} frames kept"
+                )
+                continue
+            messages.append(
+                f"Energy trend: {label}: most of its {decision.keep.size} frames are off the trend; used the "
+                f"on-trend population {decision.chosen_population + 1} ({chosen} frames, {rebuilt.kept_count} kept)"
+            )
+    if replacements:
+        averages = [replacements.get((avg.energy_index, avg.group_index), avg) for avg in averages]
+    return averages, messages
 
 
 def group_lookup(averages: list[GroupAverage]) -> dict[tuple[int, int], GroupAverage]:
@@ -1641,11 +1832,20 @@ def main() -> int:
     print(f"Detector: {detector}")
     print(f"Monitor normalization key: {monitor_key}")
     print(f"Jobs: {args.jobs}")
-    print("Order: integrate frames -> reject bad frames by total intensity -> normalize kept frames -> average groups")
+    print(
+        "Order: integrate frames -> per energy, frame populations + total-intensity filter -> "
+        "per group, check the trend across adjacent energies -> average groups"
+    )
 
     geometry_metadata = poni_geometry_metadata(args.poni)
     averages = reduce_manifest_frames_parallel(items, args, monitor_key)
+    first_averages = list(averages)
     try:
+        averages, trend_messages = apply_energy_trend_selection(averages, items, args, monitor_key)
+        for message in trend_messages:
+            print(message if "your choice" in message else f"WARNING: {message}")
+        if not trend_messages:
+            print("Energy trend: every group follows its neighbouring energies.")
         for avg in averages:
             write_group_average(avg, output_dir, geometry_metadata)
         summary_path = write_summary(averages, output_dir, monitor_key, detector, args)
@@ -1664,7 +1864,7 @@ def main() -> int:
             geometry_metadata=geometry_metadata,
         )
     finally:
-        cleanup_frame_stability_shards(averages)
+        cleanup_frame_stability_shards(first_averages + averages)
 
     print(f"Wrote group summary: {summary_path}")
     print(f"Wrote {len(averages)} group-average files.")
@@ -1692,6 +1892,14 @@ def reduction_record_from_args(items: list[ManifestItem], args: argparse.Namespa
         outlier_zmax=float(args.outlier_zmax),
         delta_energy_percent=float(args.delta_energy_percent),
         energy_offset_ev=float(getattr(args, "energy_offset_ev", 0.0) or 0.0),
+        energy_trend_tolerance=float(
+            getattr(args, "energy_trend_tolerance", DEFAULT_ENERGY_TREND_TOLERANCE) or 0.0
+        ),
+        population_choices=[
+            f"{group}:{energy}={'all' if pop == CHOICE_ALL_FRAMES else pop + 1}"
+            for group, energies in parse_population_choices(getattr(args, "population_choice", None) or []).items()
+            for energy, pop in energies.items()
+        ],
     )
 
 
@@ -1781,6 +1989,7 @@ def _write_sequence_analysis_h5(
         frame_filter_log=frame_log,
     )
     write_frame_stability_results(analysis_path, reduction_process_path, detector, averages)
+    write_energy_trend_results(analysis_path, reduction_process_path, averages)
     if mark_done:
         _mark_reduction_done(Path(analysis_path), items, args, monitor_key)
 
@@ -1888,6 +2097,95 @@ def _write_sequence_analysis_h5(
     )
 
 
+ENERGY_TREND_GROUP = "energy_trend_qc"
+
+
+def write_energy_trend_results(analysis_path: Path, process_path: str, averages: list[GroupAverage]) -> None:
+    """Store each energy/group's trend check under the reduction process (one row each)."""
+    rows = sorted(averages, key=lambda avg: (avg.group_index, avg.energy_index))
+    with h5py.File(analysis_path, "a") as handle:
+        process = handle[process_path]
+        if ENERGY_TREND_GROUP in process:
+            del process[ENERGY_TREND_GROUP]
+        group = process.create_group(ENERGY_TREND_GROUP)
+        group.attrs["method"] = (
+            "Per detector group (never between groups): frames of each energy are split into populations "
+            "(agreeing within 6 noise sigmas in three q bands); each energy's population must lie between its "
+            "two neighbouring energies (monotonic bracket) within the tolerance, the first/last energy within "
+            "twice the tolerance of a straight continuation. An off-trend majority is replaced by an on-trend "
+            "population (energy_trend_minority); with none, the energy is flagged and kept (energy_off_trend). "
+            "The within-energy MAD filter on total intensity then runs around the chosen population."
+        )
+        group.attrs["basis"] = (
+            "Below an absorption edge f'(E) changes monotonically and f''(E) is nearly constant, so ASAXS "
+            "intensity is a smooth, monotonic function of energy between adjacent energies (Stuhrmann 1985; "
+            "Ballauff & Jusufi 2006, Colloid Polym. Sci. 284:1303; Sztucki et al. 2012)."
+        )
+        group.attrs["band_names"] = ",".join(ENERGY_TREND_BANDS)
+        group.attrs["excess_units"] = "natural log of intensity (~ relative)"
+        group.create_dataset("group_index", data=np.asarray([avg.group_index for avg in rows], dtype=int))
+        group.create_dataset("energy_index", data=np.asarray([avg.energy_index for avg in rows], dtype=int))
+        energy = group.create_dataset(
+            "energy",
+            data=np.asarray([np.nan if avg.energy_kev is None else avg.energy_kev for avg in rows], dtype=float),
+        )
+        energy.attrs["units"] = "keV"
+        string = h5py.string_dtype()
+        group.create_dataset("status", data=np.asarray([avg.trend_status for avg in rows], dtype=object), dtype=string)
+        group.create_dataset(
+            "population_sizes",
+            data=np.asarray(
+                [",".join(str(size) for size in (avg.trend_population_sizes or [])) for avg in rows], dtype=object
+            ),
+            dtype=string,
+        )
+        group.create_dataset(
+            "chosen_population", data=np.asarray([avg.trend_chosen_population for avg in rows], dtype=int)
+        )
+        excess = np.vstack(
+            [
+                np.asarray(avg.trend_excess, dtype=float)
+                if avg.trend_excess is not None
+                else np.full(len(ENERGY_TREND_BANDS), np.nan)
+                for avg in rows
+            ]
+        ) if rows else np.empty((0, len(ENERGY_TREND_BANDS)))
+        group.create_dataset("excess", data=excess)
+        group.create_dataset("tolerance", data=np.asarray([avg.trend_tolerance for avg in rows], dtype=float))
+        group.create_dataset("kept_count", data=np.asarray([avg.kept_count for avg in rows], dtype=int))
+        group.create_dataset("frame_count", data=np.asarray([avg.frame_count for avg in rows], dtype=int))
+
+
+def read_energy_trend_flags(analysis_path: Path) -> list[str]:
+    """One line per energy/group whose trend check switched population or flagged it."""
+    lines: list[str] = []
+    try:
+        with h5py.File(analysis_path, "r") as handle:
+            group = handle.get(f"/entry/process_01_reduction/{ENERGY_TREND_GROUP}")
+            if group is None:
+                return lines
+            status = [value.decode() if isinstance(value, bytes) else str(value) for value in group["status"][()]]
+            for row, text in enumerate(status):
+                if text not in (STATUS_SWITCHED, STATUS_OFF_TREND):
+                    continue
+                energy = float(group["energy"][row])
+                excess = np.asarray(group["excess"][row], dtype=float)
+                worst = float(np.nanmax(excess)) if np.any(np.isfinite(excess)) else float("nan")
+                where = f"group {int(group['group_index'][row])} energy {int(group['energy_index'][row]):03d}"
+                if np.isfinite(energy):
+                    where += f" ({energy:.4f} keV)"
+                if text == STATUS_SWITCHED:
+                    lines.append(
+                        f"{where}: most frames were off the energy trend; used the on-trend frames "
+                        f"({int(group['kept_count'][row])}/{int(group['frame_count'][row])} kept)"
+                    )
+                else:
+                    lines.append(f"{where}: off the energy trend by {excess_text(worst)}, no frames fit; check this energy")
+    except (OSError, KeyError):
+        return lines
+    return lines
+
+
 def _frame_filter_log_from_averages(
     averages: list[GroupAverage],
     items: list[ManifestItem],
@@ -1908,6 +2206,22 @@ def _frame_filter_log_from_averages(
         for average in averages
         for sequence_index in average.kept_sequence_indices
     }
+    frame_norm_total: dict[int, float] = {}
+    frame_population: dict[int, int] = {}
+    for average in averages:
+        sequence = getattr(average, "frame_sequence_indices", None) or []
+        totals = getattr(average, "frame_norm_totals", None)
+        labels = getattr(average, "frame_population", None)
+        for row, sequence_index in enumerate(sequence):
+            if totals is not None and row < len(totals):
+                frame_norm_total[sequence_index] = float(totals[row])
+            if labels is not None and row < len(labels):
+                frame_population[sequence_index] = int(labels[row])
+    stored_reasons = {
+        sequence_index: reason
+        for average in averages
+        for sequence_index, reason in (getattr(average, "rejection_reasons", None) or {}).items()
+    }
     sequence_index: list[int] = []
     energy_index: list[int] = []
     group_index: list[int] = []
@@ -1927,7 +2241,7 @@ def _frame_filter_log_from_averages(
         frame_index.append(item.frame_index)
         source_file.append(str(item.path))
         accepted.append(is_accepted)
-        reason.append("total_intensity_outlier" if is_rejected else "")
+        reason.append(stored_reasons.get(item.sequence_index, "total_intensity_outlier") if is_rejected else "")
         metric.append(average_metric.get(item.sequence_index, np.nan))
         low.append(np.nan)
         high.append(outlier_zmax)
@@ -1942,6 +2256,15 @@ def _frame_filter_log_from_averages(
         "metric_value": np.asarray(metric, dtype=float),
         "threshold_low": np.asarray(low, dtype=float),
         "threshold_high": np.asarray(high, dtype=float),
+        # Integrated monitor-normalized I of every frame, and its frame population (energy trend).
+        "frame_total_intensity": np.asarray(
+            [frame_norm_total.get(item.sequence_index, np.nan) for item in sorted(items, key=lambda value: value.sequence_index)],
+            dtype=float,
+        ),
+        "population": np.asarray(
+            [frame_population.get(item.sequence_index, -1) for item in sorted(items, key=lambda value: value.sequence_index)],
+            dtype=int,
+        ),
     }
 
 

@@ -33,8 +33,8 @@ def _pg_updateView_silent(self):
 _pg_gi.GraphicsItem._updateView = _pg_updateView_silent
 
 from aswaxs_live.tools.iq_viewer import H5IqViewerDialog
-from aswaxs_live.tools.iq_viewer import H5StructureViewerDialog
 from aswaxs_live.tools.iq_viewer.viewer import group_row_cf_thickness
+from aswaxs_live.app.frame_outlier_dialog import open_frame_outlier_dialog
 from aswaxs_live.tools.rack_builder import RackBuilderDialog
 from aswaxs_live.tools.linkers.sample_position import SamplePositionBridgeError, launch_sample_position_app
 from aswaxs_live.tools.linkers.xanos import XAnoSLinkerError as XAnoSBridgeError, open_xanos_components_window
@@ -1066,7 +1066,6 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.queue_locked = False
         self._queue_selection_mode = QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
         self.h5_iq_viewer: H5IqViewerDialog | None = None
-        self.h5_structure_viewer: H5StructureViewerDialog | None = None
         self.pyfai_setup_window: QtWidgets.QMainWindow | None = None
         self.online_reducer_window: QtWidgets.QMainWindow | None = None
         self.xanos_components_window: QtWidgets.QWidget | None = None
@@ -1083,6 +1082,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self._monitor_pv_scan_signature: tuple[str, str, str] | None = None
         self._scan_serial: int = 0
         self._folder_scan_counts: tuple[int, int] = (0, 0)
+        self._folder_scan_done = False
         self._calibration_dir: str = ""
         self._builder_save_timer = QtCore.QTimer(self)
         self._builder_save_timer.setSingleShot(True)
@@ -1444,7 +1444,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.open_output_action.triggered.connect(self.open_selected_output)
         self.h5_iq_viewer_action = QtGui.QAction("HDF5 I-q Plot Viewer", self)
         self.h5_iq_viewer_action.triggered.connect(self.open_h5_iq_viewer)
-        self.h5_structure_viewer_action = QtGui.QAction("HDF5 Structure / Metadata Viewer", self)
+        self.h5_structure_viewer_action = QtGui.QAction("HDF5 Metadata (in the I-q Viewer)", self)
         self.h5_structure_viewer_action.triggered.connect(self.open_h5_structure_viewer)
         self.online_reducer_action = QtGui.QAction("Online 1-D Reducer", self)
         self.online_reducer_action.triggered.connect(self.open_online_reducer)
@@ -1456,6 +1456,12 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.xanos_components_action.triggered.connect(self.open_xanos_components)
         self.xmodfit_action = QtGui.QAction("XModFit", self)
         self.xmodfit_action.triggered.connect(self.open_xmodfit)
+        self.frame_outliers_action = QtGui.QAction("Review Frame Outliers…", self)
+        self.frame_outliers_action.setToolTip(
+            "Integrated intensity of every frame against energy, per group; energies the energy-trend\n"
+            "check flagged; choose which frame population each of them uses (applied on Redo Analysis)."
+        )
+        self.frame_outliers_action.triggered.connect(self.review_frame_outliers)
         self.send_to_xanos_action = QtGui.QAction("Send to XAnoS Components", self)
         self.send_to_xanos_action.triggered.connect(self.send_selected_task_to_xanos)
         self.frame_stability_help_action = QtGui.QAction("Frame Stability QC Guide", self)
@@ -1691,6 +1697,13 @@ class DashboardWindow(QtWidgets.QMainWindow):
         refresh = QtWidgets.QPushButton("Refresh")
         refresh.clicked.connect(self.refresh_current_curves)
         controls.addWidget(refresh)
+        frame_outliers = QtWidgets.QPushButton("Frame Outliers…")
+        frame_outliers.setToolTip(
+            "Review the selected task's frames: integrated intensity against energy per group,\n"
+            "energies flagged by the energy-trend check, and which frame population each uses."
+        )
+        frame_outliers.clicked.connect(self.review_frame_outliers)
+        controls.addWidget(frame_outliers)
         controls.addStretch(1)
 
         self.current_curve_plot = pg.PlotWidget()
@@ -1745,7 +1758,11 @@ class DashboardWindow(QtWidgets.QMainWindow):
         layout.setContentsMargins(14, 12, 14, 12)
         layout.setSpacing(10)
 
-        self.builder_step_titles = ["Raw Data", "Task Type", "Sequence", "Calibration", "Samples & Finish"]
+        # Task type first (it sets the detectors), then the sequence (it sets how many files the
+        # task needs), then the raw data, checked against that count.
+        self.builder_step_titles = ["Task Type", "Sequence", "Raw Data", "Calibration", "Samples & Finish"]
+        self.BUILDER_RAW_STEP = self.builder_step_titles.index("Raw Data")
+        self.BUILDER_CALIBRATION_STEP = self.builder_step_titles.index("Calibration")
         self.builder_step_track = QtWidgets.QFrame()
         self.builder_step_track.setObjectName("BuilderStepTrack")
         step_track_layout = QtWidgets.QHBoxLayout(self.builder_step_track)
@@ -1813,7 +1830,12 @@ class DashboardWindow(QtWidgets.QMainWindow):
         identity_group = QtWidgets.QGroupBox("Task Identity")
         identity_form = QtWidgets.QFormLayout(identity_group)
         identity_form.addRow("Task name", self.task_name_edit)
+        self.task_name_edit.setPlaceholderText("Left empty: named after the raw data folder")
         type_panel_layout.addWidget(identity_group)
+        detector_group = QtWidgets.QGroupBox("Detector Acquisition")
+        detector_form = QtWidgets.QFormLayout(detector_group)
+        detector_form.addRow("Mode", self.detector_mode_combo)
+        type_panel_layout.addWidget(detector_group)
         mode_header = QtWidgets.QLabel("Analysis Mode")
         mode_header.setStyleSheet("font-weight: 600; color: #374151; font-size: 11px; margin-top: 6px;")
         type_panel_layout.addWidget(mode_header)
@@ -1977,10 +1999,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
         )
         raw_layout.addWidget(raw_help_btn, 0, QtCore.Qt.AlignmentFlag.AlignLeft)
         raw_layout.addWidget(raw_help)
-        detector_group = QtWidgets.QGroupBox("Detector Acquisition")
-        detector_form = QtWidgets.QFormLayout(detector_group)
-        detector_form.addRow("Mode", self.detector_mode_combo)
-        raw_layout.addWidget(detector_group)
+        self.raw_expected_label = QtWidgets.QLabel()
+        self.raw_expected_label.setObjectName("BuilderReview")
+        self.raw_expected_label.setWordWrap(True)
+        raw_layout.addWidget(self.raw_expected_label)
         raw_form = QtWidgets.QFormLayout()
         raw_form.addRow("Experiment folder", raw_row)
         raw_layout.addLayout(raw_form)
@@ -2004,17 +2026,18 @@ class DashboardWindow(QtWidgets.QMainWindow):
         detector_lists.addWidget(self.pil_raw_group, 1)
         detector_lists.addWidget(self.eig_raw_group, 1)
         raw_layout.addLayout(detector_lists, 1)
-        raw_layout.addStretch(1)
+        self.raw_output_slot = QtWidgets.QVBoxLayout()
+        raw_layout.addLayout(self.raw_output_slot)
 
         self.energy_spin = self._spin(1, 999, 20)
         self.group_spin = self._spin(1, 999, 13)
         self.frame_spin = self._spin(1, 999, 10)
-        _sequence_page, sequence_layout = step_page("Confirm sequence and output")
+        _sequence_page, sequence_layout = step_page("Set the acquisition sequence")
         seq_help = QtWidgets.QLabel(
             "Energies: number of distinct X-ray energies in the ASAXS scan (SAXS only: always 1, not asked). "
             "Groups per energy: number of sample/solvent/calibration positions measured at each energy. "
             "Frames per measurement: how many detector exposures are averaged per position. "
-            "The total frame count is shown below so you can verify the sequence matches your run plan."
+            "The total frame count is shown below; the Raw Data step that follows checks the files against it."
         )
         seq_help.setWordWrap(True)
         seq_help.setObjectName("BuilderReview")
@@ -2057,7 +2080,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
         seq_form_col = QtWidgets.QVBoxLayout()
         seq_form_col.setSpacing(10)
         seq_form_col.addWidget(sequence_group)
-        # monitor_group added to seq_form_col later, then output_group
+        seq_form_col.addStretch(1)
+        self.raw_output_slot.addWidget(output_group)
 
         if _SVG_WIDGETS_OK:
             seq_svg_widget = _AspectSvgWidget()
@@ -2118,9 +2142,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         monitor_scan_row.addWidget(self.scan_monitor_button)
         monitor_scan_row.addStretch(1)
         monitor_form.addRow("Read from data", monitor_scan_row)
-        seq_form_col.addWidget(monitor_group)
-        seq_form_col.addWidget(output_group)
-        seq_form_col.addStretch(1)
+        # Added to the Calibration page below: the PV names are read from the raw files.
         pil_poni_row = self._calibration_browse_row(self.pil_poni_edit, "Choose Pil300K PONI", "PONI files (*.poni);;All files (*)")
         pil_mask_row = self._calibration_browse_row(self.pil_mask_edit, "Choose Pil300K mask", "Mask files (*.msk *.edf *.npy);;All files (*)")
         eig_poni_row = self._calibration_browse_row(self.eig_poni_edit, "Choose Eig1M PONI", "PONI files (*.poni);;All files (*)")
@@ -2212,6 +2234,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         cal_form_col.setSpacing(10)
         cal_form_col.addLayout(detector_calibration)
         cal_form_col.addWidget(common_group)
+        cal_form_col.addWidget(monitor_group)
         cal_form_col.addStretch(1)
 
         if _SVG_WIDGETS_OK:
@@ -2392,7 +2415,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self._connect_builder_autosave()
         raw_step = self.builder_stack.widget(1)
         self.builder_stack.removeWidget(raw_step)
-        self.builder_stack.insertWidget(0, raw_step)
+        self.builder_stack.insertWidget(self.BUILDER_RAW_STEP, raw_step)
         self._set_builder_step(0)
         self.tabs.addTab(page, "Task Builder")
 
@@ -2411,7 +2434,9 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.builder_next_button.setVisible(not final_step)
         self.add_task_button.setVisible(final_step and self.editing_index is None)
         self.update_task_button.setVisible(final_step and self.editing_index is not None)
-        if index == 2:
+        if index == self.BUILDER_RAW_STEP:
+            self._update_raw_file_check()
+        if index == self.BUILDER_CALIBRATION_STEP:
             self.scan_monitor_pvs_from_h5(force=False, silent=True)
         if final_step:
             self._update_builder_review()
@@ -2425,6 +2450,54 @@ class DashboardWindow(QtWidgets.QMainWindow):
             f"Expected input: {per_detector:,} frame file(s) per detector; "
             f"{per_detector * detector_count:,} total for the selected detector mode."
         )
+        self._update_raw_file_check()
+
+    def _expected_files_per_detector(self) -> int:
+        energies = self.energy_spin.value() if self.reduction_mode_combo.currentData() == "asaxs" else 1
+        return energies * self.group_spin.value() * self.frame_spin.value()
+
+    @staticmethod
+    def _file_count_check(count: int, expected: int, *, selected: bool) -> tuple[str, bool]:
+        """Text and pass/fail of a detector's file count against the sequence (the queue's own rules)."""
+        if count == expected:
+            return "matches the sequence", True
+        if count == 0:
+            return f"no files; the sequence needs {expected:,}", False
+        if not selected and count > expected and count % expected == 0:
+            return f"{count // expected}x the sequence (repeated runs)", True
+        difference = count - expected
+        text = f"the sequence needs {expected:,} ({abs(difference):,} {'extra' if difference > 0 else 'missing'})"
+        return text, False
+
+    def _update_raw_file_check(self) -> None:
+        """Raw Data step: the file count the sequence needs, and each detector's count against it."""
+        if not hasattr(self, "raw_expected_label"):
+            return
+        expected = self._expected_files_per_detector()
+        energies = self.energy_spin.value() if self.reduction_mode_combo.currentData() == "asaxs" else 1
+        self.raw_expected_label.setText(
+            f"The sequence needs <b>{expected:,}</b> files per detector "
+            f"({energies} energies x {self.group_spin.value()} groups x {self.frame_spin.value()} frames)."
+        )
+        pil_files = self._files_from_edit(self.pil_files_edit)
+        eig_files = self._files_from_edit(self.eig_files_edit)
+        selected = bool(pil_files or eig_files)
+        if selected:
+            counts = (len(pil_files), len(eig_files))
+            source = "selected"
+        elif getattr(self, "_folder_scan_done", False) and self.raw_folder_edit.text().strip():
+            counts = self._folder_scan_counts
+            source = "in folder"
+        else:
+            for label, name in ((self.pil_count_label, "Pil300K"), (self.eig_count_label, "Eig1M")):
+                if "scanning" not in label.text():
+                    label.setText(f"{name}: no files yet; the sequence needs {expected:,}")
+                    label.setStyleSheet("")
+            return
+        for label, name, count in ((self.pil_count_label, "Pil300K", counts[0]), (self.eig_count_label, "Eig1M", counts[1])):
+            text, ok = self._file_count_check(count, expected, selected=selected)
+            label.setText(f"{name}: {count:,} {source}, {text}")
+            label.setStyleSheet("color: #15803d; font-weight: 600;" if ok else "color: #b45309; font-weight: 600;")
 
     def _builder_back(self) -> None:
         self._set_builder_step(self.builder_stack.currentIndex() - 1)
@@ -2438,9 +2511,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self._set_builder_step(index)
 
     def _prepare_builder_before_leaving_raw_step(self, target_index: int) -> None:
-        if self.builder_stack.currentIndex() == 0:
-            if target_index <= 0:
-                return
+        # Leaving the Raw Data step, or jumping past it: count the files and name the task.
+        current = self.builder_stack.currentIndex()
+        raw = self.BUILDER_RAW_STEP
+        if (current == raw and target_index != raw) or current < raw < target_index:
             self.scan_builder_folder()
             self._autofill_task_name_from_source()
 
@@ -3098,14 +3172,12 @@ class DashboardWindow(QtWidgets.QMainWindow):
         pil_files = self._files_from_edit(self.pil_files_edit)
         eig_files = self._files_from_edit(self.eig_files_edit)
         if pil_files or eig_files:
-            pil, eig = len(pil_files), len(eig_files)
-            self.pil_count_label.setText(f"Pil300K: {pil} (selected)")
-            self.eig_count_label.setText(f"Eig1M: {eig} (selected)")
+            self._update_raw_file_check()
         else:
             raw_folder = self.raw_folder_edit.text().strip()
+            self._folder_scan_done = False
             if not raw_folder:
-                self.pil_count_label.setText("Pil300K: 0")
-                self.eig_count_label.setText("Eig1M: 0")
+                self._update_raw_file_check()
             else:
                 self._scan_serial += 1
                 worker = _FolderScanWorker(Path(raw_folder), self._scan_serial)
@@ -3118,8 +3190,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
         if serial != self._scan_serial:
             return  # stale result from a superseded scan
         self._folder_scan_counts = (pil, eig)
-        self.pil_count_label.setText(f"Pil300K: {pil} (folder)")
-        self.eig_count_label.setText(f"Eig1M: {eig} (folder)")
+        self._folder_scan_done = True
+        self._update_raw_file_check()
 
     def _selected_files_changed(self) -> None:
         self._monitor_pv_scan_signature = None
@@ -3621,7 +3693,11 @@ class DashboardWindow(QtWidgets.QMainWindow):
             f"Monitor PVs: Pil300K={task.pil300k_monitor_key}, Eig1M={task.eig1m_monitor_key}",
             f"Thickness: sample={task.capillary_thickness}, GC={task.gc_thickness}",
             f"Energy offset: {task.energy_offset_ev:+g} eV (added to Mono_Energy)",
-            f"Groups: GC={task.gc_group}, air={task.air_group}, empty={task.empty_group}",
+            (
+                f"Groups: GC={task.gc_group}, air={task.air_group}, empty={task.empty_group}"
+                if task.is_asaxs_mode()
+                else "Groups: " + (", ".join(f"{group}={name}" for group, name in task.saxs_group_name_map().items()) or "not named")
+            ),
             f"Pairs: {task.pair_label}",
             *[
                 f"  {pair.output_name}: energy offset {pair.energy_offset_ev:+g} eV (Air/GC/Empty/solvent too)"
@@ -3936,12 +4012,26 @@ class DashboardWindow(QtWidgets.QMainWindow):
         menu.addAction(self.move_up_action)
         menu.addAction(self.move_down_action)
         menu.addAction(self.open_output_action)
+        menu.addAction(self.frame_outliers_action)
         menu.addAction(self.send_to_xanos_action)
         menu.addSeparator()
         menu.addAction(self.set_status_action)
         menu.addAction(self.remove_task_action)
         self._update_send_to_xanos_action()
         menu.exec(self.queue_table.viewport().mapToGlobal(position))
+
+    def review_frame_outliers(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            QtWidgets.QMessageBox.information(self, "Frame Outliers", "Select a task in the queue first.")
+            return
+        task = self.tasks[index]
+        if open_frame_outlier_dialog(task, self):
+            self.save_queue()
+            self.refresh_queue(select_row=index)
+            self.statusBar().showMessage(
+                f"{task.task_name}: frame choices saved; Redo Analysis applies them"
+            )
 
     def _update_send_to_xanos_action(self) -> None:
         index = self.selected_index()
@@ -4493,15 +4583,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.h5_iq_viewer.open_file(task.output_path)
 
     def open_h5_structure_viewer(self) -> None:
-        if self.h5_structure_viewer is None:
-            self.h5_structure_viewer = H5StructureViewerDialog(self)
-        path = self._selected_task_analysis_h5()
-        if path is not None:
-            self.h5_structure_viewer.open_file(path)
-        else:
-            self.h5_structure_viewer.show()
-            self.h5_structure_viewer.raise_()
-            self.h5_structure_viewer.activateWindow()
+        """The metadata viewer is a tab of the I-q viewer (right-click a curve there for its file)."""
+        if self.h5_iq_viewer is None:
+            self.h5_iq_viewer = H5IqViewerDialog(self)
+        self.h5_iq_viewer.open_metadata_tab(self._selected_task_analysis_h5())
 
     def open_pyfai_setup(self) -> None:
         try:

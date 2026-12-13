@@ -30,10 +30,10 @@ flowchart TD
 
     subgraph W["5-Step Task Builder"]
         direction TB
-        S1["Step 1 · Select Raw Data"]
-        S2["Step 2 · Choose Reduction Mode"]
-        S3["Step 3 · Sequence & Output"]
-        S4["Step 4 · Detector Calibration"]
+        S1["Step 1 · Task Type & Detectors"]
+        S2["Step 2 · Sequence (file count)"]
+        S3["Step 3 · Raw Data & Output"]
+        S4["Step 4 · Calibration & Monitor"]
         S5["Step 5 · Samples & Finish"]
         S1 --> S2 --> S3 --> S4 --> S5
     end
@@ -59,15 +59,9 @@ flowchart TD
 
 Click **New Task** on the dashboard to open the task builder. Navigate with **Back** and **Next**; click **Add to Queue** on the last step to submit. A new task keeps the PONI/mask files and the last sample names (ASAXS pairs, SAXS group names), ready to edit; with nothing remembered the pair table starts with one empty row.
 
-### Step 1 — Select Raw Data
+The steps follow what each one needs: the task type sets the detectors and whether there are several energies, the sequence sets how many files the task needs, and the raw data is then checked against that count (6.10.0; before, the raw data came first).
 
-Browse to or paste an experiment folder path. The app scans it automatically and reports how many `.h5` frame files are present per detector. Individual HDF5 files can also be selected manually when the folder convention does not apply.
-
-**Detector Mode** controls which detector pipelines run: Pil300K only (SAXS), Eig1M only (WAXS), or both simultaneously.
-
----
-
-### Step 2 — Choose Reduction Mode
+### Step 1 — Task Type
 
 Select the card that matches your experiment:
 
@@ -76,23 +70,31 @@ Select the card that matches your experiment:
 | **ASAXS / XAnoS** | Anomalous SAXS: data collected at 3+ energies near an element's absorption edge. FrameByFrame reduces all energies and exports XAnoS-format `.dat` files for component extraction. Next to each sample, the solvent − empty, empty and air curves are saved in `XAnos format/<name>/solvent`, `/empty` and `/air` (`energy_001_<name>_solvent.dat`, ...), with the sample's CF, thickness and energy in their headers, so they are calibrated exactly like the sample. No solvent curve is written when a pair's solvent group is the Empty or Air group (a solid sample's background). |
 | **SAXS Only** | Single-energy SAXS or WAXS. Standard azimuthal integration with background subtraction and optional absolute scaling. Each group can be named with its sample on the Samples page; the name is added to that group's XAnoS file (`<name>_005_<sample>_final.dat`). |
 
-A **Task Name** field at the top of this step names the queue entry.
+**Detector Mode** controls which detector pipelines run: Pil300K only (SAXS), Eig1M only (WAXS), or both simultaneously.
+
+A **Task Name** field names the queue entry. Left empty, it is filled with the raw data folder's name when you leave the Raw Data step.
 
 ---
 
-### Step 3 — Sequence & Output
+### Step 2 — Sequence
 
-Set the acquisition geometry using the **Energies**, **Groups**, and **Frames** spinboxes. A live summary below them recomputes the total expected frame count as you type.
+Set the acquisition geometry using the **Energies**, **Groups**, and **Frames** spinboxes (SAXS only: one energy, not asked). A live summary below them shows the number of frame files the task needs, per detector and in total for the detector mode.
 
-**Monitor normalization PV** — choose the beamline intensity monitor channel for flux normalization. Click *Scan PVs from HDF5* to read available PV keys directly from a sample file.
+---
+
+### Step 3 — Raw Data
+
+The step opens with the file count the sequence needs. Browse to or paste an experiment folder path; the app scans it and reports, per detector, how many `.h5` frame files it found and whether that matches the sequence (green), or how many are missing or extra (orange). A folder holding an exact multiple of the sequence (repeated runs) also passes. Individual HDF5 files can be selected instead when the folder convention does not apply; a selection must match the count exactly.
 
 **Output folder** is derived automatically from the raw data location. Override it only when saving results elsewhere.
 
 ---
 
-### Step 4 — Detector Calibration
+### Step 4 — Calibration
 
 Set a **PONI file** and **Mask file** for each active detector. The PONI file encodes beam center, sample-detector distance, and detector tilt; the mask excludes dead pixels, beamstop shadow, and module gaps.
+
+**Monitor normalization PV** — choose the beamline intensity monitor channel for flux normalization. The PV names are read from the raw files when the step opens; *Scan PVs from HDF5* reads them again.
 
 **Common settings** — sample and glassy-carbon capillary thickness (used for transmission correction and absolute calibration), and the CPU core budget for parallel reduction.
 
@@ -115,6 +117,35 @@ Tasks appear as rows showing name, status, detector configuration, sequence geom
 Progress shows per-detector frame counts (Pil300K and Eig1M independently) and a smoothed ETA. Reduction runs multicore — one process pool job per (energy, group) pair, so 15 energies × 6 groups schedules 90 parallel jobs per detector.
 
 When a task completes, a **Reduction Complete** dialog offers to open the result directly in **XAnoS Components** (ASAXS tasks only).
+
+---
+
+## Frame Outlier Filtering
+
+Bad frames are found in two steps, both per detector group (groups are never compared with each other):
+
+1. **Across energies (6.9.0).** Below an absorption edge, f′(E) changes monotonically towards the edge and f″(E) stays nearly constant, so each group's intensity changes smoothly and monotonically between adjacent energies (Stuhrmann 1985; Ballauff & Jusufi 2006, *Colloid Polym. Sci.* 284:1303; Sztucki et al. 2012). Groups without the resonant element (GC, air, empty cell, solvent) change only through absorption and detector/monitor efficiency, which are smooth too.
+   - **Populations.** Within each energy the frames are split into populations: frames that agree within their frame-to-frame noise, in three q bands. The noise is taken from the quietest runs of consecutive frames, so a wandering majority cannot hide a steady minority.
+   - **Trend test.** Each energy must lie between its neighbouring energies, within 10 % (`--energy-trend-tolerance`; 0 turns the check off). It is also compared with the brackets that skip one neighbour, so two adjacent bad energies cannot vouch for each other. The first and last energies are compared with a straight continuation, at twice the tolerance. Air and the empty cell may have a real shallow minimum, and points at the edge may fall steeply; neither counts as an outlier.
+   - **Majority off trend.** By default an energy uses all its frames, exactly as before. If that is off the trend but a population of frames is on it, the population is used (*majority off trend, minority used*). This works whether the bad frames form one block or wander, as in Mo132_Yb on 2026-12-12: at 8.6994 keV, sample frames 1–8 were steady and frames 9–20 wandered 0.8–1.3×; the 8 steady frames are used (7 kept).
+   - **Nothing fits.** If no population fits the trend, the energy is flagged and its frames are kept.
+2. **Within an energy.** The MAD modified-z filter on total intensity (`--outlier-zmax`, default 3.5) runs as before. When an energy switched population, the filter is centred on the chosen population.
+
+On the 2026-12 data, the trend check changed only three energies:
+- FC Empty at 11.8564 keV: off its neighbours' trend in all 100 frames (×61 at mid q on Pil300K); flagged.
+- Mo132_Yb sample at 8.4440 keV: every frame wanders, 65% above the trend; flagged.
+- Mo132_Yb sample at 8.6994 keV: the steady minority is used.
+
+Five other Mo132 tasks were unchanged.
+
+**Review Frame Outliers…** (queue right-click menu, or **Frame Outliers…** above the Final Reduced Curves):
+- One panel per group shows every frame's ∫ I dq (monitor normalized) against energy: kept frames, rejected frames (red ×), the mean of kept frames, and the listed energies (orange band).
+- The table lists energies the trend check flagged, or where the frames split into populations. Selecting a row colours that energy's populations and plots each population's mean I(q) next to the neighbouring energies' averages.
+- In **Use**, pick *Automatic (trend)*, a population (1 = largest), or *All frames (plain filter)*. **Save Choices** stores them in the task; **Redo Analysis** applies them (`--population-choice GROUP:ENERGY=POP`), and the within-energy filter then runs around your choice.
+- Files reduced before 6.9.0 are checked in the window for display only; Redo Analysis applies the check.
+- Flagged energies also appear in the task's warnings.
+
+The results are stored in `/entry/process_01_reduction/energy_trend_qc` (status, populations, excess per q band, tolerance). `frame_filter_log` gains each frame's `frame_total_intensity` and `population`. Rejection reasons are `total_intensity_outlier`, `energy_trend_off_trend_population` or `human_choice_other_population`.
 
 ---
 
@@ -146,7 +177,9 @@ The curve list is a tree, final data first:
 - **Processing steps**: background-corrected and GC-normalized curves.
 - **Original data (group averages)**: stitched and per-detector group averages, by group ("Group 3 · empty").
 
-Select a heading to plot every curve in it (up to Max). Filter matches names in the tree too. Plot legends use the tree names ("Mo132-2 · air · 8.8246 keV"). Right-click: Expand all / Collapse all.
+Select a heading to plot every curve in it (up to Max). Filter matches names in the tree too. Plot legends use the tree names ("Mo132-2 · air · 8.8246 keV"). Right-click: **Show HDF5 metadata of this curve** (opens the curve's file in the HDF5 Metadata tab, with the curve's group selected), Expand all / Collapse all.
+
+Group names come from the task. ASAXS: GC, air, empty, the sample (output name) and its solvent. SAXS only has no GC, air or empty group, so its groups are named with the sample names from the Samples page (6.10.0). Files made earlier by a SAXS-only task listed the hidden GC/air/empty defaults (groups 1–3); the viewer now ignores them. They show "Group N" until the task is run again, which stores the names.
 
 **Absolute scale: I × CF / thickness** plots each curve with the XAnoS calibration factor and sample thickness stored for it in the HDF5 (cm⁻¹), as XAnoS does with the exported files. Final ASAXS curves and their solvent / empty / air references carry a CF; other curves are plotted unscaled and marked *(no CF)*. The status line shows the CF and thickness used. Exported .dat files are not changed.
 
@@ -156,9 +189,9 @@ The per-energy CF is stored in `corrected_I_q_E/xanos_calibration_factor` and, f
 
 Automatically computed before each group average and loaded from the analysis HDF5 without re-opening raw data. The report includes frame overlays, I_i(q)/I_1(q) ratio heatmap, invariant-like and low-q intensity ratios, reduced chi-square, CorMap longest-run probability, optional Guinier Rg / I(0) and peak trends, and an advisory label (Good / Acceptable / Bad).
 
-### HDF5 Structure Viewer
+### HDF5 Metadata Tab
 
-Browses the internal tree of any HDF5 file — datasets, attributes, shapes, and dtypes. Useful for inspecting provenance records and verifying reduction output structure.
+The metadata viewer is a tab of the I-q viewer (6.10.0; it was a separate window). It shows the internal tree of an HDF5 file — datasets, attributes, shapes and dtypes — with a search box, the selected item (for a group, its datasets and attributes) and a summary of all metadata/parameter groups. The file is opened read-only. Right-click a curve in the I-q list and choose **Show HDF5 metadata of this curve** to open its file with the curve's group selected. **Open HDF5...** shows any other file. Dashboard: Tools → HDF5 Metadata opens the tab on the selected task's analysis file.
 
 ### pyFAI PONI / Mask Setup
 

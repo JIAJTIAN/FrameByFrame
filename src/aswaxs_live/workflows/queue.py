@@ -137,6 +137,10 @@ def task_from_json(payload: dict[str, object]) -> TaskSpec:
     clean.setdefault("last_run_seconds", None)
     clean.setdefault("last_run_finished_at", "")
     clean["saxs_group_names"] = [str(name) for name in clean.get("saxs_group_names") or []]
+    choices = clean.get("population_choices") or {}
+    clean["population_choices"] = (
+        {str(key): str(value) for key, value in choices.items()} if isinstance(choices, dict) else {}
+    )
     saved_cores = int(clean.get("cores", 0) or 0)
     cpu_count = max(1, os.cpu_count() or 1)
     if saved_cores <= 1 and cpu_count > 1:
@@ -388,6 +392,7 @@ def run_task(
     progress(0.83, "Finished detector reductions")
     if should_stop():
         raise RuntimeError("Stopped by user")
+    warnings.extend(_energy_trend_warnings(task))
     if blocked:
         log(f"{task.task_name}: later stages skipped; a detector analysis file was written by newer FrameByFrame")
         progress(1.0, "Skipped: newer analysis file")
@@ -473,6 +478,8 @@ def detector_reduction_record(task: TaskSpec, detector: str) -> dict:
         outlier_zmax=float(parser.get_default("outlier_zmax")),
         delta_energy_percent=float(parser.get_default("delta_energy_percent")),
         energy_offset_ev=float(task.energy_offset_ev or 0.0),
+        energy_trend_tolerance=float(parser.get_default("energy_trend_tolerance")),
+        population_choices=task.detector_population_choices(detector),
     )
 
 
@@ -522,6 +529,22 @@ def _plan_detector_reductions(task: TaskSpec, warnings: _TaskWarnings) -> tuple[
         if state is StageState.DONE:
             warnings.extend(_reduction_differences(task, detector, read_input_record(path, REDUCTION_GROUP)))
     return to_reduce, blocked
+
+
+def _energy_trend_warnings(task: TaskSpec) -> list[str]:
+    """The energy-trend check's switched or flagged energies, per detector (newly reduced or kept)."""
+    from aswaxs_live.reduction.aswaxs_sequence import read_energy_trend_flags  # pylint: disable=import-outside-toplevel
+
+    lines: list[str] = []
+    for detector in task.active_detectors():
+        path = task.detector_analysis_h5_path(detector)
+        try:
+            if analysis_file_state(path) not in (FileState.CURRENT, FileState.OLDER):
+                continue
+        except Exception:  # pylint: disable=broad-except
+            continue  # a busy or locked file: the other stages report it
+        lines.extend(f"{detector} energy trend: {line}" for line in read_energy_trend_flags(path))
+    return lines
 
 
 def _reduction_differences(task: TaskSpec, detector: str, stored: Mapping | None) -> list[str]:
@@ -828,12 +851,7 @@ def _task_summary(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> d
             "num_groups": int(task.num_groups),
             "num_frames": int(task.num_frames),
         },
-        "sample_roles": {
-            "gc_group": task.gc_group,
-            "air_group": task.air_group,
-            "empty_group": task.empty_group,
-            "asaxs_pairs": [asdict(pair) for pair in task.asaxs_pairs],
-        },
+        "sample_roles": _task_sample_roles(task),
         "thickness": {
             "capillary_thickness": float(task.capillary_thickness),
             "gc_thickness": float(task.gc_thickness),
@@ -864,6 +882,21 @@ def _task_summary(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> d
             "scope": "full task: preparation, detector reduction, QC, averaging, finalization, stitching, and export",
         },
     }
+
+
+def _task_sample_roles(task: TaskSpec) -> dict[str, object]:
+    """What each group is. SAXS only: the group sample names; it has no GC, air or empty group."""
+    roles = task.role_groups()
+    record: dict[str, object] = {
+        "gc_group": roles.get("GC"),
+        "air_group": roles.get("air"),
+        "empty_group": roles.get("empty"),
+        "asaxs_pairs": [asdict(pair) for pair in task.asaxs_pairs] if task.is_asaxs_mode() else [],
+    }
+    if task.is_saxs_mode():
+        record["saxs_output_name"] = task.xanos_output_name()
+        record["saxs_group_names"] = task.saxs_group_name_list()
+    return record
 
 
 def _xanos_written_dir(written: list[Path]) -> Path | str:
@@ -1261,6 +1294,8 @@ def _detector_batch_command(
     ]
     if task.energy_offset_ev:
         cmd.extend(["--energy-offset-ev", repr(float(task.energy_offset_ev))])
+    for choice in task.detector_population_choices(detector):
+        cmd.extend(["--population-choice", choice])
     cmd[4:4] = source_args
     return cmd
 

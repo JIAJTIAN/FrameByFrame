@@ -31,18 +31,26 @@ def test_task_builder_uses_guided_pages(tmp_path, monkeypatch) -> None:
 
     assert window.tabs.tabText(0) == "Task Builder"
     assert window.tabs.tabText(1) == "Dashboard"
-    assert window.builder_step_titles[0] == "Raw Data"
+    assert window.builder_step_titles == ["Task Type", "Sequence", "Raw Data", "Calibration", "Samples & Finish"]
     assert window.builder_stack.count() == 5
     assert window.builder_stack.currentIndex() == 0
     assert not window.builder_back_button.isEnabled()
+    type_page = window.builder_stack.widget(0)
+    assert window.detector_mode_combo in type_page.findChildren(QtWidgets.QComboBox)
+    assert window.raw_folder_edit in window.builder_stack.widget(2).findChildren(QtWidgets.QLineEdit)
+    assert window.output_dir_edit in window.builder_stack.widget(2).findChildren(QtWidgets.QLineEdit)
 
     sample_folder = tmp_path / "example_sample"
     window.raw_folder_edit.setText(str(sample_folder))
     window.builder_next_button.click()
+    window.builder_next_button.click()
+    assert window.builder_stack.currentIndex() == 2
+    assert window.task_name_edit.text() == ""
+    window.builder_next_button.click()
     assert window.task_name_edit.text() == "example_sample"
-    assert window.builder_stack.currentIndex() == 1
+    assert window.builder_stack.currentIndex() == 3
 
-    for expected_page in range(2, 5):
+    for expected_page in range(4, 5):
         window.builder_next_button.click()
         app.processEvents()
         assert window.builder_stack.currentIndex() == expected_page
@@ -134,7 +142,7 @@ def test_needs_attention_tooltip_shows_validation_reasons(tmp_path, monkeypatch)
     window.close()
 
 
-def test_sequence_step_auto_scans_monitor_pvs(tmp_path, monkeypatch) -> None:
+def test_calibration_step_auto_scans_monitor_pvs(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
     monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
     raw = tmp_path / "sample"
@@ -150,17 +158,17 @@ def test_sequence_step_auto_scans_monitor_pvs(tmp_path, monkeypatch) -> None:
     app = _app()
     window = dashboard.DashboardWindow()
     window.raw_folder_edit.setText(str(raw))
-    for _step in range(2):
+    for _step in range(3):
         window.builder_next_button.click()
         app.processEvents()
 
-    assert window.builder_stack.currentIndex() == 2
+    assert window.builder_stack.currentIndex() == 3
     assert window.pil_monitor_combo.findText("OLD_SPDS") >= 0
     assert window.eig_monitor_combo.findText("OLD_WPDS") >= 0
-    sequence_page = window.builder_stack.widget(2)
+    sequence_page = window.builder_stack.widget(1)
     calibration_page = window.builder_stack.widget(3)
-    assert window.scan_monitor_button in sequence_page.findChildren(QtWidgets.QPushButton)
-    assert window.scan_monitor_button not in calibration_page.findChildren(QtWidgets.QPushButton)
+    assert window.scan_monitor_button in calibration_page.findChildren(QtWidgets.QPushButton)
+    assert window.scan_monitor_button not in sequence_page.findChildren(QtWidgets.QPushButton)
     window.close()
 
 
@@ -312,8 +320,8 @@ def test_dual_detector_lists_share_selection_and_removal(tmp_path, monkeypatch) 
     names = [f"S_{index:04d}.h5" for index in range(1, 41) if not 32 <= index <= 36]
     assert [dashboard._file_basename(path) for path in window._files_from_edit(window.pil_files_edit)] == names
     assert [dashboard._file_basename(path) for path in window._files_from_edit(window.eig_files_edit)] == names
-    assert window.pil_count_label.text() == "Pil300K: 35 (selected)"
-    assert window.eig_count_label.text() == "Eig1M: 35 (selected)"
+    assert window.pil_count_label.text().startswith("Pil300K: 35 selected,")
+    assert window.eig_count_label.text().startswith("Eig1M: 35 selected,")
     assert all(Path(path).read_bytes() == b"raw" for path in pil + eig)  # files on disk untouched
 
     window.undo_remove_files("Eig1M")
@@ -496,16 +504,44 @@ def test_sequence_summary_and_navigation_follow_selected_mode(tmp_path, monkeypa
     window.group_spin.setValue(6)
     window.frame_spin.setValue(100)
     window._set_detector_mode("both")
-    window._set_builder_step(2)
+    window._set_builder_step(1)
     app.processEvents()
 
     assert "12,000 frame file(s) per detector" in window.sequence_summary_label.text()
     assert "24,000 total" in window.sequence_summary_label.text()
     assert window.builder_back_button.text() == "Back: Task Type"
-    assert window.builder_next_button.text() == "Next: Calibration"
+    assert window.builder_next_button.text() == "Next: Raw Data"
 
     window._set_detector_mode("pil300k")
     assert "12,000 total" in window.sequence_summary_label.text()
+    window.close()
+
+
+def test_raw_step_checks_file_count_against_sequence(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    app = _app()
+    window = dashboard.DashboardWindow()
+    window._set_reduction_mode("asaxs")
+    window._set_detector_mode("pil300k")
+    window.energy_spin.setValue(2)
+    window.group_spin.setValue(3)
+    window.frame_spin.setValue(4)
+    window._set_builder_step(window.BUILDER_RAW_STEP)
+    app.processEvents()
+    assert "<b>24</b> files per detector" in window.raw_expected_label.text()
+
+    files = [str(tmp_path / "s" / "Pil300K" / f"f_{index:05d}.h5") for index in range(23)]
+    window._set_files_edit(window.pil_files_edit, files)
+    app.processEvents()
+    assert "23 selected, the sequence needs 24 (1 missing)" in window.pil_count_label.text()
+
+    window.frame_spin.setValue(3)  # the sequence changed on the step before: the check follows
+    window.group_spin.setValue(1)
+    window.energy_spin.setValue(23)
+    window.frame_spin.setValue(1)
+    app.processEvents()
+    assert "23 selected, matches the sequence" in window.pil_count_label.text()
     window.close()
 
 
