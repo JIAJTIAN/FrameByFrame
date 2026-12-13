@@ -56,6 +56,14 @@ class StitchedAsaxsSettings:
     asaxs_pairs: tuple[str, ...] = ()
     # Task offset already applied when the detector curves were integrated; per-pair offsets add to it.
     energy_offset_ev: float = 0.0
+    # Solvent scale alpha (I_net = I_sample - alpha * I_solvent): "fit" = one global fit per pair
+    # on the stitched curves, with solvent_scale as the fallback; "fixed" = solvent_scale.
+    solvent_scale_mode: str = "fixed"
+    solvent_scale: float = 1.0
+    solvent_scale_q_range: tuple[float, float] = (0.30, 0.55)
+    solvent_scale_exponent: float = 4.0  # n of the particle term P*q^-n; 0 = fitted
+    solvent_thickness: float | None = None
+    solvent_scale_sets_thickness: bool = False
 
 
 def find_analysis_h5(output_dir: Path) -> Path | None:
@@ -143,6 +151,12 @@ def write_stitched_asaxs_outputs(combined_h5_path: Path, settings: StitchedAsaxs
         fluorescence_q_range=list(settings.fluorescence_q_range),
         asaxs_pair=list(settings.asaxs_pairs),
         energy_offset_ev=float(settings.energy_offset_ev or 0.0),
+        solvent_scale_mode=settings.solvent_scale_mode,
+        solvent_scale=float(settings.solvent_scale),
+        solvent_scale_q_range=list(settings.solvent_scale_q_range),
+        solvent_scale_exponent=float(settings.solvent_scale_exponent),
+        solvent_thickness=settings.solvent_thickness,
+        solvent_scale_sets_thickness=bool(settings.solvent_scale_sets_thickness),
         asaxs_extraction_plan=None,
         asaxs_output_name="sample",
         write_text_output=False,
@@ -286,8 +300,9 @@ def _write_stitched_process_outputs(combined_h5_path: Path, final_outputs: list[
         "scale_by_I0": True,
         "scale_by_transmission": False,
         "scale_by_exposure_time": False,
-        "subtraction_formula": "stitched sample-empty; stitched water-empty; stitched gc-air",
-        "solvent_scale_factor": 1.0,
+        "subtraction_formula": "stitched sample - alpha*stitched solvent (Empty cancels); stitched gc-air",
+        "solvent_scale_factor": primary_outputs[0].metadata.get("solvent_scale_factor", 1.0),
+        "solvent_scale_mode": primary_outputs[0].metadata.get("solvent_scale_mode", "fixed"),
         "empty_cell_scale_factor": 1.0,
     }
     subtraction_map = {

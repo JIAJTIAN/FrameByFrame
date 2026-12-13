@@ -136,6 +136,10 @@ def task_from_json(payload: dict[str, object]) -> TaskSpec:
     clean.setdefault("eig1m_monitor_key", "WPDS")
     clean.setdefault("last_run_seconds", None)
     clean.setdefault("last_run_finished_at", "")
+    # Tasks saved before 6.13.0 subtracted the solvent unscaled; they keep doing so until edited.
+    clean.setdefault("solvent_scale_mode", "fixed")
+    clean.setdefault("solvent_scale", 1.0)
+    clean.setdefault("solvent_thickness", float(clean.get("capillary_thickness", 0.15) or 0.15))
     clean["saxs_group_names"] = [str(name) for name in clean.get("saxs_group_names") or []]
     choices = clean.get("population_choices") or {}
     clean["population_choices"] = (
@@ -497,7 +501,15 @@ def task_corrections_record(task: TaskSpec, upstream_stage: str, upstream_record
         gc_reference=GC_REFERENCE,
         asaxs_pairs=[pair.cli_value() for pair in task.asaxs_pairs],
         subtract_fluorescence=False,
+        solvent_scale=_solvent_scale_record(task),
     )
+
+
+def _solvent_scale_record(task: TaskSpec) -> dict | None:
+    """None for the pre-6.13 behaviour (fixed 1.0), so older finished tasks show no difference."""
+    if task.solvent_scale_mode == "fixed" and float(task.solvent_scale) == 1.0:
+        return None
+    return task.solvent_scale_settings()
 
 
 def _optional_int(value: int | None) -> int | None:
@@ -779,6 +791,12 @@ def _stitched_asaxs_settings(task: TaskSpec) -> StitchedAsaxsSettings:
         fluorescence_q_range=(0.8, 1.0),
         asaxs_pairs=tuple(pair.cli_value() for pair in task.asaxs_pairs),
         energy_offset_ev=float(task.energy_offset_ev or 0.0),
+        solvent_scale_mode=task.solvent_scale_mode,
+        solvent_scale=float(task.solvent_scale_settings()["solvent_scale"]),
+        solvent_scale_q_range=task.solvent_scale_q_range,
+        solvent_scale_exponent=float(task.solvent_scale_exponent),
+        solvent_thickness=float(task.solvent_thickness),
+        solvent_scale_sets_thickness=bool(task.solvent_scale_sets_thickness and task.solvent_scale_mode == "fit"),
     )
 
 
@@ -856,6 +874,7 @@ def _task_summary(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> d
             "capillary_thickness": float(task.capillary_thickness),
             "gc_thickness": float(task.gc_thickness),
         },
+        "solvent_scale": task.solvent_scale_settings(),
         "energy": {
             "source": "Mono_Energy metadata of each raw frame",
             "energy_offset_ev": float(task.energy_offset_ev or 0.0),
@@ -1001,6 +1020,7 @@ def _write_single_detector_asaxs_outputs(task: TaskSpec, detector: str) -> None:
         fluorescence_q_range=(0.8, 1.0),
         asaxs_pair=[pair.cli_value() for pair in task.asaxs_pairs],
         energy_offset_ev=float(task.energy_offset_ev or 0.0),
+        **task.solvent_scale_settings(),
         asaxs_extraction_plan=None,
         asaxs_output_name="sample",
         write_text_output=False,

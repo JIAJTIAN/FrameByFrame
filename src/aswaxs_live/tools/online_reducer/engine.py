@@ -94,6 +94,8 @@ def online_task_summary(
             "capillary_thickness": None,
             "gc_thickness": None,
         },
+        # No solvent is subtracted online; the offline task fits or sets the scale.
+        "solvent_scale": {"solvent_scale_mode": None, "solvent_scale": None, "solvent_scale_q_range": None, "solvent_scale_exponent": None, "solvent_thickness": None, "solvent_scale_sets_thickness": None},
         "energy": {
             # Online curves are integrated at the metadata energy; an offset is applied offline.
             "source": "Mono_Energy metadata of each raw frame",

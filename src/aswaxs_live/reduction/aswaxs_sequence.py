@@ -57,6 +57,8 @@ from aswaxs_live.reduction.energy_trend import (
     select_group_frames,
 )
 from aswaxs_live.reduction.frame_curves import FrameCurveLookup, energies_match, frame_curve_lookup_for_args
+from aswaxs_live.reduction.solvent_scale import DEFAULT_Q_RANGE as DEFAULT_SOLVENT_SCALE_Q_RANGE
+from aswaxs_live.reduction.solvent_scale import ScaleCurve, fit_solvent_scale
 from aswaxs_live.reduction.stage_markers import (
     REDUCTION_GROUP,
     mark_stage_done,
@@ -362,6 +364,41 @@ def build_parser() -> argparse.ArgumentParser:
         "--gc-thickness",
         type=float,
         help="XAnoS glassy-carbon standard thickness. CF is fitted as reference = CF * measured_GC / gc_thickness.",
+    )
+    parser.add_argument(
+        "--solvent-scale-mode",
+        choices=("fixed", "fit", "thickness"),
+        default="fixed",
+        help="fixed: subtract --solvent-scale x solvent. fit: fit one scale for all energies "
+        "(sample = alpha*solvent + P*q^-4 in --solvent-scale-q-range); --solvent-scale is the fallback. Default: fixed.",
+    )
+    parser.add_argument(
+        "--solvent-scale",
+        type=float,
+        default=1.0,
+        help="Sample/solvent scale alpha: I_net = I_sample - alpha * I_solvent. Default: 1.0. "
+        "Mode thickness: alpha = --capillary-thickness / --solvent-thickness.",
+    )
+    parser.add_argument("--solvent-thickness", type=float, help="Solvent path thickness (same units as --capillary-thickness).")
+    parser.add_argument(
+        "--solvent-scale-sets-thickness",
+        action="store_true",
+        help="Mode fit: use alpha x --solvent-thickness as the sample thickness for XAnoS CF/thickness scaling.",
+    )
+    parser.add_argument(
+        "--solvent-scale-q-range",
+        nargs=2,
+        type=float,
+        default=DEFAULT_SOLVENT_SCALE_Q_RANGE,
+        metavar=("QMIN", "QMAX"),
+        help="q window of the solvent-scale fit. Default: 0.30 0.55",
+    )
+    parser.add_argument(
+        "--solvent-scale-exponent",
+        type=float,
+        default=4.0,
+        help="n of the particle term P*q^-n in the solvent-scale fit: 4 compact particles (Porod), "
+        "3 rough surfaces, 2 Gaussian chains, 5/3 swollen chains; 0 fits n. Default: 4.",
     )
     parser.add_argument("--subtract-fluorescence", action="store_true", help="Subtract constant fluorescence background.")
     parser.add_argument(
@@ -1469,6 +1506,8 @@ def build_final_record(
     sample_minus_background = sample_curve - sample_background_curve
     sample_minus_background_error = quadrature(sample_error, sample_background_error)
 
+    alpha = float(getattr(args, "solvent_scale_used", 1.0) or 1.0)
+    alpha_sigma = float(getattr(args, "solvent_scale_used_sigma", 0.0) or 0.0)
     water_curve = None
     water_error = None
     water_minus_background = None
@@ -1483,10 +1522,11 @@ def build_final_record(
         water_error = values_on_q(q, water.q, water.avg_error)
         water_minus_background = water_curve - sample_background_curve
         water_minus_background_error = quadrature(water_error, sample_background_error)
-        sample_minus_water = sample_minus_background - water_minus_background
-        # (S - E) - (W - E) = S - W: the same Empty curve cancels, so its error must not be counted
-        # (twice, or three times when the solvent group is the Empty group itself).
-        sample_minus_water_error = quadrature(sample_error, water_error)
+        # S - alpha*W: the cell and Empty scattering are in both curves and cancel with the
+        # scaled solvent (alpha = 1 gives the former (S - E) - (W - E) = S - W). The Empty
+        # error is therefore not counted; the alpha uncertainty is (one value for all q).
+        sample_minus_water = sample_curve - alpha * water_curve
+        sample_minus_water_error = quadrature(sample_error, alpha * water_error, alpha_sigma * np.abs(water_curve))
 
     gc_background_curve = np.zeros_like(sample_curve)
     gc_background_error_terms: list[np.ndarray] = []
@@ -1577,7 +1617,8 @@ def build_final_record(
         "gc_group": args.gc_group,
         "sample_background_terms": sample_background_names,
         "gc_background_terms": gc_background_names,
-        "correction_order": "sample-empty; water-empty; sample_corrected-water_corrected; gc-air used only to compute XAnoS CF; final I is not CF/thickness scaled",
+        "correction_order": "sample - alpha*solvent (Empty cancels); gc-air used only to compute XAnoS CF; final I is not CF/thickness scaled",
+        **(dict(getattr(args, "solvent_scale_metadata", {}) or {}) if water_curve is not None else {}),
         "gc_scale_factor": reference_over_measured,
         "gc_reference_over_measured_factor": reference_over_measured,
         "gc_calibration_factor": gc_calibration_factor,
@@ -1596,7 +1637,7 @@ def build_final_record(
         "gc_q_min_used": gc_q_min_used,
         "gc_q_max_used": gc_q_max_used,
         "gc_scale_status": gc_scale_status,
-        "error_model": "raw Poisson/counting uncertainty propagated through pyFAI integration and monitor normalization; frame scatter used when multiple accepted frames are available; subtraction errors by quadrature; GC scale uncertainty not included",
+        "error_model": "raw Poisson/counting uncertainty propagated through pyFAI integration and monitor normalization; frame scatter used when multiple accepted frames are available; subtraction errors by quadrature, including the solvent-scale uncertainty; GC scale uncertainty not included",
     }
     if geometry_metadata:
         metadata.update(geometry_metadata)
@@ -1610,6 +1651,78 @@ def build_final_record(
         component_names=component_names,
         metadata=metadata,
     )
+
+
+def solvent_scale_curves(lookup: dict[tuple[int, int], GroupAverage], energy_indices: list[int], sample_group: int, water_group: int) -> list[ScaleCurve]:
+    """Sample and solvent averages of every energy, on the sample's q grid."""
+    curves = []
+    for energy_index in energy_indices:
+        sample = lookup.get((energy_index, sample_group))
+        water = lookup.get((energy_index, water_group))
+        if sample is None or water is None:
+            continue
+        curves.append(
+            ScaleCurve(
+                energy_index=energy_index,
+                q=np.asarray(sample.q, dtype=float),
+                sample=np.asarray(sample.avg_intensity, dtype=float),
+                sample_sigma=np.asarray(sample.avg_error, dtype=float),
+                solvent=values_on_q(sample.q, water.q, water.avg_intensity),
+                solvent_sigma=values_on_q(sample.q, water.q, water.avg_error),
+            )
+        )
+    return curves
+
+
+def apply_solvent_scale(args: argparse.Namespace, lookup: dict[tuple[int, int], GroupAverage], energy_indices: list[int], output_name: str) -> None:
+    """Set the solvent scale alpha this recipe subtracts with (fitted globally, or the fixed value)."""
+    mode = str(getattr(args, "solvent_scale_mode", "fixed") or "fixed")
+    fixed = float(getattr(args, "solvent_scale", 1.0) or 1.0)
+    q_range = tuple(float(value) for value in (getattr(args, "solvent_scale_q_range", None) or DEFAULT_SOLVENT_SCALE_Q_RANGE))
+    exponent = float(getattr(args, "solvent_scale_exponent", 4.0) or 0.0)
+    solvent_thickness = getattr(args, "solvent_thickness", None)
+    if mode == "thickness":
+        sample_thickness = getattr(args, "capillary_thickness", None)
+        if solvent_thickness and sample_thickness:
+            fixed = float(sample_thickness) / float(solvent_thickness)
+    args.solvent_scale_used = fixed
+    args.solvent_scale_used_sigma = 0.0
+    metadata: dict[str, object] = {
+        "solvent_scale_mode": mode,
+        "solvent_scale_factor": fixed,
+        "solvent_scale_sigma": 0.0,
+        "solvent_scale_status": "sample thickness / solvent thickness" if mode == "thickness" else "fixed",
+        "solvent_scale_q_range": list(q_range),
+        "solvent_scale_setup_value": fixed,
+        "solvent_thickness": float(solvent_thickness) if solvent_thickness else None,
+    }
+    if mode == "fit" and args.water_group is not None and args.sample_group is not None:
+        fit = fit_solvent_scale(
+            solvent_scale_curves(lookup, energy_indices, args.sample_group, args.water_group), q_range, fixed, exponent
+        )
+        if fit is None:
+            metadata["solvent_scale_status"] = (
+                f"fit not possible (q window {q_range[0]:.2f}-{q_range[1]:.2f} not covered); setup value used"
+            )
+            print(f"Solvent scale ({output_name}): {metadata['solvent_scale_status']}: alpha = {fixed:.4f}")
+        else:
+            args.solvent_scale_used = fit.alpha
+            args.solvent_scale_used_sigma = fit.sigma
+            metadata.update(fit.as_metadata())
+            metadata["solvent_scale_status"] = "global fit"
+            if solvent_thickness:
+                equivalent = fit.alpha * float(solvent_thickness)
+                metadata["solvent_scale_equivalent_sample_thickness"] = equivalent
+                if getattr(args, "solvent_scale_sets_thickness", False):
+                    metadata["solvent_scale_entered_sample_thickness"] = getattr(args, "capillary_thickness", None)
+                    args.capillary_thickness = equivalent  # XAnoS CF / thickness uses the fitted thickness
+                    print(f"Solvent scale ({output_name}): sample thickness set to alpha x {float(solvent_thickness):g} = {equivalent:.4g}")
+            print(
+                f"Solvent scale ({output_name}): alpha = {fit.alpha:.4f} +- {fit.sigma:.4f} from {len(fit.energies_used)} "
+                f"energies, q {q_range[0]:.2f}-{q_range[1]:.2f}, particle term q^-{fit.exponent:g}"
+                f"{' (fitted)' if fit.exponent_fitted else ''}, reduced chi2 {fit.reduced_chi2:.2f} (setup value {fixed:.4f})"
+            )
+    args.solvent_scale_metadata = metadata
 
 
 def recipe_energy_shift_ev(args: argparse.Namespace, recipe: ExtractionRecipe) -> float:
@@ -1676,6 +1789,7 @@ def final_outputs_for_recipe(
     energy_indices = sorted({avg.energy_index for avg in averages})
     outputs: list[FinalOutput] = []
     gc_reference_file = Path(recipe_args.gc_reference_file).expanduser().resolve() if recipe_args.gc_reference_file else None
+    apply_solvent_scale(recipe_args, lookup, energy_indices, recipe.output_name)
     records = [
         build_final_record(energy_index, lookup, recipe_args, gc_reference_file, geometry_metadata)
         for energy_index in energy_indices
@@ -2027,8 +2141,9 @@ def _write_sequence_analysis_h5(
         "scale_by_I0": True,
         "scale_by_transmission": False,
         "scale_by_exposure_time": False,
-        "subtraction_formula": "sample-empty; water-empty; sample_corrected-water_corrected; gc-air",
-        "solvent_scale_factor": 1.0,
+        "subtraction_formula": "sample - alpha*solvent (Empty cancels); gc-air",
+        "solvent_scale_factor": primary_outputs[0].metadata.get("solvent_scale_factor", 1.0) if primary_outputs else 1.0,
+        "solvent_scale_mode": primary_outputs[0].metadata.get("solvent_scale_mode", "fixed") if primary_outputs else "fixed",
         "empty_cell_scale_factor": 1.0,
     }
     subtraction_map = {
@@ -2314,6 +2429,14 @@ def _write_named_asaxs_outputs(analysis_path: Path, final_outputs: list[FinalOut
                 ("xanos_scale_formula", first.get("xanos_scale_formula")),
             ):
                 _write_metadata_scalar(metadata, key, value)
+            # The solvent scale this sample was corrected with (one value for all energies).
+            for key, value in sorted(first.items()):
+                if not key.startswith("solvent_scale_") or first.get("water_group") is None:
+                    continue
+                if isinstance(value, (list, tuple)) and all(isinstance(item, (int, float)) for item in value):
+                    metadata.create_dataset(key, data=np.asarray(value, dtype=float))
+                else:
+                    _write_metadata_scalar(metadata, key, value)
             for key in ("energy", "energy_index", "xanos_calibration_factor", "absolute_scale_factor"):
                 metadata.create_dataset(key, data=data[key][()])
             metadata["energy"].attrs["units"] = "keV"
@@ -2404,6 +2527,8 @@ def _write_metadata_scalar(group: h5py.Group, key: str, value: object) -> None:
         group.create_dataset(key, data=bool(value))
     elif isinstance(value, (int, float, np.integer, np.floating)):
         group.create_dataset(key, data=value)
+    elif isinstance(value, dict):
+        group.create_dataset(key, data=json.dumps(value, sort_keys=True), dtype=h5py.string_dtype("utf-8"))
     else:
         text = "unknown" if value is None else str(value)
         group.create_dataset(key, data=text, dtype=h5py.string_dtype("utf-8"))

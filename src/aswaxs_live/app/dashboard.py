@@ -35,6 +35,7 @@ _pg_gi.GraphicsItem._updateView = _pg_updateView_silent
 from aswaxs_live.tools.iq_viewer import H5IqViewerDialog
 from aswaxs_live.tools.iq_viewer.viewer import group_row_cf_thickness
 from aswaxs_live.app.frame_outlier_dialog import open_frame_outlier_dialog
+from aswaxs_live.app.solvent_scale_panel import SolventScalePanel
 from aswaxs_live.tools.rack_builder import RackBuilderDialog
 from aswaxs_live.tools.linkers.sample_position import SamplePositionBridgeError, launch_sample_position_app
 from aswaxs_live.tools.linkers.xanos import XAnoSLinkerError as XAnoSBridgeError, open_xanos_components_window
@@ -2376,9 +2377,19 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.pair_table_label = QtWidgets.QLabel("ASAXS sample/solvent pairs")
         samples_columns = QtWidgets.QHBoxLayout()
         samples_columns.setSpacing(12)
-        group_roles.setMaximumWidth(330)
+        group_roles.setMaximumWidth(380)
         self.group_roles_box = group_roles
-        samples_columns.addWidget(group_roles, 0)
+        self.solvent_scale_panel = SolventScalePanel(
+            self.builder_task, self._solvent_scale_pair, lambda: float(self.capillary_spin.value())
+        )
+        self.solvent_scale_panel.setMaximumWidth(380)
+        self.solvent_scale_panel.use_thickness_button.clicked.connect(self._use_solvent_scale_thickness)
+        roles_column = QtWidgets.QVBoxLayout()
+        roles_column.setSpacing(10)
+        roles_column.addWidget(group_roles)
+        roles_column.addWidget(self.solvent_scale_panel)
+        roles_column.addStretch(1)
+        samples_columns.addLayout(roles_column, 0)
         # SAXS only: no pairs and no role groups, just the name of the one output file.
         self.saxs_name_panel = QtWidgets.QGroupBox("SAXS output")
         saxs_name_form = QtWidgets.QFormLayout(self.saxs_name_panel)
@@ -2668,6 +2679,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
             spin.valueChanged.connect(self.schedule_save_builder_settings)
         for spin in [self.capillary_spin, self.gc_thickness_spin, self.energy_offset_spin]:
             spin.valueChanged.connect(self.schedule_save_builder_settings)
+        self.solvent_scale_panel.changed.connect(self.schedule_save_builder_settings)
+        self.capillary_spin.valueChanged.connect(self.solvent_scale_panel.refresh_thickness_ratio)
+        self.energy_spin.valueChanged.connect(self.solvent_scale_panel.set_energy_count)
+        self.solvent_scale_panel.set_energy_count(self.energy_spin.value())
         self.pair_table.itemChanged.connect(self.schedule_save_builder_settings)
         self.saxs_name_edit.textChanged.connect(self.schedule_save_builder_settings)
         self.saxs_name_edit.textChanged.connect(self._sync_saxs_group_rows)
@@ -2712,6 +2727,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "empty_group": self.empty_group_spin.value(),
             "cores": self.core_spin.value(),
             "pairs": pairs,
+            **self.solvent_scale_panel.settings(),
         }
 
     @staticmethod
@@ -2766,6 +2782,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.gc_group_spin.setValue(int(payload.get("gc_group", self.gc_group_spin.value())))
             self.air_group_spin.setValue(int(payload.get("air_group", self.air_group_spin.value())))
             self.empty_group_spin.setValue(int(payload.get("empty_group", self.empty_group_spin.value())))
+            self.solvent_scale_panel.set_settings(payload)
             saved_cores = int(payload.get("cores", self.core_spin.value()))
             if saved_cores <= 1 and self.available_cores > 1:
                 saved_cores = self.available_cores
@@ -2914,6 +2931,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.solid_sample_hint.setVisible(is_asaxs)
         self.pair_panel.setVisible(is_asaxs)
         self.group_roles_box.setVisible(is_asaxs)
+        self.solvent_scale_panel.setVisible(is_asaxs)
         self.saxs_name_panel.setVisible(not is_asaxs)
         self._apply_energy_rule()
         self.schedule_save_builder_settings()
@@ -3330,6 +3348,24 @@ class DashboardWindow(QtWidgets.QMainWindow):
         if current:
             combo.setCurrentText(current)
 
+    def _solvent_scale_pair(self) -> tuple[str, int, int]:
+        """The pair the solvent-scale estimate uses: the selected pair row, else the first complete one."""
+        selected = sorted({index.row() for index in self.pair_table.selectedIndexes()})
+        rows = selected + [row for row in range(self.pair_table.rowCount()) if row not in selected]
+        for row in rows:
+            sample = self._table_text(self.pair_table, row, 1).strip()
+            solvent = self._table_text(self.pair_table, row, 2).strip()
+            if sample.isdigit() and solvent.isdigit():
+                name = self._table_text(self.pair_table, row, 0).strip() or f"sample_{sample}"
+                return name, int(sample), int(solvent)
+        raise ValueError("Enter a sample/solvent pair (numeric groups) first.")
+
+    def _use_solvent_scale_thickness(self) -> None:
+        estimate = self.solvent_scale_panel.last_estimate
+        if estimate is not None:
+            self.capillary_spin.setValue(self.solvent_scale_panel.solvent_thickness_spin.value() * estimate.alpha)
+            self.solvent_scale_panel.use_thickness_button.setEnabled(False)
+
     def builder_task(self) -> TaskSpec:
         if not self.output_dir_edit.text().strip():
             self._update_auto_output_dir(force=True)
@@ -3391,6 +3427,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             cores=self.core_spin.value(),
             asaxs_pairs=pairs,
             saxs_group_names=[] if is_asaxs else self.saxs_group_names(),
+            **self.solvent_scale_panel.settings(),
             pil300k_count=pil,
             eig1m_count=eig,
         )
@@ -3521,6 +3558,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.gc_group_spin.setValue(1)
             self.air_group_spin.setValue(2)
             self.empty_group_spin.setValue(3)
+            self.solvent_scale_panel.set_settings({})
+            self.solvent_scale_panel.result_label.setText("No estimate yet.")
+            self.solvent_scale_panel.last_estimate = None
+            self.solvent_scale_panel.use_thickness_button.setEnabled(False)
             self.available_cores = max(1, os.cpu_count() or 1)
             self.core_spin.setRange(1, self.available_cores)
             self.core_spin.setValue(self.available_cores)
@@ -3766,6 +3807,18 @@ class DashboardWindow(QtWidgets.QMainWindow):
             f"Monitor PVs: Pil300K={task.pil300k_monitor_key}, Eig1M={task.eig1m_monitor_key}",
             f"Thickness: sample={task.capillary_thickness}, GC={task.gc_thickness}",
             f"Energy offset: {task.energy_offset_ev:+g} eV (added to Mono_Energy)",
+            (
+                f"Solvent scale: global fit per sample, q {task.solvent_scale_q_min:g}-{task.solvent_scale_q_max:g}, "
+                + (f"particle term q^-{task.solvent_scale_exponent:g}" if task.solvent_scale_exponent else "exponent fitted")
+                + f", fallback alpha {task.solvent_scale:.4f}"
+                if task.solvent_scale_mode == "fit"
+                else (
+                    f"Solvent scale: sample/solvent thickness {task.capillary_thickness:g}/{task.solvent_thickness:g} "
+                    f"= {task.thickness_ratio:.4f}"
+                    if task.solvent_scale_mode == "thickness"
+                    else f"Solvent scale: fixed alpha {task.solvent_scale:.4f}"
+                )
+            ),
             (
                 f"Groups: GC={task.gc_group}, air={task.air_group}, empty={task.empty_group}"
                 if task.is_asaxs_mode()
@@ -4157,6 +4210,17 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.gc_group_spin.setValue(task.gc_group or 0)
             self.air_group_spin.setValue(task.air_group or 0)
             self.empty_group_spin.setValue(task.empty_group or 0)
+            self.solvent_scale_panel.set_settings(
+                {
+                    "solvent_scale_mode": task.solvent_scale_mode,
+                    "solvent_scale": task.solvent_scale,
+                    "solvent_scale_q_min": task.solvent_scale_q_min,
+                    "solvent_scale_q_max": task.solvent_scale_q_max,
+                    "solvent_scale_exponent": task.solvent_scale_exponent,
+                    "solvent_thickness": task.solvent_thickness,
+                    "solvent_scale_sets_thickness": task.solvent_scale_sets_thickness,
+                }
+            )
             self.core_spin.setValue(task.cores)
             if task.is_asaxs_mode():
                 self._set_pair_rows(

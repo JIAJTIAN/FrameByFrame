@@ -108,6 +108,38 @@ Assign sequence group numbers to their physical roles (GC, Air, Empty). Then def
 
 Click **Add to Queue** to submit the task.
 
+#### Solvent Scale (ASAXS, 6.13.0)
+
+The sample and solvent are not measured through exactly the same path, so the solvent is subtracted with a scale factor $\alpha$:
+
+$$I_\mathrm{net}(q) = S(q) - \alpha\,W(q), \qquad \sigma_\mathrm{net}^2 = \sigma_S^2 + \alpha^2\sigma_W^2 + \sigma_\alpha^2 W^2$$
+
+$S$ and $W$ are the monitor-normalized sample and solvent curves. The Empty cell cancels, so $\alpha = 1$ is exactly the old $(S-E)-(W-E)$. The **Solvent Scale** box under the group roles has three modes:
+
+- **Global fit (all energies)**, the default for new tasks. $\alpha$ comes from the high-q window (default 0.30–0.55 Å⁻¹), where the particle term should be a power law. One $\alpha$ is shared by all energies, and each energy gets its own $P_E$:
+  $$S_E(q) = \alpha\,W_E(q) + P_E\,q^{-n}$$
+  The weighted linear least-squares fit runs on the curves that are actually subtracted (the stitched SAXS+WAXS curves when both detectors are used). This works without a solvent peak. If no energy has 10 points in the window, the setup value is used and the run says so.
+- **Fixed** — the value entered (1.0 = no scaling). Tasks saved before 6.13.0 load as Fixed 1.0.
+- **From thicknesses** — $\alpha$ = Sample thickness ÷ Solvent thickness.
+
+**Estimate from Data** reads a few frames of one energy from the raw files, stitches them the same way the run does, and shows $\alpha \pm \sigma$ plus the suggested sample thickness $\alpha \times$ solvent thickness. **Use alpha × solvent thickness as Sample thickness** copies that value into the field. **Run: Sample thickness = fitted alpha × solvent thickness** does the same with the all-energy fit when the task runs. The fitted value, its error, the q window, $n$, $\chi^2_\mathrm{red}$ and the per-energy values are written to `asaxs_outputs/<pair>/metadata/solvent_scale_*`.
+
+Fit $\alpha$ on the stitched curves, not on one detector. Stitching rescales each group's WAXS onto its SAXS, so the two values differ. On FC_AuSiO2 the stitched fit gave $\alpha = 1.069$ while Eig1M alone gave $0.994$, so $\alpha = 1$ left about 7 % of the solvent in the stitched result.
+
+**Particle term $n$** — choose the one that matches the system:
+
+| $n$ | System | Note |
+|---|---|---|
+| 4 | compact particles with sharp interfaces (metal NPs, silica, core–shell) | Porod's law, $I \propto 2\pi\Delta\rho^2 S_v\,q^{-4}$ |
+| 3 (3 – 4) | rough or fractal surfaces | surface fractal, $n = 6 - D_s$ |
+| 2 | Gaussian chains, unfolded proteins, polymer corona, thin discs | Debye high-q limit; IDPs give a Kratky plateau |
+| 5/3 | swollen chains in good solvent | $n = 1/\nu$ with $\nu \approx 0.588$ |
+| fit | unknown; one $n$ in 1–4.5 for all energies | in a narrow window $n$ trades off against the solvent slope, so its spread is added to $\sigma_\alpha$ |
+
+No power law applies when the window still holds form-factor oscillations (small clusters, folded proteins) or Bragg peaks: move the window or use Fixed or From thicknesses. On FC_AuSiO2, $\alpha$ moved by only 0.5 % between $n = 4$ and $n = 2$.
+
+References: Porod's law ([overview](https://en.wikipedia.org/wiki/Porod's_law), [SasView Porod model](https://www.sasview.org/docs/user/models/porod.html)); surface and mass fractals and the unified fit (Beaucage, *J. Appl. Cryst.* 28, 717 (1995), [doi:10.1107/S0021889895005292](https://doi.org/10.1107/S0021889895005292); [SasView unified power-Rg](https://www.sasview.org/docs/user/models/unified_power_Rg.html)); polymer chains $q^{-2}$ and $q^{-1/\nu}$ ([Hammouda, *Characterizing polymer structure with SAS*, J. Appl. Phys. 129, 171101](https://pubs.aip.org/aip/jap/article/129/17/171101/1056550/Characterizing-polymer-structure-with-small-angle)); unfolded proteins and Kratky plots ([Receveur-Bréchot & Durand](https://pmc.ncbi.nlm.nih.gov/articles/PMC3394175/), [BioXTAS RAW tutorial](https://bioxtas-raw.readthedocs.io/en/latest/tutorial/s1_kratky.html)); diffuse interfaces $q^{-4}e^{-\sigma^2q^2}$ ([arXiv:1307.0358](https://arxiv.org/pdf/1307.0358)); buffer over-subtraction ([SSRL SAXS primer](https://www-ssrl.slac.stanford.edu/smb-saxs/content/data-analysis-primer)).
+
 ---
 
 ## Commands and Shortcuts

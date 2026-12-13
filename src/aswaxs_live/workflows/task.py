@@ -61,6 +61,20 @@ class TaskSpec:
     gc_thickness: float = 0.1055
     # Added to the Mono_Energy metadata of every frame: E = E_metadata + offset (eV).
     energy_offset_ev: float = 0.0
+    # Solvent scale alpha: I_net = I_sample - alpha * I_solvent. "fit" fits one alpha per pair over
+    # all energies (sample = alpha*solvent + P*q^-4 in the q window); solvent_scale is the Task
+    # Builder's one-energy estimate and the fallback. "fixed" subtracts solvent_scale x solvent.
+    solvent_scale_mode: str = "fit"
+    solvent_scale: float = 1.0
+    solvent_scale_q_min: float = 0.30
+    solvent_scale_q_max: float = 0.55
+    # n of the particle term P*q^-n in the fit window; 0 = fit n. 4 = compact particles (Porod).
+    solvent_scale_exponent: float = 4.0
+    # Solvent path thickness (same units as capillary_thickness). Mode "thickness" subtracts with
+    # alpha = capillary_thickness / solvent_thickness; with solvent_scale_sets_thickness the run
+    # uses alpha_fit x solvent_thickness as the sample thickness for XAnoS CF/thickness scaling.
+    solvent_thickness: float = 0.15
+    solvent_scale_sets_thickness: bool = False
     gc_group: int | None = 1
     air_group: int | None = 2
     empty_group: int | None = 3
@@ -84,6 +98,27 @@ class TaskSpec:
     message: str = ""
     last_run_seconds: float | None = None
     last_run_finished_at: str = ""
+
+    @property
+    def solvent_scale_q_range(self) -> tuple[float, float]:
+        return (float(self.solvent_scale_q_min), float(self.solvent_scale_q_max))
+
+    @property
+    def thickness_ratio(self) -> float:
+        """Sample / solvent thickness: the alpha of mode "thickness"."""
+        solvent = float(self.solvent_thickness or 0.0)
+        return float(self.capillary_thickness) / solvent if solvent > 0 else 1.0
+
+    def solvent_scale_settings(self) -> dict[str, object]:
+        mode = str(self.solvent_scale_mode)
+        return {
+            "solvent_scale_mode": mode,
+            "solvent_scale": self.thickness_ratio if mode == "thickness" else float(self.solvent_scale),
+            "solvent_thickness": float(self.solvent_thickness),
+            "solvent_scale_sets_thickness": bool(self.solvent_scale_sets_thickness) and mode == "fit",
+            "solvent_scale_q_range": list(self.solvent_scale_q_range),
+            "solvent_scale_exponent": float(self.solvent_scale_exponent),
+        }
 
     @property
     def raw_path(self) -> Path:

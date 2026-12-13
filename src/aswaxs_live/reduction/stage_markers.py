@@ -144,8 +144,9 @@ def corrections_input_record(
     gc_reference: str,
     asaxs_pairs: Sequence[str],
     subtract_fluorescence: bool,
+    solvent_scale: Mapping | None = None,
 ) -> dict:
-    return {
+    record = {
         "stage": "corrections",
         "method_version": STAGE_METHOD_VERSIONS["corrections"],
         "upstream_stage": upstream_stage,
@@ -160,6 +161,9 @@ def corrections_input_record(
         "asaxs_pairs": list(asaxs_pairs),
         "subtract_fluorescence": subtract_fluorescence,
     }
+    if solvent_scale is not None:  # absent = the pre-6.13 fixed 1.0, so older records still match
+        record["solvent_scale"] = dict(solvent_scale)
+    return record
 
 
 def _text(value) -> str | None:
