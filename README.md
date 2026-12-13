@@ -112,19 +112,14 @@ Click **Add to Queue** to submit the task.
 
 ## Commands and Shortcuts
 
-The Dashboard follows the usual desktop layout (6.11.0):
+Each command has one home (6.11.1):
 
-| Menu | Commands |
-|------|----------|
-| **File** (the queue file) | New Queue (Ctrl+Shift+N), Open Queue… (Ctrl+O), Save Queue (Ctrl+S), Save Queue As… (Ctrl+Shift+S), Recover Completed Results…, Exit (Ctrl+Q) |
-| **Edit** | Copy / Paste / Duplicate Task (Ctrl+C / Ctrl+V / Ctrl+D), Delete Task (Del) |
-| **Task** | New Task (Ctrl+N), Select Raw Data, Edit Task… (Ctrl+E), Move Up / Down (Ctrl+↑ / Ctrl+↓), Set Status… |
-| **Queue** | Start Queue (F5), Stop Queue (Shift+F5), Run Task (Ctrl+F5), Redo Analysis, Clear Queue |
-| **Analysis** | Review Frame Outliers…, Send to XAnoS Components, HDF5 I-q Plot Viewer (Ctrl+I), HDF5 Metadata, Open Output Folder |
-| **Tools** | pyFAI PONI / Mask Setup, Online 1-D Reducer, Sample Position / Pair Planner, XAnoS Components, XModFit, Settings… |
-| **View** | Task Builder (Ctrl+1), Dashboard (Ctrl+2) |
+- **Menu bar** — application-level only. **File** (the queue file): New Queue (Ctrl+Shift+N), Open Queue… (Ctrl+O), Save Queue (Ctrl+S), Save Queue As… (Ctrl+Shift+S), Recover Completed Results…, Clear Queue, Exit (Ctrl+Q). **Analysis**: Review Frame Outliers…, Send to XAnoS Components, HDF5 I-q Plot Viewer (Ctrl+I), HDF5 Metadata, Open Output Folder. **Tools**: pyFAI PONI / Mask Setup, Online 1-D Reducer, Sample Position / Pair Planner, XAnoS Components, XModFit, Settings…. **Help**.
+- **Toolbar** — the everyday commands in workflow order: New Task (Ctrl+N), Edit Task | Start Queue (F5), Stop (Shift+F5), Redo Analysis | I-q Viewer, Frame Outliers, Output Folder. Stop is active only while the queue runs.
+- **Queue right-click menu** — everything about the selected task(s): Edit Task (Ctrl+E), Run Task (Ctrl+F5), Redo Analysis, Review Frame Outliers, Send to XAnoS, Open Output Folder, Copy / Paste / Duplicate (Ctrl+C / Ctrl+V / Ctrl+D), Move Up / Down (Ctrl+↑ / Ctrl+↓), Set Status…, Delete Task (Del, last).
+- **Tabs** — Task Builder (Ctrl+1) and Dashboard (Ctrl+2).
 
-The toolbar holds the everyday commands in workflow order: New Task, Edit Task | Start Queue, Stop, Redo Analysis | I-q Viewer, Frame Outliers, Output Folder. Destructive commands (Clear Queue, Delete Task) are only in menus, away from Start/Stop. Commands that need a selected task are greyed out without one, and Stop only while the queue runs. The queue right-click menu lists task commands in the same groups, Edit Task first and Delete last.
+All shortcuts work anywhere in the window. Destructive commands (Clear Queue, Delete Task) are never on the toolbar, away from Start/Stop.
 
 ## Task Queue
 

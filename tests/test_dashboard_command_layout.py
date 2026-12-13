@@ -19,7 +19,11 @@ def _window(tmp_path, monkeypatch):
 def test_menus_toolbar_and_shortcuts(tmp_path, monkeypatch) -> None:
     window = _window(tmp_path, monkeypatch)
     titles = [action.text().replace("&", "") for action in window.menuBar().actions()]
-    assert titles == ["File", "Edit", "Task", "Queue", "Analysis", "Tools", "View", "Help"]
+    assert titles == ["File", "Analysis", "Tools", "Help"]
+    # Task commands are in the right-click menu; their shortcuts still reach the window.
+    for action in (window.copy_task_action, window.remove_task_action, window.run_all_action, window.edit_task_action):
+        assert action in window.actions()
+    assert window.clear_queue_action in window.file_menu.actions()
     toolbar = window.queue_toolbar.actions()
     assert window.clear_queue_action not in toolbar and window.remove_task_action not in toolbar
     assert toolbar.index(window.new_task_action) < toolbar.index(window.run_all_action) < toolbar.index(window.h5_iq_viewer_action)

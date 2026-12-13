@@ -1520,40 +1520,18 @@ class DashboardWindow(QtWidgets.QMainWindow):
             action.setIconText(short)
 
     def _build_menus(self) -> None:
-        """Menus in the usual desktop order: File (the queue file), Edit (clipboard), Task,
-        Queue (run control), Analysis (results), Tools, View, Help."""
+        """Menu bar = application-level commands only: the queue file, results, tools, help.
+        Task commands live in the queue's right-click menu, New Task / Start / Stop on the
+        toolbar, and the two pages are the tabs; their keyboard shortcuts still work."""
         menu = self.menuBar()
         file_menu = self.file_menu = menu.addMenu("&File")
         file_menu.addActions([self.new_queue_action, self.open_queue_action])
         file_menu.addSeparator()
         file_menu.addActions([self.save_queue_action, self.save_queue_as_action])
         file_menu.addSeparator()
-        file_menu.addAction(self.recover_results_action)
+        file_menu.addActions([self.recover_results_action, self.clear_queue_action])
         file_menu.addSeparator()
         file_menu.addAction(self.exit_action)
-
-        edit_menu = self.edit_menu = menu.addMenu("&Edit")
-        edit_menu.addActions([self.copy_task_action, self.paste_task_action, self.duplicate_task_action])
-        edit_menu.addSeparator()
-        edit_menu.addAction(self.remove_task_action)
-
-        task_menu = self.task_menu = menu.addMenu("&Task")
-        task_menu.addAction(self.new_task_action)
-        raw_data_menu = self.raw_data_menu = task_menu.addMenu("Select Raw Data")
-        raw_data_menu.addAction(self.add_folder_action)
-        raw_data_menu.addAction(self.add_files_action)
-        task_menu.addAction(self.edit_task_action)
-        task_menu.addSeparator()
-        task_menu.addActions([self.move_up_action, self.move_down_action])
-        task_menu.addSeparator()
-        task_menu.addAction(self.set_status_action)
-
-        queue_menu = self.queue_menu = menu.addMenu("&Queue")
-        queue_menu.addActions([self.run_all_action, self.stop_current_action])
-        queue_menu.addSeparator()
-        queue_menu.addActions([self.run_selected_action, self.redo_selected_action])
-        queue_menu.addSeparator()
-        queue_menu.addAction(self.clear_queue_action)
 
         analysis_menu = self.analysis_menu = menu.addMenu("&Analysis")
         analysis_menu.addActions([self.frame_outliers_action, self.send_to_xanos_action])
@@ -1563,19 +1541,32 @@ class DashboardWindow(QtWidgets.QMainWindow):
         analysis_menu.addAction(self.open_output_action)
         analysis_menu.aboutToShow.connect(self._update_send_to_xanos_action)
 
+        # Not in the menu bar, but their shortcuts work anywhere in the window.
+        self.addActions([
+            self.new_task_action,
+            self.edit_task_action,
+            self.copy_task_action,
+            self.paste_task_action,
+            self.duplicate_task_action,
+            self.remove_task_action,
+            self.move_up_action,
+            self.move_down_action,
+            self.run_all_action,
+            self.stop_current_action,
+            self.run_selected_action,
+        ])
+        for index, shortcut in enumerate(("Ctrl+1", "Ctrl+2")):
+            page_action = QtGui.QAction(self)
+            page_action.setShortcut(QtGui.QKeySequence(shortcut))
+            page_action.triggered.connect(lambda _checked=False, tab=index: self.tabs.setCurrentIndex(tab))
+            self.addAction(page_action)
+
         tools_menu = self.tools_menu = menu.addMenu("T&ools")
         tools_menu.addActions([self.pyfai_setup_action, self.online_reducer_action, self.sample_position_action])
         tools_menu.addSeparator()
         tools_menu.addActions([self.xanos_components_action, self.xmodfit_action])
         tools_menu.addSeparator()
         tools_menu.addAction(self.setup_action)
-
-        view_menu = self.view_menu = menu.addMenu("&View")
-        for index, (label, shortcut) in enumerate([("Task Builder", "Ctrl+1"), ("Dashboard", "Ctrl+2")]):
-            action = QtGui.QAction(label, self)
-            action.setShortcut(QtGui.QKeySequence(shortcut))
-            action.triggered.connect(lambda _checked=False, tab=index: self.tabs.setCurrentIndex(tab))
-            view_menu.addAction(action)
 
         help_menu = self.help_menu = menu.addMenu("&Help")
         help_menu.addAction(self.frame_stability_help_action)
