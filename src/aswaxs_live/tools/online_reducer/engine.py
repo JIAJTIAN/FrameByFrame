@@ -171,7 +171,7 @@ class OnlineReductionEngine(QtCore.QObject):
     curve_ready = Signal(object)
     image_ready = Signal(str, object, object)
     plan_exported = Signal(str, list)  # detector, [frames_1d file]
-    detector_reset = Signal(str)       # detector key — emitted when a new plan clears old frames
+    detector_reset = Signal(str, str)  # detector key, scan id — a new plan started for that detector
     frame_failed = Signal(str, str, str)  # detector, raw path, reason
     error = Signal(str)
     ready = Signal()
@@ -185,6 +185,8 @@ class OnlineReductionEngine(QtCore.QObject):
         self._calibrations: dict[str, _Calibration] = {}
         self._active = False
         self._core = None
+        # Groups files reduced before any plan start document (no scan id) per run.
+        self.run_id = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     @Slot()
     def initialize(self) -> None:
@@ -246,6 +248,7 @@ class OnlineReductionEngine(QtCore.QObject):
                 plan = self._plans[detector] = _Plan(detector, "", datetime.now(timezone.utc))
             if path in plan.seen:
                 return
+            plan.title = plan.title or path.parent.parent.name
             calibration = self._calibration(detector)
             self._wait_until_readable(path)
             raw_energy_kev, image, monitor_value, _ = self._core.read_frame_inputs(
@@ -266,7 +269,7 @@ class OnlineReductionEngine(QtCore.QObject):
             )
             plan.seen.add(path)
             plan.frames += 1
-            self._record(plan, calibration, path, raw_energy_kev, integration_energy, monitor_value, q, intensity, sigma, image.shape)
+            saved = self._record(plan, calibration, path, raw_energy_kev, integration_energy, monitor_value, q, intensity, sigma, image.shape)
             self._emit_image_preview(detector, image, path, plan)
             self.curve_ready.emit(
                 {
@@ -279,6 +282,12 @@ class OnlineReductionEngine(QtCore.QObject):
                     "monitor_value": float(monitor_value),
                     "source_path": str(path),
                     "experiment_title": plan.title,
+                    "scan_id": plan.scan_id,
+                    "run_id": self.run_id,
+                    # Where the curve is saved, so the browser can drop it from RAM
+                    # once the plan is over and read it back when it is plotted.
+                    "frames_1d_path": str(plan.writer.path) if saved else "",
+                    "frames_1d_row": plan.writer.rows - 1 if saved else -1,
                     "q": np.asarray(q, dtype=np.float32),
                     "intensity": np.asarray(intensity / monitor_value, dtype=np.float32),
                     "sigma": np.asarray(sigma / abs(monitor_value), dtype=np.float32),
@@ -301,12 +310,12 @@ class OnlineReductionEngine(QtCore.QObject):
         intensity: np.ndarray,
         sigma: np.ndarray,
         image_shape: tuple[int, ...],
-    ) -> None:
+    ) -> bool:
+        """Append the row to the plan's frames_1d file; False when it was not saved."""
         if plan.write_failed:
-            return
+            return False
         try:
             if plan.writer is None:
-                plan.title = path.parent.parent.name
                 setup = self.config.detector_setup(plan.detector)
                 plan.writer = FrameCurveWriter(
                     _unique_plan_path(path, plan.scan_id),
@@ -335,6 +344,8 @@ class OnlineReductionEngine(QtCore.QObject):
         except Exception as exc:
             plan.write_failed = True
             self.error.emit(f"{plan.detector}: cannot record 1-D curves, display continues without saving: {exc}")
+            return False
+        return True
 
     def _emit_image_preview(self, detector: str, image: np.ndarray, path: Path, plan: _Plan) -> None:
         values = np.asarray(image)
@@ -379,7 +390,7 @@ class OnlineReductionEngine(QtCore.QObject):
         self._close_plan(detector)
         self._plans[detector] = _Plan(detector, str(scan_id or ""), datetime.now(timezone.utc))
         self.log.emit(f"{detector}: new plan S{scan_id}")
-        self.detector_reset.emit(detector)
+        self.detector_reset.emit(detector, str(scan_id or ""))
 
     @Slot(str, str)
     def finalize_plan(self, detector: str, scan_id: str = "") -> None:

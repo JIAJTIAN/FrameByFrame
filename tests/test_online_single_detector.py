@@ -226,7 +226,7 @@ def test_single_detector_workspace_plots_each_curve_at_once() -> None:
     workspace.flush_display()
     assert [line.get_label() for line in workspace.curve_axis.get_lines()] == ["Eig1M | P5W30_S_0140_0002.h5"]
 
-    assert workspace.curve_table.isColumnHidden(1) and not workspace.curve_table.isColumnHidden(2)
+    assert workspace.curve_tree.isColumnHidden(1) and not workspace.curve_tree.isColumnHidden(2)
     assert workspace.qc_buttons["Pil300K"].isHidden() and not workspace.qc_buttons["Eig1M"].isHidden()
     assert len(workspace.image_figure.axes) == 1 and list(workspace.image_views["Eig1M"])
     assert workspace.image_views["Pil300K"] == []
@@ -237,7 +237,8 @@ def test_single_detector_workspace_plots_each_curve_at_once() -> None:
 
     workspace.set_detectors(("Pil300K", "Eig1M"))  # back to the pair: two panels, both columns
     assert len(workspace.image_figure.axes) == 2
-    assert not workspace.curve_table.isColumnHidden(1) and workspace.store.records == []
+    # Switching mode only changes the columns; the listed curves stay.
+    assert not workspace.curve_tree.isColumnHidden(1) and len(workspace.store.records) == 2
 
 
 def test_window_switches_mode_and_keeps_each_modes_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

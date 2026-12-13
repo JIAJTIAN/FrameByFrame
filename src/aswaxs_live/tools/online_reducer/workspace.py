@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from pathlib import PureWindowsPath
+from datetime import datetime, timezone
+from pathlib import Path, PureWindowsPath
 
 import numpy as np
 from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets, Signal, Slot
@@ -11,29 +12,95 @@ from matplotlib.figure import Figure
 from aswaxs_live.tools.iq_viewer.qc_widget import FrameStabilityWidget
 from aswaxs_live.tools.iq_viewer.viewer import IQ_X_LABEL, IQ_Y_LABEL, PUBLICATION_COLORS
 
-from .session import OnlineCurveRecord, OnlineCurveStore, curve_file_label, pair_key
+from .session import (
+    HistoryIndex,
+    OnlineCurveRecord,
+    OnlineCurveStore,
+    PlanFile,
+    curve_file_label,
+    find_plan_files,
+    pair_key,
+    plan_key,
+    plan_label,
+    read_plan_file,
+)
 
 DETECTOR_ORDER = {"Pil300K": 0, "Eig1M": 1}
 DETECTOR_COLUMNS = {"Pil300K": 1, "Eig1M": 2}
 DETECTOR_LABELS = {"Pil300K": "SAXS", "Eig1M": "WAXS"}
 INDEX_ROLE = QtCore.Qt.ItemDataRole.UserRole
+PLAN_ROLE = QtCore.Qt.ItemDataRole.UserRole + 1
+SORT_ROLE = QtCore.Qt.ItemDataRole.UserRole + 2
 # Live redraws are coalesced: at most one redraw per interval, showing only the
 # newest SAXS/WAXS pair and detector images. Drawing every frame would take
 # longer than reducing it and the window would fall behind.
 DISPLAY_INTERVAL_MS = 250
+# Plotting more curves than this shows an evenly spaced subset of the selection.
+PLOT_LIMIT = 100
+WAITING_COLOR = "#8a94a3"
+FAILED_COLOR = "#b42318"
+
+
+class _LoaderSignals(QtCore.QObject):
+    loaded = Signal(object, object)  # [PlanFile], [paths that could not be read]
+
+
+class _PlanFileLoader(QtCore.QRunnable):
+    """Read saved plans' metadata (not their curves) off the GUI thread."""
+
+    def __init__(self, paths: list[str] | None = None, folder: str | None = None) -> None:
+        super().__init__()
+        self.paths = list(paths or [])
+        self.folder = folder
+        self.signals = _LoaderSignals()
+
+    def run(self) -> None:
+        paths = list(self.paths)
+        if self.folder:
+            try:
+                paths.extend(find_plan_files(self.folder))
+            except OSError:
+                pass
+        plans: list[PlanFile] = []
+        missing: list[str] = []
+        for path in paths:
+            plan = read_plan_file(path)
+            (plans.append(plan) if plan is not None else missing.append(path))
+        self.signals.loaded.emit(plans, missing)
 
 
 class OnlineAnalysisWorkspace(QtWidgets.QWidget):
-    """Live curve catalog, detector images, and in-memory frame QC."""
+    """Curve browser (every plan, live and saved), detector images, and frame QC.
 
-    def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
+    The browser lists one node per Bluesky plan with one row per exposure under
+    it. A new plan adds a node; earlier plans stay listed. Curves of the live
+    plan are kept in RAM; curves of earlier plans are read back from their
+    ``*_frames_1d.h5`` rows when they are plotted. With *history_path* the list
+    of saved plan files survives a restart.
+    """
+
+    history_loaded = Signal(int)  # plans added
+
+    def __init__(self, parent: QtWidgets.QWidget | None = None, history_path: str | Path | None = None) -> None:
         super().__init__(parent)
         self.store = OnlineCurveStore()
+        self.history = HistoryIndex(history_path)
         # Detectors of the current mode; SAXS + WAXS until set_detectors() says otherwise.
         self._detectors: tuple[str, ...] = tuple(DETECTOR_COLUMNS)
-        self._pending_row: int | None = None
-        self._rows: dict[str, int] = {}
-        self._failed: dict[tuple[str, str], tuple[str, str]] = {}
+        self._pending_key: tuple[str, str] | None = None
+        self._plan_items: dict[str, QtWidgets.QTreeWidgetItem] = {}
+        self._plan_meta: dict[str, tuple[str, str]] = {}  # key -> (label, sort key)
+        self._plan_files: dict[str, set[str]] = {}  # key -> frames_1d files
+        self._plan_counts: dict[str, dict[str, int]] = {}  # key -> reduced curves per detector
+        self._file_items: dict[tuple[str, str], QtWidgets.QTreeWidgetItem] = {}
+        self._failed: dict[tuple[str, str, str], tuple[str, str]] = {}
+        self._live_plan: dict[str, str] = {}  # detector -> plan key of its newest curve
+        self._live_scan: dict[str, str] = {}  # detector -> scan id of its newest plan start
+        self._run_id = ""
+        self._latest_plan: str | None = None
+        self._live_files: set[str] = set()  # frames_1d files written by this session's reducer
+        self._listed_files: set[str] = set()  # frames_1d files whose rows are in the store
+        self._loaders: list[_PlanFileLoader] = []
         self._pending_images: dict[str, tuple[np.ndarray, str]] = {}
         self._image_artists: dict[str, object] = {}
         self._display_timer = QtCore.QTimer(self)
@@ -44,8 +111,10 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         # selection made by the user pauses Follow Latest.
         self._live_selecting = False
         self._build_ui()
-        self.curve_table.selectionModel().selectionChanged.connect(self._on_selection_changed)
+        self.curve_tree.itemSelectionChanged.connect(self._on_selection_changed)
         self.tabs.currentChanged.connect(lambda _index: self.flush_display())
+
+    # ---- layout -------------------------------------------------------------
 
     def _build_ui(self) -> None:
         root = QtWidgets.QVBoxLayout(self)
@@ -80,35 +149,60 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
 
         self.list_panel = QtWidgets.QWidget()
         self.list_panel.setMinimumWidth(220)
-        self.list_panel.setMaximumWidth(340)
+        self.list_panel.setMaximumWidth(380)
         list_layout = QtWidgets.QVBoxLayout(self.list_panel)
         list_layout.setContentsMargins(0, 0, 6, 0)
-        list_layout.addWidget(QtWidgets.QLabel("Reduced files (one row per exposure)"))
-        self.curve_table = QtWidgets.QTableWidget(0, 3)
-        self.curve_table.setHorizontalHeaderLabels(["File", "SAXS", "WAXS"])
-        self.curve_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
-        self.curve_table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
-        self.curve_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.curve_table.setTextElideMode(QtCore.Qt.TextElideMode.ElideLeft)  # keep the changing end of the name
-        self.curve_table.setWordWrap(False)
-        self.curve_table.verticalHeader().setVisible(False)
-        self.curve_table.verticalHeader().setDefaultSectionSize(20)
-        header = self.curve_table.horizontalHeader()
+        title_row = QtWidgets.QHBoxLayout()
+        title_row.addWidget(QtWidgets.QLabel("Reduced files by plan"), 1)
+        self.history_button = QtWidgets.QToolButton()
+        self.history_button.setText("History")
+        self.history_button.setToolTip("Add saved plans, collapse or remove plans from the list.")
+        self.history_button.setPopupMode(QtWidgets.QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.history_menu = QtWidgets.QMenu(self.history_button)
+        self.add_folder_action = self.history_menu.addAction("Add Saved Plans from Folder…", self.choose_history_folder)
+        self.add_folder_action.setToolTip("Search a folder and its subfolders for *_frames_1d.h5 plan files.")
+        self.add_files_action = self.history_menu.addAction("Add Plan Files…", self.choose_history_files)
+        self.history_menu.addSeparator()
+        self.collapse_action = self.history_menu.addAction("Collapse Older Plans", self.collapse_older_plans)
+        self.remove_action = self.history_menu.addAction("Remove Selected Plans from List", self.remove_selected_plans)
+        self.clear_history_action = self.history_menu.addAction("Clear History List…", self.clear_history)
+        self.history_button.setMenu(self.history_menu)
+        title_row.addWidget(self.history_button)
+        list_layout.addLayout(title_row)
+
+        self.curve_tree = QtWidgets.QTreeWidget()
+        self.curve_tree.setColumnCount(3)
+        self.curve_tree.setHeaderLabels(["File", "SAXS", "WAXS"])
+        self.curve_tree.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.curve_tree.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.curve_tree.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.curve_tree.setTextElideMode(QtCore.Qt.TextElideMode.ElideLeft)  # keep the changing end of the name
+        self.curve_tree.setUniformRowHeights(True)
+        self.curve_tree.setIndentation(12)
+        self.curve_tree.setExpandsOnDoubleClick(False)  # double-click plots; the arrow expands
+        self.curve_tree.setToolTip(
+            "One node per plan. Select files, or a whole plan, then Plot or QC.\n"
+            "Earlier plans stay listed; their curves are read back from the saved *_frames_1d.h5 file."
+        )
+        header = self.curve_tree.header()
+        header.setStretchLastSection(False)
         header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
         for column in (1, 2):
             header.setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        self.curve_table.doubleClicked.connect(lambda _index: self.plot_selected(user=True))
-        list_layout.addWidget(self.curve_table, 1)
+        self.curve_tree.doubleClicked.connect(lambda _index: self.plot_selected(user=True))
+        self.curve_tree.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
+        self.curve_tree.customContextMenuRequested.connect(self._show_tree_menu)
+        list_layout.addWidget(self.curve_tree, 1)
         buttons = QtWidgets.QGridLayout()
         buttons.setSpacing(5)
         self.plot_button = QtWidgets.QPushButton("Plot Selected")
         self.plot_button.setObjectName("PrimaryActionButton")
-        self.plot_button.setToolTip("Plot the SAXS and WAXS curves of the selected rows.")
+        self.plot_button.setToolTip("Plot the SAXS and WAXS curves of the selected rows or plans.")
         self.plot_button.clicked.connect(lambda _checked=False: self.plot_selected(user=True))
         self.qc_buttons: dict[str, QtWidgets.QPushButton] = {}
         for column, detector in enumerate(("Pil300K", "Eig1M")):
             button = QtWidgets.QPushButton(f"QC {DETECTOR_LABELS[detector]}")
-            button.setToolTip(f"Frame-stability QC on the {DETECTOR_LABELS[detector]} ({detector}) curves of the selected rows.")
+            button.setToolTip(f"Frame-stability QC on the {DETECTOR_LABELS[detector]} ({detector}) curves of the selected rows or plans.")
             button.clicked.connect(lambda _checked=False, name=detector: self.run_qc(name))
             self.qc_buttons[detector] = button
             buttons.addWidget(button, 1, column)
@@ -129,9 +223,25 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.qc_widget.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Expanding)
         self.tabs.addTab(self.qc_widget, "Frame Stability QC")
         self.splitter.addWidget(self.tabs)
-        self.splitter.setSizes([275, 1000])
+        self.splitter.setSizes([290, 1000])
         self.splitter.setStretchFactor(0, 0)
         self.splitter.setStretchFactor(1, 1)
+
+    def _show_tree_menu(self, position: QtCore.QPoint) -> None:
+        menu = QtWidgets.QMenu(self.curve_tree)
+        has_selection = bool(self.curve_tree.selectedItems())
+        plot = menu.addAction("Plot Selected", lambda: self.plot_selected(user=True))
+        plot.setEnabled(has_selection)
+        for detector in self._detectors:
+            action = menu.addAction(f"QC {DETECTOR_LABELS[detector]}", lambda name=detector: self.run_qc(name))
+            action.setEnabled(has_selection)
+        menu.addSeparator()
+        menu.addAction("Expand All Plans", self.curve_tree.expandAll)
+        menu.addAction("Collapse Older Plans", self.collapse_older_plans)
+        menu.addSeparator()
+        remove = menu.addAction("Remove Selected Plans from List", self.remove_selected_plans)
+        remove.setEnabled(bool(self._selected_plan_keys()))
+        menu.exec(self.curve_tree.viewport().mapToGlobal(position))
 
     @property
     def following(self) -> bool:
@@ -146,29 +256,32 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
                 "Live view paused: your plot stays while new curves arrive. Turn on Follow Latest to resume."
             )
             return
-        row = self._newest_complete_row()
-        if row is not None:
-            self._pending_row = row
+        key = self._newest_complete_key()
+        if key is not None:
+            self._pending_key = key
             self.flush_display()
-            self.curve_table.scrollToItem(self.curve_table.item(row, 0))
         else:
             self.selection_status.setText("Following the newest curves.")
 
-    def _on_selection_changed(self, *_args: object) -> None:
-        if not self._live_selecting and self.following and self.selected_rows():
+    def _on_selection_changed(self) -> None:
+        if not self._live_selecting and self.following and self.curve_tree.selectedItems():
             self.set_following(False)
 
-    def _newest_complete_row(self) -> int | None:
-        for row in range(self.curve_table.rowCount() - 1, -1, -1):
-            if all(self._row_curve_index(row, detector) is not None for detector in self._detectors):
-                return row
+    def _newest_complete_key(self) -> tuple[str, str] | None:
+        plan = self._plan_items.get(self._latest_plan or "")
+        if plan is None:
+            return None
+        for number in range(plan.childCount() - 1, -1, -1):
+            item = plan.child(number)
+            if all(self._item_curve_index(item, detector) is not None for detector in self._detectors):
+                return self._item_key(item)
         return None
 
     def _set_browser_visible(self, visible: bool) -> None:
         self.list_panel.setVisible(visible)
         self.browser_button.setArrowType(QtCore.Qt.ArrowType.DownArrow if visible else QtCore.Qt.ArrowType.RightArrow)
         if visible:
-            self.splitter.setSizes([275, max(700, self.splitter.width() - 275)])
+            self.splitter.setSizes([290, max(700, self.splitter.width() - 290)])
 
     def _curve_page(self) -> QtWidgets.QWidget:
         page = QtWidgets.QWidget()
@@ -213,113 +326,200 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             self.image_views[detector].append((self.image_figure, self.image_canvas, axis))
         self.image_canvas.draw_idle()
 
+    # ---- detectors and plans ------------------------------------------------
+
     @property
     def detectors(self) -> tuple[str, ...]:
         return self._detectors
 
     def set_detectors(self, detectors: tuple[str, ...]) -> None:
-        """Show only *detectors* (SAXS + WAXS, or a single detector); clears the session's curves."""
+        """Show only *detectors* (SAXS + WAXS, or a single detector); the listed plans stay."""
         detectors = tuple(detector for detector in DETECTOR_COLUMNS if detector in detectors)
         if not detectors:
             raise ValueError("At least one of Pil300K / Eig1M is needed.")
         if detectors == self._detectors:
             return
         self._detectors = detectors
-        self.store.clear()
-        self._failed.clear()
-        self._pending_row = None
+        self._pending_key = None
         self._pending_images.clear()
         for detector, column in DETECTOR_COLUMNS.items():
-            self.curve_table.setColumnHidden(column, detector not in detectors)
+            self.curve_tree.setColumnHidden(column, detector not in detectors)
             self.qc_buttons[detector].setVisible(detector in detectors)
         names = " and ".join(DETECTOR_LABELS[detector] for detector in detectors)
-        self.plot_button.setToolTip(f"Plot the {names} curves of the selected rows.")
+        self.plot_button.setToolTip(f"Plot the {names} curves of the selected rows or plans.")
         self._build_image_axes()
-        self._rebuild_table()
-        self.selection_status.setText("Waiting for reduced curves.")
 
     @Slot(str)
-    def clear_detector(self, detector: str) -> None:
-        """Drop *detector*'s curves when a new plan starts for it.
+    @Slot(str, str)
+    def clear_detector(self, detector: str, scan_id: str = "") -> None:
+        """A new plan started for *detector*: its curves go under a new plan node.
 
-        Each detector gets its own plan-start message; clearing only that
-        detector keeps a curve the other detector already reduced for the new
-        plan, so the SAXS/WAXS pair plot is not emptied by the later message.
+        Earlier plans stay listed (collapsed); their saved curves are dropped
+        from RAM and read back from their frames_1d file when plotted.
         """
-        self.store.clear_detector(detector)
-        self._failed = {key: value for key, value in self._failed.items() if key[1] != detector}
-        self._pending_row = None  # rows are rebuilt below
-        self._rebuild_table()
+        self._live_scan[detector] = str(scan_id or "")
+        self._live_plan.pop(detector, None)
+        self._pending_key = None
+        self.store.release_detector(detector)
         self.set_following(True)  # the curves plotted by hand belonged to the old plan
-        self.selection_status.setText(f"New plan started ({detector}) — waiting for reduced curves.")
+        scan = f" S{scan_id}" if scan_id else ""
+        self.selection_status.setText(
+            f"New plan{scan} started ({detector}) — waiting for reduced curves. Earlier plans stay in the list."
+        )
 
-    def _rebuild_table(self) -> None:
-        self.curve_table.setRowCount(0)
-        self._rows.clear()
-        for index, record in enumerate(self.store.records):
-            self._set_curve_cell(record, index)
-        for (_key, detector), (path, reason) in self._failed.items():
-            self._set_failed_cell(detector, path, reason)
+    def _plan_item(self, key: str, label: str, sort_key: str, *, expand: bool) -> QtWidgets.QTreeWidgetItem:
+        item = self._plan_items.get(key)
+        if item is not None:
+            return item
+        self._plan_meta[key] = (label, sort_key)
+        item = QtWidgets.QTreeWidgetItem([label, "", ""])
+        item.setData(0, PLAN_ROLE, key)
+        item.setData(0, SORT_ROLE, sort_key)
+        font = item.font(0)
+        font.setBold(True)
+        item.setFont(0, font)
+        position = self.curve_tree.topLevelItemCount()
+        for number in range(self.curve_tree.topLevelItemCount()):
+            if str(self.curve_tree.topLevelItem(number).data(0, SORT_ROLE)) > sort_key:
+                position = number
+                break
+        self.curve_tree.insertTopLevelItem(position, item)
+        self._plan_items[key] = item
+        self._plan_files.setdefault(key, set())
+        self._plan_counts[key] = {detector: 0 for detector in DETECTOR_COLUMNS}
+        item.setExpanded(expand)
+        return item
 
-    def _row_for(self, source_path: str) -> int:
-        key = pair_key(source_path)
-        row = self._rows.get(key)
-        if row is None:
-            row = self.curve_table.rowCount()
-            self.curve_table.insertRow(row)
-            self._rows[key] = row
+    def _update_plan_item(self, key: str) -> None:
+        item = self._plan_items.get(key)
+        if item is None:
+            return
+        counts = self._plan_counts[key]
+        for detector, column in DETECTOR_COLUMNS.items():
+            item.setText(column, str(counts[detector]) if counts[detector] else "")
+            item.setTextAlignment(column, QtCore.Qt.AlignmentFlag.AlignCenter)
+        label, sort_key = self._plan_meta[key]
+        files = sorted(self._plan_files.get(key, ()))
+        when = sort_key.replace("T", " ")[:19] if sort_key else "unknown time"
+        live = " (live)" if key in self._live_plan.values() else ""
+        tip = [f"{label}{live}", f"started {when}", f"{item.childCount()} exposure(s)"]
+        tip += files or ["curves not saved to a frames_1d file"]
+        item.setToolTip(0, "\n".join(tip))
+
+    def collapse_older_plans(self) -> None:
+        for key, item in self._plan_items.items():
+            item.setExpanded(key == self._latest_plan)
+
+    def _row_for(self, key: str, source_path: str) -> QtWidgets.QTreeWidgetItem:
+        file_key = (key, pair_key(source_path))
+        item = self._file_items.get(file_key)
+        if item is None:
             name = PureWindowsPath(source_path).name
-            file_item = QtWidgets.QTableWidgetItem(name)
-            file_item.setToolTip(name)
-            self.curve_table.setItem(row, 0, file_item)
+            item = QtWidgets.QTreeWidgetItem([name, "", ""])
+            item.setToolTip(0, name)
             for detector in self._detectors:
                 column = DETECTOR_COLUMNS[detector]
-                waiting = QtWidgets.QTableWidgetItem("waiting")
-                waiting.setForeground(QtGui.QBrush(QtGui.QColor("#8a94a3")))
-                waiting.setToolTip(f"{DETECTOR_LABELS[detector]} file not reduced yet")
-                self.curve_table.setItem(row, column, waiting)
-        return row
+                item.setText(column, "waiting")
+                item.setForeground(column, QtGui.QBrush(QtGui.QColor(WAITING_COLOR)))
+                item.setToolTip(column, f"{DETECTOR_LABELS[detector]} file not reduced yet")
+                item.setTextAlignment(column, QtCore.Qt.AlignmentFlag.AlignCenter)
+            self._plan_items[key].addChild(item)
+            self._file_items[file_key] = item
+        return item
 
-    def _set_curve_cell(self, record: OnlineCurveRecord, index: int) -> int:
-        row = self._row_for(record.source_path)
-        cell = QtWidgets.QTableWidgetItem("\u2713")
-        cell.setTextAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
-        cell.setData(INDEX_ROLE, index)
+    def _set_curve_cell(self, record: OnlineCurveRecord, index: int) -> QtWidgets.QTreeWidgetItem:
+        item = self._row_for(record.plan_key, record.source_path)
+        column = DETECTOR_COLUMNS.get(record.detector, 1)
+        if item.data(column, INDEX_ROLE) is None and record.detector in DETECTOR_COLUMNS:
+            self._plan_counts[record.plan_key][record.detector] += 1
+        item.setText(column, "✓")
+        item.setForeground(column, QtGui.QBrush(self.curve_tree.palette().color(QtGui.QPalette.ColorRole.Text)))
+        item.setTextAlignment(column, QtCore.Qt.AlignmentFlag.AlignCenter)
+        item.setData(column, INDEX_ROLE, index)
         energy = f"\n{record.energy_kev:.4f} keV" if np.isfinite(record.energy_kev) else ""
-        cell.setToolTip(f"{record.source_path}{energy}\nmonitor {record.monitor_value:g}")
-        self.curve_table.setItem(row, DETECTOR_COLUMNS.get(record.detector, 1), cell)
-        return row
+        item.setToolTip(column, f"{record.source_path}{energy}\nmonitor {record.monitor_value:g}")
+        return item
 
-    def _set_failed_cell(self, detector: str, path: str, reason: str) -> None:
-        row = self._row_for(path)
-        cell = QtWidgets.QTableWidgetItem("failed")
-        cell.setForeground(QtGui.QBrush(QtGui.QColor("#b42318")))
-        cell.setToolTip(f"{path}\n{reason}")
-        self.curve_table.setItem(row, DETECTOR_COLUMNS.get(detector, 1), cell)
+    def _set_failed_cell(self, key: str, detector: str, path: str, reason: str) -> None:
+        if key not in self._plan_items:
+            return
+        item = self._row_for(key, path)
+        column = DETECTOR_COLUMNS.get(detector, 1)
+        if item.data(column, INDEX_ROLE) is not None and detector in DETECTOR_COLUMNS:
+            self._plan_counts[key][detector] -= 1
+        item.setText(column, "failed")
+        item.setData(column, INDEX_ROLE, None)
+        item.setForeground(column, QtGui.QBrush(QtGui.QColor(FAILED_COLOR)))
+        item.setToolTip(column, f"{path}\n{reason}")
 
-    def _row_curve_index(self, row: int, detector: str) -> int | None:
-        item = self.curve_table.item(row, DETECTOR_COLUMNS[detector])
-        value = None if item is None else item.data(INDEX_ROLE)
+    def _item_curve_index(self, item: QtWidgets.QTreeWidgetItem, detector: str) -> int | None:
+        value = item.data(DETECTOR_COLUMNS[detector], INDEX_ROLE)
         return None if value is None else int(value)
+
+    def _item_key(self, item: QtWidgets.QTreeWidgetItem) -> tuple[str, str]:
+        return str(item.parent().data(0, PLAN_ROLE)), pair_key(item.text(0))
+
+    def _rebuild_tree(self) -> None:
+        """List the store again (after plans were removed: store indices changed)."""
+        self.curve_tree.clear()
+        self._plan_items.clear()
+        self._file_items.clear()
+        self._plan_counts.clear()
+        meta, self._plan_meta = self._plan_meta, {}
+        for index, record in enumerate(self.store.records):
+            label, sort_key = meta.get(record.plan_key, (plan_label(record.experiment_title, record.scan_id), ""))
+            self._plan_item(record.plan_key, label, sort_key, expand=record.plan_key == self._latest_plan)
+            self._set_curve_cell(record, index)
+        for (key, _pair, detector), (path, reason) in self._failed.items():
+            self._set_failed_cell(key, detector, path, reason)
+        for key in self._plan_items:
+            self._update_plan_item(key)
+
+    # ---- live curves --------------------------------------------------------
 
     @Slot(object)
     def add_curve(self, payload: object) -> None:
-        record = self.store.add_payload(dict(payload))
-        row = self._set_curve_cell(record, len(self.store.records) - 1)
-        self._failed.pop((pair_key(record.source_path), record.detector), None)
+        payload = dict(payload)
+        record = self.store.add_payload(payload)
+        index = len(self.store.records) - 1
+        self._run_id = str(payload.get("run_id", self._run_id) or self._run_id)
+        new_plan = record.plan_key not in self._plan_items
+        live_changed = self._live_plan.get(record.detector) != record.plan_key
+        if live_changed:
+            self._live_plan[record.detector] = record.plan_key
+            # The detector's earlier plan is over: keep only its file row references.
+            self.store.release_detector(record.detector, keep_plan=record.plan_key)
+        self._latest_plan = record.plan_key
+        self._plan_item(
+            record.plan_key,
+            plan_label(record.experiment_title, record.scan_id),
+            datetime.now(timezone.utc).isoformat(),
+            expand=True,
+        )
+        if new_plan or live_changed:
+            self.collapse_older_plans()
+        if record.frames_1d_path:
+            self._live_files.add(record.frames_1d_path)
+            self._listed_files.add(record.frames_1d_path)
+            if record.frames_1d_path not in self._plan_files[record.plan_key]:
+                self._plan_files[record.plan_key].add(record.frames_1d_path)
+                self.history.add([record.frames_1d_path])
+        item = self._set_curve_cell(record, index)
+        self._failed.pop((record.plan_key, pair_key(record.source_path), record.detector), None)
+        self._update_plan_item(record.plan_key)
         if not self.following:
             return  # paused: the user's plot, selection and scroll position stay
-        self.curve_table.scrollToItem(self.curve_table.item(row, 0))
+        self.curve_tree.scrollToItem(item)
         # Live view: plot a SAXS/WAXS pair only once both files of the same
         # exposure are reduced; until then the previous pair stays on screen.
         # With a single detector each curve is plotted as soon as it arrives.
-        if any(self._row_curve_index(row, detector) is None for detector in self._detectors):
+        if any(self._item_curve_index(item, detector) is None for detector in self._detectors):
             self.selection_status.setText(
-                f"{len(self.store.records)} reduced curve(s). Waiting for the other detector's "
+                f"{item.parent().childCount()} exposure(s) in this plan. Waiting for the other detector's "
                 f"{PureWindowsPath(record.source_path).name}."
             )
             return
-        self._pending_row = row
+        self._pending_key = self._item_key(item)
         self._schedule_display()
 
     @Slot(str, str, str)
@@ -327,8 +527,130 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         """Show a raw file the engine could not reduce as 'failed' in its detector column."""
         if detector not in self._detectors or not path:
             return
-        self._failed[(pair_key(path), detector)] = (path, reason)
-        self._set_failed_cell(detector, path, reason)
+        key = self._live_plan.get(detector)
+        if key is None:
+            experiment = PureWindowsPath(path).parent.parent.name
+            scan_id = self._live_scan.get(detector, "")
+            key = plan_key(experiment, scan_id, self._run_id)
+            self._plan_item(key, plan_label(experiment, scan_id), datetime.now(timezone.utc).isoformat(), expand=True)
+            self._latest_plan = key
+        self._failed[(key, pair_key(path), detector)] = (path, reason)
+        self._set_failed_cell(key, detector, path, reason)
+        self._update_plan_item(key)
+
+    # ---- saved plans (history) ----------------------------------------------
+
+    def load_history(self, paths: list[str] | None = None, *, folder: str | None = None, background: bool = True) -> None:
+        """List saved plans: *paths*, every plan file under *folder*, or (default) the history list."""
+        if paths is None and folder is None:
+            paths = self.history.paths
+        paths = [path for path in (paths or []) if path not in self._listed_files]
+        if not paths and folder is None:
+            return
+        loader = _PlanFileLoader(paths, folder)
+        if not background:
+            loader.signals.loaded.connect(self._add_plan_files)
+            loader.run()
+            return
+        loader.setAutoDelete(False)
+        self._loaders.append(loader)
+        loader.signals.loaded.connect(self._add_plan_files)
+        loader.signals.loaded.connect(lambda *_args, job=loader: self._loaders.remove(job) if job in self._loaders else None)
+        self.selection_status.setText("Listing saved plans…")
+        QtCore.QThreadPool.globalInstance().start(loader)
+
+    def wait_for_history(self, timeout_ms: int = 10000) -> bool:
+        """Block until background listing is done (tests and scripts)."""
+        done = QtCore.QThreadPool.globalInstance().waitForDone(timeout_ms)
+        QtWidgets.QApplication.processEvents()
+        return done
+
+    @Slot(object, object)
+    def _add_plan_files(self, plans: list[PlanFile], missing: list[str]) -> None:
+        added = 0
+        self.curve_tree.setUpdatesEnabled(False)
+        try:
+            for plan in plans:
+                # A file the live reducer is writing is listed from its curves already.
+                if plan.path in self._listed_files or plan.path in self._live_files:
+                    continue
+                self._listed_files.add(plan.path)
+                key = plan.key
+                self._plan_item(key, plan_label(plan.experiment, plan.scan_id), plan.started_at, expand=False)
+                self._plan_files[key].add(plan.path)
+                for index in self.store.add_plan_file(plan):
+                    self._set_curve_cell(self.store.records[index], index)
+                self._update_plan_item(key)
+                added += 1
+        finally:
+            self.curve_tree.setUpdatesEnabled(True)
+        self.history.add([plan.path for plan in plans])
+        message = f"Listed {added} saved plan file(s)." if added else "No new saved plans."
+        if missing:
+            message += f" {len(missing)} file(s) not found or not readable (still in the history list)."
+        self.selection_status.setText(message)
+        self.history_loaded.emit(added)
+
+    def choose_history_folder(self) -> None:
+        folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Folder with saved online plans (subfolders searched)")
+        if folder:
+            self.load_history(folder=folder)
+
+    def choose_history_files(self) -> None:
+        files, _ = QtWidgets.QFileDialog.getOpenFileNames(
+            self, "Saved online plans", "", "Online 1-D plans (*_frames_1d.h5);;HDF5 files (*.h5)"
+        )
+        if files:
+            self.load_history(list(files))
+
+    def _selected_plan_keys(self) -> set[str]:
+        keys = set()
+        for item in self.curve_tree.selectedItems():
+            plan = item if item.parent() is None else item.parent()
+            keys.add(str(plan.data(0, PLAN_ROLE)))
+        return keys
+
+    def remove_selected_plans(self) -> None:
+        self.remove_plans(self._selected_plan_keys())
+
+    def remove_plans(self, keys: set[str]) -> None:
+        """Take plans off the list and the history list; their files stay on disk."""
+        keys = {key for key in keys if key in self._plan_items}
+        if not keys:
+            return
+        files = set().union(*(self._plan_files.get(key, set()) for key in keys))
+        self.history.remove(files)
+        self._listed_files -= files
+        self.store.remove_plans(keys)
+        self._failed = {name: value for name, value in self._failed.items() if name[0] not in keys}
+        for key in keys:
+            self._plan_files.pop(key, None)
+            self._plan_meta.pop(key, None)
+            self._plan_counts.pop(key, None)
+        self._live_plan = {detector: key for detector, key in self._live_plan.items() if key not in keys}
+        if self._latest_plan in keys:
+            self._latest_plan = None
+        self._pending_key = None
+        self._rebuild_tree()
+        self.selection_status.setText(f"Removed {len(keys)} plan(s) from the list; their files are kept.")
+
+    def clear_history(self, *, confirm: bool = True) -> None:
+        """Remove every plan except the live ones from the list (files are kept)."""
+        live = set(self._live_plan.values())
+        keys = set(self._plan_items) - live
+        if confirm:
+            answer = QtWidgets.QMessageBox.question(
+                self,
+                "Clear history list",
+                f"Remove {len(keys)} earlier plan(s) from the list?\nThe saved *_frames_1d.h5 files are not deleted.",
+            )
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+        self.remove_plans(keys)
+        self.history.clear()
+        self.history.add(sorted(set().union(*(self._plan_files.get(key, set()) for key in live))) if live else [])
+
+    # ---- display ------------------------------------------------------------
 
     @Slot(str, object, object)
     def update_detector_image(self, detector: str, image: object, metadata: object) -> None:
@@ -343,15 +665,19 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
     def flush_display(self) -> None:
         """Draw the newest pending pair and, if their tab is showing, the newest detector images."""
         self._display_timer.stop()
-        if self._pending_row is not None and self.following:
-            row, self._pending_row = self._pending_row, None
-            self._live_selecting = True
-            try:
-                self.curve_table.clearSelection()
-                self.curve_table.selectRow(row)
-            finally:
-                self._live_selecting = False
-            self.plot_selected(switch_tab=False)
+        if self._pending_key is not None and self.following:
+            key, self._pending_key = self._pending_key, None
+            item = self._file_items.get(key)
+            if item is not None:
+                self._live_selecting = True
+                try:
+                    self.curve_tree.clearSelection()
+                    item.setSelected(True)
+                    self.curve_tree.setCurrentItem(item, 0, QtCore.QItemSelectionModel.SelectionFlag.NoUpdate)
+                finally:
+                    self._live_selecting = False
+                self.curve_tree.scrollToItem(item)
+                self.plot_selected(switch_tab=False)
         if self._pending_images and self.tabs.currentIndex() == 1:
             pending, self._pending_images = self._pending_images, {}
             for detector, (image, title) in pending.items():
@@ -375,26 +701,80 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             axis.set_title(title)
             canvas.draw_idle()
 
+    # ---- selection ----------------------------------------------------------
+
+    def file_rows(self) -> list[QtWidgets.QTreeWidgetItem]:
+        """Every exposure row, in display order (plans oldest first)."""
+        rows = []
+        for number in range(self.curve_tree.topLevelItemCount()):
+            plan = self.curve_tree.topLevelItem(number)
+            rows.extend(plan.child(child) for child in range(plan.childCount()))
+        return rows
+
+    def _selected_items(self) -> list[QtWidgets.QTreeWidgetItem]:
+        """Selected exposure rows; a selected plan stands for all of its rows."""
+        selected = self.curve_tree.selectedItems()
+        if not selected:
+            return []
+        chosen = {id(item) for item in selected}
+        rows = []
+        for number in range(self.curve_tree.topLevelItemCount()):
+            plan = self.curve_tree.topLevelItem(number)
+            whole = id(plan) in chosen
+            for child in range(plan.childCount()):
+                item = plan.child(child)
+                if whole or id(item) in chosen:
+                    rows.append(item)
+        return rows
+
     def selected_rows(self) -> list[int]:
-        return sorted({index.row() for index in self.curve_table.selectionModel().selectedIndexes()})
+        """Positions in :meth:`file_rows` of the selected exposures."""
+        chosen = {id(item) for item in self._selected_items()}
+        return [number for number, item in enumerate(self.file_rows()) if id(item) in chosen]
+
+    def select_rows(self, rows: list[int]) -> None:
+        """Select exposures by their position in :meth:`file_rows` (what clicks do)."""
+        items = self.file_rows()
+        self.curve_tree.clearSelection()
+        for row in rows:
+            items[row].setSelected(True)
 
     def selected_indices(self, detectors: tuple[str, ...] | None = None) -> list[int]:
         """Store indices of the reduced curves of *detectors* (default: this mode's) in the selected rows."""
         detectors = self._detectors if detectors is None else detectors
-        indices = [self._row_curve_index(row, detector) for row in self.selected_rows() for detector in detectors]
+        indices = [self._item_curve_index(item, detector) for item in self._selected_items() for detector in detectors]
         return sorted(index for index in indices if index is not None)
+
+    def _plot_subset(self, indices: list[int]) -> list[int]:
+        """At most PLOT_LIMIT curves, shared between detectors and evenly spaced within each."""
+        by_detector: dict[str, list[int]] = {}
+        for index in indices:
+            by_detector.setdefault(self.store.records[index].detector, []).append(index)
+        share = max(1, PLOT_LIMIT // max(1, len(by_detector)))
+        chosen = []
+        for detector in sorted(by_detector, key=lambda name: DETECTOR_ORDER.get(name, 99)):
+            group = by_detector[detector]
+            if len(group) > share:
+                group = [group[int(round(i))] for i in np.linspace(0, len(group) - 1, share)]
+            chosen.extend(group)
+        return chosen
 
     def plot_selected(self, *, switch_tab: bool = True, user: bool = False) -> None:
         indices = self.selected_indices()
         if not indices:
-            self.selection_status.setText("Select one or more completed curves.")
+            self.selection_status.setText("Select one or more completed curves or a plan.")
+            return
+        # SAXS first, then WAXS, so a detector keeps the same colour from one
+        # live update to the next regardless of which frame arrived last.
+        ordered = self._plot_subset(indices)
+        try:
+            self.store.ensure_loaded(ordered)
+        except ValueError as exc:
+            self.selection_status.setText(str(exc))
             return
         if user:
             self.set_following(False)  # keep this plot while the scan goes on
         self.curve_axis.clear()
-        # SAXS first, then WAXS, so a detector keeps the same colour from one
-        # live update to the next regardless of which frame arrived last.
-        ordered = sorted(indices[:100], key=lambda i: (DETECTOR_ORDER.get(self.store.records[i].detector, 99), i))
         for number, index in enumerate(ordered):
             record = self.store.records[index]
             self.curve_axis.plot(
@@ -405,15 +785,15 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
                 label=record.label,
             )
         self._style_iq_axis()
-        if len(indices) <= 15:
+        if len(ordered) <= 15:
             self.curve_axis.legend(fontsize=7, loc="best")
         self.curve_figure.tight_layout()
         self.curve_canvas.draw_idle()
         if switch_tab:
             self.tabs.setCurrentIndex(0)
-        suffix = " (first 100 shown)" if len(indices) > 100 else ""
+        suffix = f" ({len(ordered)} of {len(indices)} shown, evenly spaced)" if len(ordered) < len(indices) else ""
         paused = "" if self.following else " Live view paused; Follow Latest resumes it."
-        self.selection_status.setText(f"Plotted {min(len(indices), 100)} selected curve(s){suffix}.{paused}")
+        self.selection_status.setText(f"Plotted {len(ordered)} selected curve(s){suffix}.{paused}")
 
     def run_qc(self, detector: str) -> None:
         try:
@@ -423,7 +803,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             self.selection_status.setText(str(exc))
             return
         self.tabs.setCurrentIndex(2)
-        self.selection_status.setText(f"QC calculated from {series.frame_index.size} selected in-memory curves.")
+        self.selection_status.setText(f"QC calculated from {series.frame_index.size} selected curves.")
 
     def _style_iq_axis(self) -> None:
         self.curve_axis.set_xscale("log")

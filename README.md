@@ -214,6 +214,10 @@ A live reduction window that receives detector frames over ZMQ as the beamline a
 
 Two detector modes, chosen under **File > Acquisition Setup**: **SAXS + WAXS** listens to both detectors and plots each exposure's SAXS/WAXS pair once both are reduced; **Single detector** listens to one detector (SAXS Pil300K or WAXS Eig1M), needs only that detector's endpoint, PONI, mask and monitor, and plots each curve as soon as it is reduced. Each mode keeps its own settings.
 
+**Curve history (6.12.0).** The curve browser keeps every plan. Each Bluesky plan gets its own node (`<experiment> · S<scan>`, with the number of reduced SAXS and WAXS files), with one row per exposure under it. A new plan adds a node and collapses the older ones; nothing is cleared, and switching detector mode only changes the columns. Select files, or a whole plan node, then **Plot Selected** (more than 100 curves are thinned to an evenly spaced 100) or **QC SAXS / QC WAXS**. The live plan's curves are held in memory. Curves of finished plans are read back from their `*_frames_1d.h5` rows when plotted, so a long beamtime does not fill RAM. Plots are monitor-normalized, as in the live view.
+
+The list of saved plan files is kept in `%APPDATA%\FrameByFrame\online_reducer_history.json`; the files themselves stay in `Extracted/<experiment>/<detector>/`. When the window opens, earlier plans are listed in the background. **History ▾** has **Add Saved Plans from Folder…** (searches subfolders for `*_frames_1d.h5`, e.g. a whole beamtime's `Extracted` folder), **Add Plan Files…**, **Collapse Older Plans**, **Remove Selected Plans from List** and **Clear History List…**. Removing only edits the list; no file is deleted. A file that cannot be found (e.g. a drive that is not mounted) stays in the list and is reported. Only 1-D curves are kept; detector images are shown live only.
+
 ---
 
 ## Downstream Integration

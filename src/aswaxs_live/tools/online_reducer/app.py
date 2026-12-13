@@ -13,6 +13,7 @@ from aswaxs_live.paths import legacy_settings_file, settings_file
 
 from .config import DETECTOR_LABELS, MODE_SAXS_WAXS, MODE_SINGLE, OnlineConfig
 from .engine import OnlineReductionEngine, ensure_v6_importable
+from .session import HISTORY_NAME
 from .workspace import OnlineAnalysisWorkspace
 from .zmq_receiver import ZmqReceiver, translate_server_path
 
@@ -73,6 +74,8 @@ class MainWindow(QtWidgets.QMainWindow):
         self._load_config_into_ui()
         self._show_detectors(self.config.detector_keys())
         self._set_running(False)
+        # Earlier plans are listed in the background; their curves are read only when plotted.
+        QtCore.QTimer.singleShot(0, self.analysis_workspace.load_history)
         apply_tool_theme(self)
         self.start_button.setObjectName("PrimaryActionButton")
         fit_window_to_available_screen(self, (1480, 900), minimum=(980, 640))
@@ -265,7 +268,8 @@ class MainWindow(QtWidgets.QMainWindow):
         action_row.addStretch(1)
         right_layout.addLayout(action_row)
 
-        self.analysis_workspace = OnlineAnalysisWorkspace(self)
+        # The list of saved plan files is per user, next to the settings file.
+        self.analysis_workspace = OnlineAnalysisWorkspace(self, history_path=settings_file(HISTORY_NAME))
         self.analysis_workspace.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Expanding)
         right_layout.addWidget(self.analysis_workspace, 1)
 
@@ -461,9 +465,9 @@ class MainWindow(QtWidgets.QMainWindow):
         return ("Pil300K", "Eig1M")
 
     def _preview_detectors(self) -> None:
-        """While stopped and empty, show the chosen mode's columns at once (a run switches them at Start)."""
+        """While stopped, show the chosen mode's columns at once (a run switches them at Start)."""
         workspace = getattr(self, "analysis_workspace", None)
-        if workspace is None or self._running or workspace.store.records:
+        if workspace is None or self._running:
             return
         self._show_detectors(self._ui_detector_keys())
 

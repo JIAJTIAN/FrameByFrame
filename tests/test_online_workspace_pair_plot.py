@@ -19,12 +19,13 @@ def _app() -> QtWidgets.QApplication:
     return _APP
 
 
-def _payload(detector: str, number: int) -> dict:
+def _payload(detector: str, number: int, scan_id: str = "") -> dict:
     """Beamline naming: both detectors write the same file name in their own folder."""
     q = np.geomspace(*Q_RANGE[detector], 40)
     return {
         "detector": detector,
         "experiment_title": "P5W30",
+        "scan_id": scan_id,
         "sequence_index": 1,
         "energy_index": 1,
         "group_index": 1,
@@ -77,21 +78,32 @@ def test_out_of_order_arrival_still_pairs_by_file_number() -> None:
     assert _plotted(workspace) == _pair(2)
 
 
-def test_plan_start_clears_only_that_detectors_curves() -> None:
+def test_plan_start_keeps_earlier_plans_under_their_own_node() -> None:
     _app()
     workspace = OnlineAnalysisWorkspace()
-    workspace.add_curve(_payload("Pil300K", 1))
-    workspace.add_curve(_payload("Eig1M", 1))
+    workspace.add_curve(_payload("Pil300K", 1, "140"))
+    workspace.add_curve(_payload("Eig1M", 1, "140"))
 
     # New plan: SAXS start arrives, SAXS reduces its first file, then the WAXS start arrives.
-    workspace.clear_detector("Pil300K")
-    workspace.add_curve(_payload("Pil300K", 1))
-    workspace.clear_detector("Eig1M")
+    workspace.clear_detector("Pil300K", "141")
+    workspace.add_curve(_payload("Pil300K", 1, "141"))
+    workspace.clear_detector("Eig1M", "141")
 
-    assert [r.detector for r in workspace.store.records] == ["Pil300K"]
-    assert workspace.curve_table.rowCount() == 1
-    workspace.add_curve(_payload("Eig1M", 1))
+    assert len(workspace.store.records) == 3  # plan 140 is kept
+    assert [workspace.curve_tree.topLevelItem(i).text(0) for i in range(2)] == ["P5W30 \u00b7 S140", "P5W30 \u00b7 S141"]
+    assert workspace.curve_tree.topLevelItem(0).text(1) == "1" and workspace.curve_tree.topLevelItem(0).text(2) == "1"
+    assert not workspace.curve_tree.topLevelItem(0).isExpanded()  # older plan collapsed
+    assert len(workspace.file_rows()) == 2  # exposure 0001 of each plan
+    workspace.add_curve(_payload("Eig1M", 1, "141"))
     assert _plotted(workspace) == _pair(1)
+    assert workspace.selected_rows() == [1]  # the new plan's row, not plan 140's
+
+    # Selecting the old plan node plots all of its curves.
+    workspace.curve_tree.clearSelection()
+    workspace.curve_tree.topLevelItem(0).setSelected(True)
+    workspace.plot_button.click()
+    assert [line.get_label() for line in workspace.curve_axis.get_lines()] == _pair(1)
+    assert len(workspace.selected_indices()) == 2
 
 
 def test_pair_key_ignores_folder_and_detector_token() -> None:
@@ -118,7 +130,7 @@ def test_burst_of_frames_draws_only_the_newest_pair_once() -> None:
     assert workspace._display_timer.isActive()
     assert _plotted(workspace) == _pair(20)
     assert draws == [1]
-    assert workspace.curve_table.rowCount() == 20  # one row per exposure
+    assert len(workspace.file_rows()) == 20  # one row per exposure
 
 
 def test_detector_image_updates_in_place_when_its_tab_is_shown() -> None:
@@ -137,7 +149,7 @@ def test_detector_image_updates_in_place_when_its_tab_is_shown() -> None:
 
 
 def _cell(workspace: OnlineAnalysisWorkspace, row: int, column: int) -> str:
-    return workspace.curve_table.item(row, column).text()
+    return workspace.file_rows()[row].text(column)
 
 
 def test_table_has_one_row_per_exposure_with_waiting_and_failed_cells() -> None:
@@ -148,10 +160,10 @@ def test_table_has_one_row_per_exposure_with_waiting_and_failed_cells() -> None:
     workspace.add_curve(_payload("Pil300K", 2))
     workspace.mark_failed("Eig1M", "/data/ASWAXS/User/P5W30/Eig1M/P5W30_S_0140_0002.h5", "source file is not ready")
 
-    assert workspace.curve_table.rowCount() == 2
+    assert len(workspace.file_rows()) == 2
     assert [_cell(workspace, 0, c) for c in range(3)] == ["P5W30_S_0140_0001.h5", "✓", "✓"]
     assert [_cell(workspace, 1, c) for c in range(3)] == ["P5W30_S_0140_0002.h5", "✓", "failed"]
-    assert "not ready" in workspace.curve_table.item(1, 2).toolTip()
+    assert "not ready" in workspace.file_rows()[1].toolTip(2)
 
     workspace.add_curve(_payload("Pil300K", 3))
     assert _cell(workspace, 2, 2) == "waiting"
@@ -164,12 +176,7 @@ def test_qc_buttons_use_only_their_detector_from_selected_rows() -> None:
         workspace.add_curve(_payload("Pil300K", number))
         workspace.add_curve(_payload("Eig1M", number))
     workspace.flush_display()
-    workspace.curve_table.clearSelection()
-    for row in (0, 2):
-        workspace.curve_table.selectionModel().select(
-            workspace.curve_table.model().index(row, 0),
-            QtCore.QItemSelectionModel.SelectionFlag.Select | QtCore.QItemSelectionModel.SelectionFlag.Rows,
-        )
+    workspace.select_rows([0, 2])
 
     saxs = [workspace.store.records[i] for i in workspace.selected_indices(("Pil300K",))]
     assert [(r.detector, r.source_path[-8:]) for r in saxs] == [("Pil300K", "_0001.h5"), ("Pil300K", "_0003.h5")]
@@ -182,12 +189,13 @@ def test_qc_buttons_use_only_their_detector_from_selected_rows() -> None:
 
 
 def _select(workspace: OnlineAnalysisWorkspace, rows) -> None:
-    """What a click / Ctrl-click in the table does."""
-    workspace.curve_table.clearSelection()
+    """What a click / Ctrl-click in the browser does."""
+    workspace.curve_tree.clearSelection()
+    rows_ = workspace.file_rows()
     for row in rows:
-        workspace.curve_table.selectionModel().select(
-            workspace.curve_table.model().index(row, 0),
-            QtCore.QItemSelectionModel.SelectionFlag.Select | QtCore.QItemSelectionModel.SelectionFlag.Rows,
+        index = workspace.curve_tree.indexFromItem(rows_[row], 0)
+        workspace.curve_tree.selectionModel().select(
+            index, QtCore.QItemSelectionModel.SelectionFlag.Select | QtCore.QItemSelectionModel.SelectionFlag.Rows
         )
 
 
@@ -211,7 +219,7 @@ def test_plotting_a_selection_keeps_it_while_new_frames_arrive() -> None:
         workspace.add_curve(_payload("Eig1M", number))
     assert _plotted(workspace) == mine  # the scan goes on, the plot stays
     assert workspace.selected_rows() == [0, 2]
-    assert workspace.curve_table.rowCount() == 5  # new rows are still listed
+    assert len(workspace.file_rows()) == 5  # new rows are still listed
 
     workspace.follow_button.click()  # back to the live view
     assert workspace.following
@@ -228,7 +236,7 @@ def test_double_click_plot_pauses_and_a_new_plan_resumes_following() -> None:
         workspace.add_curve(_payload("Pil300K", number))
         workspace.add_curve(_payload("Eig1M", number))
     workspace.flush_display()
-    workspace.curve_table.doubleClicked.emit(workspace.curve_table.model().index(0, 0))
+    workspace.curve_tree.doubleClicked.emit(workspace.curve_tree.indexFromItem(workspace.file_rows()[0], 0))
     assert not workspace.following
     assert "paused" in workspace.selection_status.text()
 
