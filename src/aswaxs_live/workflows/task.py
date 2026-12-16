@@ -14,6 +14,21 @@ def safe_name(value: str) -> str:
     return cleaned.strip("._") or "analysis"
 
 
+ANALYSIS_SUFFIX = "_analysis.h5"
+
+
+def task_output_dir(sample_root: Path, task_name: str) -> Path:
+    """Default output folder: Extracted/<raw folder>, or Extracted/<raw folder>/<task> for a task named otherwise.
+
+    Tasks in one folder share files that are not named after the task (the XAnos format
+    folders, <detector>/groups, group_summary.csv), so a copied or renamed task gets its own.
+    """
+    sample_root = Path(sample_root)
+    base = sample_root.parent / "Extracted" / sample_root.name
+    name = safe_name(task_name) if str(task_name or "").strip() else safe_name(sample_root.name)
+    return base if name == safe_name(sample_root.name) else base / name
+
+
 def _format_duration(seconds: float) -> str:
     total_seconds = max(0, int(round(seconds)))
     hours, remainder = divmod(total_seconds, 3600)
@@ -175,6 +190,17 @@ class TaskSpec:
     def source_label(self) -> str:
         return "selected HDF5 files" if self.has_selected_files() else "detector folders"
 
+    def sample_root(self) -> Path | None:
+        """The raw sample folder (the one holding Pil300K/ and Eig1M/), if known."""
+        if str(self.raw_folder or "").strip():
+            return Path(self.raw_folder).expanduser()
+        for detector in ("Pil300K", "Eig1M"):
+            values = self.pil300k_files if detector == "Pil300K" else self.eig1m_files
+            if values:
+                parent = Path(values[0]).expanduser().parent
+                return parent.parent if parent.name in {"Pil300K", "Eig1M"} else parent
+        return None
+
     def detector_output_dir(self, detector: str) -> Path:
         return self.output_path / detector
 
@@ -182,7 +208,7 @@ class TaskSpec:
         return self.detector_output_dir(detector) / f"{safe_name(self.task_name)}_{detector}_analysis.h5"
 
     def combined_h5_path(self) -> Path:
-        return self.output_path / f"{safe_name(self.task_name)}_analysis.h5"
+        return self.output_path / f"{safe_name(self.task_name)}{ANALYSIS_SUFFIX}"
 
     def active_detectors(self) -> tuple[str, ...]:
         mode = str(self.detector_mode or "both")

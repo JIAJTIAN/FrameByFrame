@@ -17,7 +17,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable, Mapping, Sequence
 
-from aswaxs_live.workflows.task import AsaxsPair, TaskSpec, safe_name
+from aswaxs_live.workflows.task import ANALYSIS_SUFFIX, AsaxsPair, TaskSpec, safe_name, task_output_dir
 from aswaxs_live.paths import PROJECT_DIR
 from aswaxs_live.reduction.stage_markers import (
     ASAXS_OUTPUTS_GROUP,
@@ -289,6 +289,47 @@ def _file_count_problem(detector: str, count: int, task: TaskSpec, *, selected: 
         if inferred_frames != task.num_frames:
             base += f"; set Frames to {inferred_frames}"
     return base
+
+
+def output_folder_users(task: TaskSpec, others: Sequence[TaskSpec]) -> list[str]:
+    """Other task names writing to *task*'s output folder: queued tasks, and earlier runs found on disk.
+
+    Files not named after the task (XAnos format/<pair>, <detector>/groups, group_summary.csv)
+    would be overwritten by whichever task runs last.
+    """
+    own = safe_name(task.task_name)
+    folder = task.output_path
+    users: dict[str, str] = {}
+    for other in others:
+        if other is task or not str(other.output_dir or "").strip():
+            continue
+        if other.output_path == folder and safe_name(other.task_name) != own:
+            users.setdefault(safe_name(other.task_name), other.task_name)
+    try:
+        found = [path.name[: -len(ANALYSIS_SUFFIX)] for path in folder.glob(f"*{ANALYSIS_SUFFIX}")] if folder.is_dir() else []
+    except OSError:
+        found = []
+    for name in found:
+        if name and name != own:
+            users.setdefault(name, name)
+    return sorted(users.values())
+
+
+def separate_output_dir(task: TaskSpec, previous_name: str | None = None) -> Path:
+    """An output folder of *task*'s own, for when its current one is used by another task."""
+    own = safe_name(task.task_name)
+    folder = Path(task.output_dir).expanduser()
+    resolved = task.output_path
+    root = task.sample_root()
+    if root is not None:
+        base = task_output_dir(root, root.name)
+        base_resolved = base.resolve()
+        if resolved == base_resolved or base_resolved in resolved.parents:  # default layout: Extracted/<raw>[/<task>]
+            candidate = task_output_dir(root, task.task_name)
+            return candidate if candidate.resolve() != resolved else folder / own
+    if previous_name and folder.name == safe_name(previous_name):
+        return folder.parent / own  # the old task's own folder: a sibling for the new name
+    return folder / own
 
 
 def _pair_name_problems(task: TaskSpec) -> list[str]:

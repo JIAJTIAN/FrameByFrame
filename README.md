@@ -88,6 +88,11 @@ The step opens with the file count the sequence needs. Browse to or paste an exp
 
 **Output folder** is derived automatically from the raw data location. Override it only when saving results elsewhere.
 
+**One folder per task (6.18.0).** Tasks in one folder share files that are not named after the task: the `XAnos format/<pair>` folders, `<detector>/groups/*.dat` and `group_summary.csv`. Whichever task ran last overwrote them (only the `*_analysis.h5` files carry the task name). So:
+- The default folder is `Extracted/<raw folder>` for a task named after its raw folder, as before, and `Extracted/<raw folder>/<task name>` for any other name. Renaming a task in the Task Builder moves the default folder along; a folder you chose yourself stays.
+- **Duplicate** and **Paste** give the new task its own folder when its folder is used by another task.
+- **Add to Queue / Update Task** asks when another queued task, or an earlier run found in the folder (`<name>_analysis.h5`), uses the same folder: **Use Own Folder** (default), **Keep Shared Folder** or **Cancel**.
+
 ---
 
 ### Step 4 — Calibration

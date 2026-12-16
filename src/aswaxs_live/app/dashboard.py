@@ -45,16 +45,19 @@ from aswaxs_live.paths import PROJECT_DIR, legacy_settings_file, settings_file
 from aswaxs_live.reduction.stage_markers import AnalysisFileError
 from aswaxs_live.reduction.xanos_export import _safe_output_name, _xanos_curve_filename
 from aswaxs_live.workflows.file_timing import TimingBreak, TimingSummary, file_written_times, find_timing_breaks, format_duration
+from aswaxs_live.workflows.task import task_output_dir
 from aswaxs_live.workflows.queue import (
     DEFAULT_QUEUE_PATH,
     AsaxsPair,
     TaskSpec,
     load_queue,
     calibration_position_warnings,
+    output_folder_users,
     preflight_task,
     record_task_run_timing,
     run_task,
     safe_name,
+    separate_output_dir,
     save_queue,
     scan_detector_files,
     sort_h5_files,
@@ -1081,6 +1084,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.editing_index: int | None = None
         self._loading_builder_settings = False
         self._output_dir_manually_overridden = False
+        self._output_task_name = ""  # task name the output folder was last derived from
         self._monitor_pv_scan_signature: tuple[str, str, str] | None = None
         self._scan_serial: int = 0
         self._folder_scan_counts: tuple[int, int] = (0, 0)
@@ -2688,6 +2692,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.saxs_name_edit.textChanged.connect(self.schedule_save_builder_settings)
         self.saxs_name_edit.textChanged.connect(self._sync_saxs_group_rows)
         self.task_name_edit.textChanged.connect(self._sync_saxs_group_rows)
+        self.task_name_edit.textChanged.connect(self._task_name_changed)
         self.group_spin.valueChanged.connect(self._sync_saxs_group_rows)
         self._sync_saxs_group_rows()
 
@@ -3156,8 +3161,21 @@ class DashboardWindow(QtWidgets.QMainWindow):
         if sample_root is None:
             return
         sample_root = sample_root.expanduser()
-        self.output_dir_edit.setText(str(sample_root.parent / "Extracted" / sample_root.name))
+        self.output_dir_edit.setText(str(task_output_dir(sample_root, self.task_name_edit.text())))
         self._output_dir_manually_overridden = False
+
+    def _task_name_changed(self, text: str) -> None:
+        """Renaming a task moves its output folder along while it is still the default for the old name."""
+        previous, self._output_task_name = self._output_task_name, text
+        if self._loading_builder_settings:
+            return
+        root = self._builder_sample_root()
+        if root is None:
+            return
+        root = root.expanduser()
+        current = self.output_dir_edit.text().strip()
+        if not current or Path(current) == task_output_dir(root, previous):
+            self.output_dir_edit.setText(str(task_output_dir(root, text)))
 
     def _builder_sample_root(self) -> Path | None:
         pil_files = self._files_from_edit(self.pil_files_edit)
@@ -3445,6 +3463,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QtWidgets.QMessageBox.warning(self, "Task is incomplete", str(exc))
             return
+        if not self._settle_output_folder(task, self.tasks):
+            return
         self.save_builder_settings()
         ok, message = preflight_task(task)
         task.status = "Ready" if ok else "Needs Attention"
@@ -3478,6 +3498,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
         except Exception as exc:  # noqa: BLE001
             QtWidgets.QMessageBox.warning(self, "Task is incomplete", str(exc))
             return
+        if not self._settle_output_folder(task, [other for number, other in enumerate(self.tasks) if number != index]):
+            return
         self.save_builder_settings()
         ok, message = preflight_task(task)
         task.status = "Ready" if ok else "Needs Attention"
@@ -3492,6 +3514,37 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self._show_validation_failed(task.task_name, message)
         else:
             self._warn_calibration_position(task)
+
+    def _settle_output_folder(self, task: TaskSpec, others: list[TaskSpec]) -> bool:
+        """Ask when another task writes to the same output folder; False = the user cancelled."""
+        users = output_folder_users(task, others)
+        if not users:
+            return True
+        own = separate_output_dir(task)
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        box.setWindowTitle("Output folder already used")
+        box.setText(
+            f"{task.output_dir}\nis also the output folder of: {', '.join(users)}.\n\n"
+            "Files not named after the task (the XAnos format folders, <detector>/groups and "
+            "group_summary.csv) would be overwritten by whichever task runs last."
+        )
+        box.setInformativeText(f"Write {task.task_name} to its own folder?\n{own}")
+        use_own = box.addButton("Use Own Folder", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        keep = box.addButton("Keep Shared Folder", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(use_own)
+        box.exec()
+        clicked = box.clickedButton()
+        if clicked is use_own:
+            task.output_dir = str(own)
+            self.output_dir_edit.setText(task.output_dir)
+            self.log(f"{task.task_name}: output folder shared with {', '.join(users)}; writing to {task.output_dir}")
+            return True
+        if clicked is keep:
+            self.log(f"Warning: {task.task_name} shares its output folder with {', '.join(users)}; shared files will be overwritten")
+            return True
+        return False
 
     def _warn_calibration_position(self, task) -> None:
         """Warn (without blocking) when a PONI was calibrated at another detector position than the data."""
@@ -4274,7 +4327,9 @@ class DashboardWindow(QtWidgets.QMainWindow):
         new_rows: list[int] = []
         existing_names = {task.task_name for task in self.tasks}
         for offset, task in enumerate(copied):
+            old_name = task.task_name
             task.task_name = self._unique_task_name(f"{task.task_name}_copy", existing_names)
+            self._give_own_output_dir(task, old_name)
             task.status = "Ready"
             task.message = "Duplicated from selected task"
             existing_names.add(task.task_name)
@@ -4323,7 +4378,9 @@ class DashboardWindow(QtWidgets.QMainWindow):
         existing_names = {task.task_name for task in self.tasks}
         pasted_rows: list[int] = []
         for offset, task in enumerate(tasks):
+            old_name = task.task_name
             task.task_name = self._unique_task_name(task.task_name, existing_names)
+            self._give_own_output_dir(task, old_name)
             task.status = "Ready"
             task.message = "Pasted from clipboard"
             existing_names.add(task.task_name)
@@ -4520,6 +4577,15 @@ class DashboardWindow(QtWidgets.QMainWindow):
 
     def _queue_is_running(self) -> bool:
         return self.runner is not None and self.runner.isRunning()
+
+    def _give_own_output_dir(self, task: TaskSpec, previous_name: str) -> None:
+        """A copied/pasted task that would share its output folder with another task gets its own."""
+        users = output_folder_users(task, self.tasks)
+        if not users:
+            return
+        old = task.output_dir
+        task.output_dir = str(separate_output_dir(task, previous_name))
+        self.log(f"{task.task_name}: output folder {old} is used by {', '.join(users)}; writing to {task.output_dir}")
 
     def _unique_task_name(self, base: str, existing_names: set[str]) -> str:
         clean_base = str(base).strip() or "Task"
