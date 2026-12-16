@@ -508,4 +508,7 @@ def test_path_preview_explains_the_folder_settings() -> None:
     assert "both" in path_preview_text("/home/chem_epics/chemmat-c51/data", "")
     assert "Linux path" in path_preview_text(r"Y:\ASWAXS", "Y:/")
     text = path_preview_text("/home/chem_epics/chemmat-c51/data", "Y:/")
-    assert "/home/chem_epics/chemmat-c51/data/ASWAXS/<user>" in text and "Y:" in text
+    assert "/home/chem_epics/chemmat-c51/data/<sample>/Eig1M" in text and "Y:" in text
+    # The example only appends below the folder entered; it never invents ASWAXS/<user> after it.
+    deep = path_preview_text("/home/chem_epics/chemmat-c51/data/ASWAXS/Jiajun", "Y:/ASWAXS/Jiajun")
+    assert "ASWAXS/Jiajun/ASWAXS" not in deep

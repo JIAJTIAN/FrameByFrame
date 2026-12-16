@@ -17,8 +17,12 @@ _SILENT_DOC_TYPES = frozenset({
 _HDF5_SPEC_KEYWORDS = ("HDF5", "HDF")
 
 
-def _resource_hdf5_path(doc: dict) -> Path | None:
-    """Return the HDF5 file path from a Bluesky resource document, or None."""
+def _resource_hdf5_text(doc: dict) -> str | None:
+    """The HDF5 file path of a Bluesky resource document as the server wrote it, or None.
+
+    Joined as text: on Windows Path("/home/...") / name gives "\\home\\...", which no
+    longer starts with the server data folder and so was never translated.
+    """
     spec = str(doc.get("spec", "")).upper()
     if not any(kw in spec for kw in _HDF5_SPEC_KEYWORDS):
         return None
@@ -28,8 +32,15 @@ def _resource_hdf5_path(doc: dict) -> Path | None:
         return None
     path_semantics = str(doc.get("path_semantics", "posix"))
     if path_semantics == "absolute" or not root:
-        return Path(resource_path)
-    return Path(root) / resource_path
+        return resource_path
+    separator = "\\" if path_semantics == "windows" else "/"
+    return root.rstrip("/\\") + separator + resource_path.lstrip("/\\")
+
+
+def _resource_hdf5_path(doc: dict) -> Path | None:
+    """Return the HDF5 file path from a Bluesky resource document, or None."""
+    text = _resource_hdf5_text(doc)
+    return None if text is None else Path(text)
 
 
 def _event_hdf5_path(doc: dict, bluesky_name: str) -> str | None:
@@ -164,12 +175,14 @@ class ZmqReceiver(QtCore.QObject):
         try:
             for detector, endpoint in self.endpoints.items():
                 sock = context.socket(zmq.SUB)
+                # Listed before connect(): a refused endpoint is still closed in finally,
+                # otherwise context.term() waits for it forever and the thread never stops.
+                sockets[sock] = detector
+                endpoint_for[sock] = endpoint
                 sock.setsockopt_string(zmq.SUBSCRIBE, "")
                 sock.setsockopt(zmq.LINGER, 0)
                 sock.connect(endpoint)
                 poller.register(sock, zmq.POLLIN)
-                sockets[sock] = detector
-                endpoint_for[sock] = endpoint
                 self.status.emit(f"{detector}: listening on {endpoint}")
             while self._running:
                 for sock, event in dict(poller.poll(100)).items():
@@ -218,9 +231,9 @@ class ZmqReceiver(QtCore.QObject):
                                 )
 
                         elif doc_type == "resource":
-                            hdf5_path = _resource_hdf5_path(doc_body)
-                            if hdf5_path is not None:
-                                hdf5_path = self._apply_path_prefix(str(hdf5_path))
+                            resource_text = _resource_hdf5_text(doc_body)
+                            if resource_text is not None:
+                                hdf5_path = self._apply_path_prefix(resource_text)
                                 # On a shared endpoint or a single detector's socket, take a
                                 # resource doc only when its file name names this detector;
                                 # beamline frames (X_S_0140_0001.h5) arrive through the events.

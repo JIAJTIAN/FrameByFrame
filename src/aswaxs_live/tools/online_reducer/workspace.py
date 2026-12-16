@@ -18,6 +18,7 @@ from .session import (
     OnlineCurveStore,
     PlanFile,
     curve_file_label,
+    file_key,
     find_plan_files,
     pair_key,
     plan_key,
@@ -48,10 +49,12 @@ class _LoaderSignals(QtCore.QObject):
 class _PlanFileLoader(QtCore.QRunnable):
     """Read saved plans' metadata (not their curves) off the GUI thread."""
 
-    def __init__(self, paths: list[str] | None = None, folder: str | None = None) -> None:
+    def __init__(self, paths: list[str] | None = None, folder: str | None = None, skip: set[str] | None = None) -> None:
         super().__init__()
         self.paths = list(paths or [])
         self.folder = folder
+        # Keys of files the live reducer is appending to: opening one here could make its next append fail.
+        self.skip = set(skip or ())
         self.signals = _LoaderSignals()
 
     def run(self) -> None:
@@ -64,6 +67,8 @@ class _PlanFileLoader(QtCore.QRunnable):
         plans: list[PlanFile] = []
         missing: list[str] = []
         for path in paths:
+            if file_key(path) in self.skip:
+                continue
             plan = read_plan_file(path)
             (plans.append(plan) if plan is not None else missing.append(path))
         self.signals.loaded.emit(plans, missing)
@@ -499,8 +504,8 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         if new_plan or live_changed:
             self.collapse_older_plans()
         if record.frames_1d_path:
-            self._live_files.add(record.frames_1d_path)
-            self._listed_files.add(record.frames_1d_path)
+            self._live_files.add(file_key(record.frames_1d_path))
+            self._listed_files.add(file_key(record.frames_1d_path))
             if record.frames_1d_path not in self._plan_files[record.plan_key]:
                 self._plan_files[record.plan_key].add(record.frames_1d_path)
                 self.history.add([record.frames_1d_path])
@@ -544,10 +549,10 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         """List saved plans: *paths*, every plan file under *folder*, or (default) the history list."""
         if paths is None and folder is None:
             paths = self.history.paths
-        paths = [path for path in (paths or []) if path not in self._listed_files]
+        paths = [path for path in (paths or []) if file_key(path) not in self._listed_files]
         if not paths and folder is None:
             return
-        loader = _PlanFileLoader(paths, folder)
+        loader = _PlanFileLoader(paths, folder, skip=self._live_files | self._listed_files)
         if not background:
             loader.signals.loaded.connect(self._add_plan_files)
             loader.run()
@@ -572,9 +577,9 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         try:
             for plan in plans:
                 # A file the live reducer is writing is listed from its curves already.
-                if plan.path in self._listed_files or plan.path in self._live_files:
+                if file_key(plan.path) in self._listed_files or file_key(plan.path) in self._live_files:
                     continue
-                self._listed_files.add(plan.path)
+                self._listed_files.add(file_key(plan.path))
                 key = plan.key
                 self._plan_item(key, plan_label(plan.experiment, plan.scan_id), plan.started_at, expand=False)
                 self._plan_files[key].add(plan.path)
@@ -620,7 +625,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             return
         files = set().union(*(self._plan_files.get(key, set()) for key in keys))
         self.history.remove(files)
-        self._listed_files -= files
+        self._listed_files -= {file_key(path) for path in files}
         self.store.remove_plans(keys)
         self._failed = {name: value for name, value in self._failed.items() if name[0] not in keys}
         for key in keys:

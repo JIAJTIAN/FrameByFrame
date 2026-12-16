@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import json
+import os
 from pathlib import Path, PureWindowsPath
 import re
 
@@ -319,6 +320,15 @@ def read_plan_file(path: str | Path) -> PlanFile | None:
     return PlanFile(str(path), detector, experiment, scan_id, started_at, sources, energies, monitors)
 
 
+def file_key(path: str | Path) -> str:
+    """One spelling per file: Y:/a/b.h5, Y:\\a\\b.h5 and y:\\A\\B.h5 give the same key on Windows.
+
+    Not resolve(): on a mapped drive that returns the \\\\server\\share form, which the
+    file dialog and folder scans never give.
+    """
+    return os.path.normcase(os.path.abspath(os.path.expanduser(str(path))))
+
+
 def find_plan_files(folder: str | Path) -> list[str]:
     """Every ``*_frames_1d.h5`` under *folder* (subfolders included), oldest first."""
     found = [path for path in Path(folder).rglob(f"*{FRAME_CURVES_SUFFIX}") if path.is_file()]
@@ -337,17 +347,27 @@ class HistoryIndex:
                 data = json.loads(self.path.read_text(encoding="utf-8"))
                 self._paths = [str(item) for item in data.get("frames_1d_files", []) if isinstance(item, str)]
             except (OSError, ValueError, AttributeError):
+                # Keep the unreadable list for the user instead of overwriting it on the next add().
                 self._paths = []
+                try:
+                    self.path.replace(self.path.with_name(self.path.name + ".unreadable"))
+                except OSError:
+                    pass
 
     @property
     def paths(self) -> list[str]:
         return list(self._paths)
 
     def __contains__(self, path: str) -> bool:
-        return path in self._paths
+        return file_key(path) in {file_key(item) for item in self._paths}
 
     def add(self, paths: list[str] | tuple[str, ...]) -> bool:
-        new = [str(path) for path in paths if str(path) and str(path) not in self._paths]
+        known = {file_key(item) for item in self._paths}
+        new = []
+        for path in (str(path) for path in paths if str(path)):
+            if file_key(path) not in known:
+                known.add(file_key(path))
+                new.append(path)
         if not new:
             return False
         self._paths.extend(new)
@@ -357,7 +377,8 @@ class HistoryIndex:
 
     def remove(self, paths: set[str]) -> None:
         before = len(self._paths)
-        self._paths = [path for path in self._paths if path not in paths]
+        keys = {file_key(path) for path in paths}
+        self._paths = [path for path in self._paths if file_key(path) not in keys]
         if len(self._paths) != before:
             self.save()
 
@@ -370,6 +391,9 @@ class HistoryIndex:
             return
         try:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            self.path.write_text(json.dumps({"frames_1d_files": self._paths}, indent=1), encoding="utf-8")
+            # Written whole and swapped in, so a crash mid-write never leaves half a list.
+            temporary = self.path.with_name(self.path.name + ".tmp")
+            temporary.write_text(json.dumps({"frames_1d_files": self._paths}, indent=1), encoding="utf-8")
+            os.replace(temporary, self.path)
         except OSError:
             pass

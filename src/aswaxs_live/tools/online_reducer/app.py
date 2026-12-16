@@ -14,6 +14,19 @@ from aswaxs_live.paths import legacy_settings_file, settings_file
 from .config import DETECTOR_LABELS, MODE_SAXS_WAXS, MODE_SINGLE, OnlineConfig
 from .engine import OnlineReductionEngine, ensure_v6_importable
 from .session import HISTORY_NAME
+from .setup_checks import (
+    MASK_FILTER,
+    MASK_SUFFIXES,
+    MONITOR_CHOICES,
+    PONI_FILTER,
+    PONI_SUFFIXES,
+    RAW_FILTER,
+    check_calibration,
+    check_raw_file,
+    clean_path,
+    endpoint_problem,
+    file_problem,
+)
 from .workspace import OnlineAnalysisWorkspace
 from .zmq_receiver import ZmqReceiver, translate_server_path
 
@@ -42,9 +55,40 @@ def path_preview_text(remote: str, local: str) -> str:
         return "\u26a0 Fill in both folders, or leave both empty."
     if ":" in remote or "\\" in remote:
         return "\u26a0 The server data folder is a Linux path starting with /, e.g. /home/chem_epics/chemmat-c51/data."
-    example = remote.rstrip("/") + "/ASWAXS/<user>/<sample>/Eig1M/<sample>_S_0001_0000.h5"
+    example = remote.rstrip("/") + "/<sample>/Eig1M/<sample>_S_0001_0000.h5"
     opened = translate_server_path(example, remote, local)
     return f"Example: server file {example}\n\u2192 opened on this PC as {opened}"
+
+
+INVALID_STYLE = "border: 1px solid #c0392b;"
+
+
+class MonitorCombo(QtWidgets.QComboBox):
+    """Editable monitor-name drop-down with the QLineEdit text()/setText() calls the window uses."""
+
+    def __init__(self, detector: str, parent: QtWidgets.QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setEditable(True)
+        self.setInsertPolicy(QtWidgets.QComboBox.InsertPolicy.NoInsert)
+        self.set_choices(MONITOR_CHOICES.get(detector, ()))
+        self.setToolTip(
+            "Scalar under entry/instrument/NDAttributes that each frame is divided by.\n"
+            "Test with Raw File... lists the names found in a real frame."
+        )
+
+    def set_choices(self, names) -> None:
+        current = self.currentText()
+        self.blockSignals(True)
+        self.clear()
+        self.addItems([str(name) for name in names])
+        self.setCurrentText(current)
+        self.blockSignals(False)
+
+    def text(self) -> str:
+        return self.currentText()
+
+    def setText(self, value: str) -> None:  # noqa: N802 - mirrors QLineEdit
+        self.setCurrentText(str(value))
 
 
 class MainWindow(QtWidgets.QMainWindow):
@@ -63,6 +107,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.engine_thread = None
         self.engine = None
         self._running = False
+        self._stopping = False
         # Per-detector: epoch seconds of last successfully received message.
         self._last_received: dict[str, float] = {}
         # Per-detector: total messages received this session.
@@ -105,13 +150,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.main_splitter.setSizes([430, 790])
 
         form_root = QtWidgets.QVBoxLayout(self.config_panel)
-        self.run_group = QtWidgets.QGroupBox("Run")
+        self.run_group = QtWidgets.QGroupBox("Output")
         run_form = QtWidgets.QFormLayout(self.run_group)
-        self.sample = QtWidgets.QLineEdit()
-        run_form.addRow("Fallback title", self.sample)
         output_note = QtWidgets.QLabel(
-            "Each plan's 1-D curves are appended to Extracted/<experiment>/<detector>/*_frames_1d.h5; "
-            "the offline queue reuses them instead of integrating the raw images again."
+            "Each plan's 1-D curves are appended to Extracted/<experiment>/<detector>/*_frames_1d.h5 "
+            "next to the raw data; the experiment name is taken from the raw-file folder. "
+            "The offline queue reuses these curves instead of integrating the raw images again."
         )
         output_note.setWordWrap(True)
         output_note.setStyleSheet("color: #536273;")
@@ -152,16 +196,18 @@ class MainWindow(QtWidgets.QMainWindow):
         self.waxs_det_name.setPlaceholderText("Eig1M")
         saxs_form.addRow("ZMQ endpoint", self.saxs_endpoint)
         saxs_form.addRow("Bluesky detector name", self.saxs_det_name)
-        self.pil_poni = self._path_row(saxs_form, "PONI")
-        self.pil_mask = self._path_row(saxs_form, "Mask")
-        self.pil_monitor = QtWidgets.QLineEdit()
+        self.pil_poni = self._path_row(saxs_form, "PONI", PONI_FILTER)
+        self.pil_mask = self._path_row(saxs_form, "Mask", MASK_FILTER)
+        self.pil_monitor = MonitorCombo("Pil300K")
         saxs_form.addRow("Monitor", self.pil_monitor)
+        self.pil_test_button = self._test_button(saxs_form, lambda: self._pair_setup("Pil300K"), self.pil_monitor)
         waxs_form.addRow("ZMQ endpoint", self.waxs_endpoint)
         waxs_form.addRow("Bluesky detector name", self.waxs_det_name)
-        self.eig_poni = self._path_row(waxs_form, "PONI")
-        self.eig_mask = self._path_row(waxs_form, "Mask")
-        self.eig_monitor = QtWidgets.QLineEdit()
+        self.eig_poni = self._path_row(waxs_form, "PONI", PONI_FILTER)
+        self.eig_mask = self._path_row(waxs_form, "Mask", MASK_FILTER)
+        self.eig_monitor = MonitorCombo("Eig1M")
         waxs_form.addRow("Monitor", self.eig_monitor)
+        self.eig_test_button = self._test_button(waxs_form, lambda: self._pair_setup("Eig1M"), self.eig_monitor)
         form_root.addWidget(self.pair_group)
 
         # Single-detector settings (kept separately from the SAXS + WAXS ones)
@@ -179,10 +225,11 @@ class MainWindow(QtWidgets.QMainWindow):
         single_form.addRow("Detector", self.single_detector)
         single_form.addRow("ZMQ endpoint", self.single_endpoint)
         single_form.addRow("Bluesky detector name", self.single_det_name)
-        self.single_poni = self._path_row(single_form, "PONI")
-        self.single_mask = self._path_row(single_form, "Mask")
-        self.single_monitor = QtWidgets.QLineEdit()
+        self.single_poni = self._path_row(single_form, "PONI", PONI_FILTER)
+        self.single_mask = self._path_row(single_form, "Mask", MASK_FILTER)
+        self.single_monitor = MonitorCombo("Eig1M")
         single_form.addRow("Monitor", self.single_monitor)
+        self.single_test_button = self._test_button(single_form, self._single_setup, self.single_monitor)
         single_note = QtWidgets.QLabel(
             "These settings are kept apart from the SAXS + WAXS ones. Empty fields are filled "
             "from that detector's SAXS + WAXS settings when you pick it."
@@ -235,13 +282,20 @@ class MainWindow(QtWidgets.QMainWindow):
 
         self.detector_mode.currentIndexChanged.connect(self._mode_changed)
         self.single_detector.currentIndexChanged.connect(self._single_detector_changed)
+        for edit in (self.saxs_endpoint, self.waxs_endpoint, self.single_endpoint):
+            edit.setPlaceholderText("tcp://<host>:<port>")
+            edit.textChanged.connect(lambda _text, edit=edit: self._mark_endpoint(edit))
         self._single_detector_key = "Eig1M"
 
-        seq_group = QtWidgets.QGroupBox("Sequence and 1-D integration")
+        seq_group = QtWidgets.QGroupBox("1-D integration")
         seq_form = QtWidgets.QFormLayout(seq_group)
         self.npt = self._spin(10, 100000)
         self.dataset = QtWidgets.QLineEdit()
-        self.ready_timeout = QtWidgets.QDoubleSpinBox(); self.ready_timeout.setRange(0, 30); self.ready_timeout.setDecimals(1); self.ready_timeout.setSuffix(" s")
+        self.dataset.setPlaceholderText("entry/data/data")
+        self.dataset.setToolTip("Dataset holding the detector image in each raw HDF5 file.")
+        self.npt.setToolTip("Number of q points of each 1-D curve.")
+        # Below about half a second a file the detector is still closing is reported as failed.
+        self.ready_timeout = QtWidgets.QDoubleSpinBox(); self.ready_timeout.setRange(0.5, 30); self.ready_timeout.setDecimals(1); self.ready_timeout.setSuffix(" s")
         self.ready_timeout.setToolTip(
             "Finished raw files are read immediately. If a file cannot be opened yet because the detector "
             "is still writing it, retry for up to this long before reporting it."
@@ -323,7 +377,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
         run_menu = self.run_menu = self.menuBar().addMenu("Run")
         self.start_action = run_menu.addAction("Start Online Reduction", self.start)
-        run_menu.addAction("Stop", self.stop)
+        self.stop_action = run_menu.addAction("Stop", self.stop)
 
         self.messages_action = QtGui.QAction("Messages", self)
         self.messages_action.setCheckable(True)
@@ -343,28 +397,101 @@ class MainWindow(QtWidgets.QMainWindow):
         self.log_button.setArrowType(QtCore.Qt.ArrowType.DownArrow if visible else QtCore.Qt.ArrowType.UpArrow)
 
     def apply_setup_and_hide(self) -> None:
-        try:
-            self.config = self._config_from_ui()
-            self._validate(self.config)
-            self.config.save(SETTINGS_PATH)
-        except Exception as exc:
-            QtWidgets.QMessageBox.warning(self, "Setup needs attention", str(exc))
+        config = self._config_from_ui()
+        if not self._check_before_use(config, "Save"):
             return
+        try:
+            config.save(SETTINGS_PATH)
+        except OSError as exc:
+            QtWidgets.QMessageBox.warning(self, "Setup not saved", str(exc))
+            return
+        self.config = config
         self.setup_action.setChecked(False)
         self.status_label.setText("Setup saved. Ready to start online 1-D reduction.")
 
-    def _path_row(self, form: QtWidgets.QFormLayout, label: str, directory: bool = False) -> QtWidgets.QLineEdit:
+    def _path_row(self, form: QtWidgets.QFormLayout, label: str, file_filter: str) -> QtWidgets.QLineEdit:
+        """Path field with a Browse button limited to *file_filter*; the field is outlined red while unusable."""
         edit = QtWidgets.QLineEdit(); button = QtWidgets.QPushButton("Browse")
         row = QtWidgets.QWidget(); layout = QtWidgets.QHBoxLayout(row); layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(edit, 1); layout.addWidget(button)
+        suffixes, what = (PONI_SUFFIXES, "PONI") if file_filter == PONI_FILTER else (MASK_SUFFIXES, "mask")
+        edit.setPlaceholderText(f"{label} file ({', '.join(suffixes)})")
+
         def browse():
-            if directory:
-                value = QtWidgets.QFileDialog.getExistingDirectory(self, label, edit.text())
-            else:
-                value, _ = QtWidgets.QFileDialog.getOpenFileName(self, label, edit.text())
-            if value: edit.setText(value)
-        button.clicked.connect(browse); form.addRow(label, row)
+            value, _ = QtWidgets.QFileDialog.getOpenFileName(self, f"Choose {label} file", self._browse_start(edit), file_filter)
+            if value:
+                edit.setText(value)
+
+        def check(_text=""):
+            text = edit.text()
+            problem = file_problem(text, suffixes, what) if text.strip() else None
+            edit.setStyleSheet(INVALID_STYLE if problem else "")
+            edit.setToolTip(problem or clean_path(text))
+
+        button.clicked.connect(browse)
+        edit.textChanged.connect(check)
+        edit.editingFinished.connect(lambda: edit.setText(clean_path(edit.text())) if edit.text() != clean_path(edit.text()) else None)
+        form.addRow(label, row)
         return edit
+
+    def _browse_start(self, edit: QtWidgets.QLineEdit) -> str:
+        """Start in this field's folder, else in the folder of any other calibration file already chosen."""
+        for candidate in [edit, self.pil_poni, self.eig_poni, self.single_poni, self.pil_mask, self.eig_mask, self.single_mask]:
+            text = clean_path(candidate.text())
+            if text and Path(text).expanduser().parent.is_dir():
+                return text if candidate is edit else str(Path(text).expanduser().parent)
+        return ""
+
+    def _test_button(self, form: QtWidgets.QFormLayout, setup_provider, monitor: MonitorCombo) -> QtWidgets.QPushButton:
+        button = QtWidgets.QPushButton("Test with Raw File...")
+        button.setToolTip(
+            "Read one raw frame of this detector (read-only) and check it against this setup:\n"
+            "dataset, frame size vs mask vs PONI, and the monitor. The monitor list is filled\n"
+            "with the names found in the file."
+        )
+        button.clicked.connect(lambda: self.test_with_raw_file(setup_provider(), monitor))
+        form.addRow("", button)
+        return button
+
+    def _pair_setup(self, detector: str):
+        config = self._config_from_ui()
+        config.detector_mode = MODE_SAXS_WAXS
+        return config.detector_setup(detector)
+
+    def _single_setup(self):
+        config = self._config_from_ui()
+        config.detector_mode = MODE_SINGLE
+        return config.detector_setup(config.single_detector)
+
+    def test_with_raw_file(self, setup, monitor: MonitorCombo, raw_path: str | None = None) -> None:
+        """Check *setup* against one raw frame; offer the file's monitor names in *monitor*."""
+        if raw_path is None:
+            start = clean_path(self.local_path_prefix.text()) or self._browse_start(self.pil_poni)
+            raw_path, _ = QtWidgets.QFileDialog.getOpenFileName(
+                self, f"Choose one {setup.key} raw file", start, RAW_FILTER
+            )
+            if not raw_path:
+                return
+        QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+        try:
+            result = check_raw_file(setup, raw_path, self.dataset.text().strip() or "entry/data/data")
+        finally:
+            QtWidgets.QApplication.restoreOverrideCursor()
+        if result.monitor_candidates:
+            monitor.set_choices(result.monitor_candidates)
+        self.last_test_result = result
+        lines = [f"\u2716 {text}" for text in result.errors] + [f"\u26a0 {text}" for text in result.warnings]
+        lines += [f"\u2022 {text}" for text in result.notes]
+        if result.monitor_candidates:
+            lines.append("Monitor names in this file: " + ", ".join(result.monitor_candidates))
+        title = "Setup test failed" if result.errors else "Setup test passed"
+        box = QtWidgets.QMessageBox(
+            QtWidgets.QMessageBox.Icon.Warning if result.errors else QtWidgets.QMessageBox.Icon.Information,
+            title, f"{setup.label} ({setup.key}) with {Path(raw_path).name}", parent=self,
+        )
+        box.setInformativeText("\n".join(lines))
+        if not getattr(self, "_suppress_dialogs", False):
+            box.exec()
 
     @staticmethod
     def _spin(low: int, high: int) -> QtWidgets.QSpinBox:
@@ -372,7 +499,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _load_config_into_ui(self) -> None:
         c = self.config
-        mapping = [(self.sample,c.sample_name),(self.saxs_endpoint,c.saxs_endpoint),(self.waxs_endpoint,c.waxs_endpoint),
+        mapping = [(self.saxs_endpoint,c.saxs_endpoint),(self.waxs_endpoint,c.waxs_endpoint),
                    (self.saxs_det_name,c.saxs_detector_name),(self.waxs_det_name,c.waxs_detector_name),
                    (self.remote_path_prefix,c.remote_path_prefix),(self.local_path_prefix,c.local_path_prefix),
                    (self.pil_poni,c.pil300k_poni),(self.pil_mask,c.pil300k_mask),(self.eig_poni,c.eig1m_poni),(self.eig_mask,c.eig1m_mask),
@@ -383,6 +510,7 @@ class MainWindow(QtWidgets.QMainWindow):
                               (self.single_monitor, c.single_monitor_key)]:
             widget.setText(str(value))
         self._single_detector_key = c.single_detector if c.single_detector in DETECTOR_LABELS else "Eig1M"
+        self.single_monitor.set_choices(MONITOR_CHOICES.get(self._single_detector_key, ()))
         self.single_detector.blockSignals(True)
         self.single_detector.setCurrentIndex(max(0, self.single_detector.findData(self._single_detector_key)))
         self.single_detector.blockSignals(False)
@@ -399,25 +527,54 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _config_from_ui(self) -> OnlineConfig:
         return OnlineConfig(
-            sample_name=self.sample.text().strip(),
+            sample_name=self.config.sample_name,
             saxs_endpoint=self.saxs_endpoint.text().strip(), waxs_endpoint=self.waxs_endpoint.text().strip(),
             saxs_detector_name=self.saxs_det_name.text().strip() or "Pil300K",
             waxs_detector_name=self.waxs_det_name.text().strip() or "Eig1M",
-            remote_path_prefix=self.remote_path_prefix.text().strip(),
-            local_path_prefix=self.local_path_prefix.text().strip(),
-            pil300k_poni=self.pil_poni.text().strip(), pil300k_mask=self.pil_mask.text().strip(),
-            eig1m_poni=self.eig_poni.text().strip(), eig1m_mask=self.eig_mask.text().strip(),
+            remote_path_prefix=clean_path(self.remote_path_prefix.text()),
+            local_path_prefix=clean_path(self.local_path_prefix.text()),
+            pil300k_poni=clean_path(self.pil_poni.text()), pil300k_mask=clean_path(self.pil_mask.text()),
+            eig1m_poni=clean_path(self.eig_poni.text()), eig1m_mask=clean_path(self.eig_mask.text()),
             dataset_path=self.dataset.text().strip(), pil300k_monitor_key=self.pil_monitor.text().strip(), eig1m_monitor_key=self.eig_monitor.text().strip(),
             npt=self.npt.value(), file_ready_timeout_seconds=self.ready_timeout.value(),
             detector_mode=str(self.detector_mode.currentData()),
             single_detector=str(self.single_detector.currentData()),
             single_endpoint=self.single_endpoint.text().strip(),
             single_detector_name=self.single_det_name.text().strip() or str(self.single_detector.currentData()),
-            single_poni=self.single_poni.text().strip(), single_mask=self.single_mask.text().strip(),
+            single_poni=clean_path(self.single_poni.text()), single_mask=clean_path(self.single_mask.text()),
             single_monitor_key=self.single_monitor.text().strip())
 
-    def _validate(self, c: OnlineConfig) -> None:
-        c.validate()
+    def _check_before_use(self, c: OnlineConfig, action: str) -> bool:
+        """Validate, load each PONI and mask, and confirm probable mistakes. False = do not go on."""
+        try:
+            c.validate()
+            QtWidgets.QApplication.setOverrideCursor(QtCore.Qt.CursorShape.WaitCursor)
+            try:
+                results = [check_calibration(setup) for setup in c.detectors()]
+            finally:
+                QtWidgets.QApplication.restoreOverrideCursor()
+        except Exception as exc:
+            QtWidgets.QMessageBox.warning(self, "Setup needs attention", str(exc))
+            return False
+        errors = [text for result in results for text in result.errors]
+        if errors:
+            QtWidgets.QMessageBox.warning(self, "Setup needs attention", "\n\n".join(errors))
+            return False
+        warnings = [text for result in results for text in result.warnings] + c.warnings()
+        if warnings and not getattr(self, "_suppress_dialogs", False):
+            answer = QtWidgets.QMessageBox.question(
+                self, "Check the setup", "\n\n".join(warnings) + f"\n\n{action} anyway?",
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.No,
+                QtWidgets.QMessageBox.StandardButton.No,
+            )
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                return False
+        return True
+
+    def _mark_endpoint(self, edit: QtWidgets.QLineEdit) -> None:
+        problem = endpoint_problem(edit.text()) if edit.text().strip() else None
+        edit.setStyleSheet(INVALID_STYLE if problem else "")
+        edit.setToolTip(f"ZMQ endpoint {problem}." if problem else "Bluesky RunEngine publisher, tcp://<host>:<port>.")
 
     def _pair_fields(self, detector: str) -> dict[QtWidgets.QLineEdit, str]:
         """Single-detector field -> the same setting of *detector* in SAXS + WAXS mode."""
@@ -455,6 +612,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._preview_detectors()
 
     def _single_detector_changed(self, *_args) -> None:
+        self.single_monitor.set_choices(MONITOR_CHOICES.get(str(self.single_detector.currentData()), ()))
         self._fill_single_from_pair(self._single_detector_key)
         self._single_detector_key = str(self.single_detector.currentData())
         self._preview_detectors()
@@ -478,11 +636,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.analysis_workspace.set_detectors(detectors)
 
     def start(self) -> None:
+        config = self._config_from_ui()
+        if not self._check_before_use(config, "Start"):
+            return
         try:
-            self.config = self._config_from_ui(); self._validate(self.config); ensure_v6_importable()
-            self.config.save(SETTINGS_PATH)
+            ensure_v6_importable()
+            config.save(SETTINGS_PATH)
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "Cannot start", str(exc)); return
+        self.config = config
         self.setup_action.setChecked(False)
         self._show_detectors(self.config.detector_keys())
         mode = "SAXS + WAXS" if self.config.detector_mode == MODE_SAXS_WAXS else (
@@ -526,7 +688,9 @@ class MainWindow(QtWidgets.QMainWindow):
         self.receiver.message_stats.connect(self._on_message_stats)
         self.receiver.status.connect(self._append_log)
         self.receiver.error.connect(self._on_error)
-        self.receiver.stopped.connect(self.receiver_thread.quit); self.receiver_thread.start()
+        self.receiver.stopped.connect(self.receiver_thread.quit)
+        self.receiver.stopped.connect(self._on_receiver_stopped)
+        self.receiver_thread.start()
         for detector, label in self.progress_labels.items():
             label.setVisible(detector in endpoints)
         for detector, endpoint in endpoints.items():
@@ -536,7 +700,16 @@ class MainWindow(QtWidgets.QMainWindow):
         self._status_refresh_timer.start()
         self.status_label.setText("Listening and reducing")
 
+    def _on_receiver_stopped(self) -> None:
+        """The listener ended without Stop (endpoint refused, socket error): stop the engine too."""
+        if self._running and not self._stopping:
+            self._append_log("The ZMQ listener stopped by itself; stopping the reduction.")
+            self.stop()
+
     def stop(self) -> None:
+        if self._stopping or not self._running:
+            return
+        self._stopping = True
         self._status_refresh_timer.stop()
         if self.receiver: self.receiver.stop()
         if self.engine:
@@ -554,8 +727,11 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _set_running(self, running: bool) -> None:
         self._running = running
+        self._stopping = False
         self.start_button.setEnabled(not running); self.stop_button.setEnabled(running); self.config_panel.setEnabled(not running)
         self.start_action.setEnabled(not running)
+        if hasattr(self, "stop_action"):
+            self.stop_action.setEnabled(running)
         self.setup_action.setToolTip(
             "Show setup values (read-only while reduction is running)."
             if running else "Show or hide acquisition and detector settings."

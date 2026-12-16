@@ -90,20 +90,57 @@ class OnlineConfig:
 
     def validate(self) -> None:
         """Raise ValueError with a message for the user when the setup cannot run."""
-        if not self.sample_name:
-            raise ValueError("Fallback title is required.")
+        from .setup_checks import MASK_SUFFIXES, PONI_SUFFIXES, endpoint_problem, file_problem
+
         if self.detector_mode not in DETECTOR_MODES:
             raise ValueError(f"Unknown detector mode: {self.detector_mode}")
         if self.detector_mode == MODE_SINGLE and self.single_detector not in DETECTOR_KEYS:
             raise ValueError(f"Single detector must be one of {', '.join(DETECTOR_KEYS)}, not {self.single_detector}.")
-        for setup in self.detectors():
-            if not setup.endpoint:
-                raise ValueError(f"{setup.label} ({setup.key}) ZMQ endpoint is empty.")
+        setups = self.detectors()
+        for setup in setups:
+            label = f"{setup.label} ({setup.key})"
+            problem = endpoint_problem(setup.endpoint)
+            if problem:
+                raise ValueError(f"{label} ZMQ endpoint {problem}.")
             if not setup.monitor_key:
-                raise ValueError(f"{setup.label} ({setup.key}) monitor key is empty.")
-            for what, value in (("PONI", setup.poni), ("mask", setup.mask)):
-                if not value or not Path(value).expanduser().is_file():
-                    raise ValueError(f"{setup.label} ({setup.key}) {what} file does not exist: {value or '(empty)'}")
+                raise ValueError(f"{label} monitor key is empty.")
+            for suffixes, what, value in ((PONI_SUFFIXES, "PONI", setup.poni), (MASK_SUFFIXES, "mask", setup.mask)):
+                problem = file_problem(value, suffixes, what)
+                if problem:
+                    if problem.endswith("is not set"):
+                        problem = f"{what} file does not exist: (empty)"
+                    raise ValueError(f"{label} {problem}")
+        if len(setups) == 2:
+            first, second = setups
+            if _same_file(first.poni, second.poni):
+                raise ValueError("SAXS and WAXS use the same PONI file; each detector needs its own.")
+            if _same_file(first.mask, second.mask):
+                raise ValueError("SAXS and WAXS use the same mask file; each detector needs its own.")
+            if first.endpoint == second.endpoint and first.bluesky_name == second.bluesky_name:
+                raise ValueError(
+                    "SAXS and WAXS share one ZMQ endpoint, so their Bluesky detector names must differ."
+                )
+        if not self.dataset_path.strip():
+            raise ValueError("HDF5 dataset is empty (normally entry/data/data).")
+        remote, local = self.remote_path_prefix.strip(), self.local_path_prefix.strip()
+        if bool(remote) != bool(local):
+            raise ValueError("Raw-file location: fill in both folders, or leave both empty.")
+        if remote and not remote.startswith("/"):
+            raise ValueError(
+                "Raw-file location: the server data folder is a Linux path starting with /, "
+                "e.g. /home/chem_epics/chemmat-c51/data."
+            )
+
+    def warnings(self) -> list[str]:
+        """Problems that do not stop a run but are probably mistakes."""
+        found = []
+        local = self.local_path_prefix.strip()
+        if local and not Path(local).expanduser().is_dir():
+            found.append(
+                f"The raw-file folder on this PC, {local}, cannot be reached (drive not mapped?). "
+                "Every frame will fail until it can."
+            )
+        return found
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -121,3 +158,12 @@ class OnlineConfig:
             return cls()
         known = cls.__dataclass_fields__
         return cls(**{key: value for key, value in values.items() if key in known})
+
+
+def _same_file(first: str, second: str) -> bool:
+    if not first or not second:
+        return False
+    try:
+        return Path(first).expanduser().resolve() == Path(second).expanduser().resolve()
+    except OSError:
+        return first == second

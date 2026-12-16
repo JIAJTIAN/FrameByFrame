@@ -164,7 +164,7 @@ class _Plan:
     frames: int = 0
     seen: set[Path] = field(default_factory=set)
     title: str = ""
-    write_failed: bool = False
+    write_errors: int = 0
 
 
 class OnlineReductionEngine(QtCore.QObject):
@@ -244,7 +244,9 @@ class OnlineReductionEngine(QtCore.QObject):
         if not self._active:
             return
         try:
-            path = Path(path_text).expanduser().resolve()
+            # abspath, not resolve(): resolve() turns a mapped drive (Y:) into \\server\share, so the
+            # frames_1d file would be listed under a second name next to a folder scan of Y:.
+            path = Path(os.path.abspath(Path(path_text).expanduser()))
             plan = self._plans.get(detector)
             if plan is None:
                 plan = self._plans[detector] = _Plan(detector, "", datetime.now(timezone.utc))
@@ -313,9 +315,11 @@ class OnlineReductionEngine(QtCore.QObject):
         sigma: np.ndarray,
         image_shape: tuple[int, ...],
     ) -> bool:
-        """Append the row to the plan's frames_1d file; False when it was not saved."""
-        if plan.write_failed:
-            return False
+        """Append the row to the plan's frames_1d file; False when it was not saved.
+
+        A failed append costs that row only: the writer opens the file for each append, so a
+        moment when it is busy (another program reading it) does not end saving for the plan.
+        """
         try:
             if plan.writer is None:
                 setup = self.config.detector_setup(plan.detector)
@@ -344,8 +348,12 @@ class OnlineReductionEngine(QtCore.QObject):
                 image_shape=image_shape,
             )
         except Exception as exc:
-            plan.write_failed = True
-            self.error.emit(f"{plan.detector}: cannot record 1-D curves, display continues without saving: {exc}")
+            plan.write_errors += 1
+            if plan.write_errors in (1, 10, 100) or plan.write_errors % 1000 == 0:
+                self.error.emit(
+                    f"{plan.detector}: 1-D curve of {path.name} not saved ({plan.write_errors} so far this plan); "
+                    f"display continues and the next frame is tried again: {exc}"
+                )
             return False
         return True
 
@@ -367,7 +375,7 @@ class OnlineReductionEngine(QtCore.QObject):
     def _close_plan(self, detector: str) -> Path | None:
         """Write the plan's task record once and drop it from memory."""
         plan = self._plans.pop(detector, None)
-        if plan is None or plan.writer is None or plan.write_failed:
+        if plan is None or plan.writer is None or not plan.writer.rows:
             return None
         try:
             write_task_record(
@@ -389,6 +397,8 @@ class OnlineReductionEngine(QtCore.QObject):
     @Slot(str, str)
     def reset_detector(self, detector: str, scan_id: str = "") -> None:
         """New Bluesky plan (``start`` document): close the previous plan's file and start fresh."""
+        if not self._active:
+            return  # stopped: a start document still queued must not open a new plan
         self._close_plan(detector)
         self._plans[detector] = _Plan(detector, str(scan_id or ""), datetime.now(timezone.utc))
         self.log.emit(f"{detector}: new plan S{scan_id}")
@@ -397,6 +407,8 @@ class OnlineReductionEngine(QtCore.QObject):
     @Slot(str, str)
     def finalize_plan(self, detector: str, scan_id: str = "") -> None:
         """Bluesky ``stop`` document: finish the plan's 1-D file."""
+        if not self._active:
+            return  # shutdown() has already closed every plan
         path = self._close_plan(detector)
         if path is not None:
             self.log.emit(f"{detector}: plan complete — 1-D curves in {path}")

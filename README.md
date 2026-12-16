@@ -250,6 +250,33 @@ Two detector modes, chosen under **File > Acquisition Setup**: **SAXS + WAXS** l
 
 The list of saved plan files is kept in `%APPDATA%\FrameByFrame\online_reducer_history.json`; the files themselves stay in `Extracted/<experiment>/<detector>/`. When the window opens, earlier plans are listed in the background. **History ▾** has **Add Saved Plans from Folder…** (searches subfolders for `*_frames_1d.h5`, e.g. a whole beamtime's `Extracted` folder), **Add Plan Files…**, **Collapse Older Plans**, **Remove Selected Plans from List** and **Clear History List…**. Removing only edits the list; no file is deleted. A file that cannot be found (e.g. a drive that is not mounted) stays in the list and is reported. Only 1-D curves are kept; detector images are shown live only.
 
+**Setup inputs (6.14.0).** Each input checks what it can as you type, and **Save & Close Setup** and **Start** check the rest before anything runs:
+
+- **PONI** and **Mask**: Browse offers only `*.poni` files and only `*.msk *.edf *.npy` masks. It opens next to the calibration file already chosen. A field with a missing file or the wrong file type is outlined red. Paths pasted from Explorer's *Copy as path* (with quotes) are accepted.
+- **ZMQ endpoint** must be `tcp://<host>:<port>`. Both detectors may share one endpoint, but then their Bluesky detector names must differ.
+- **Monitor** is a drop-down (SPDS/SPD/Monitor/I0 for SAXS, WPDS/WPD/Monitor/I0 for WAXS) that also takes any typed name.
+- **Test with Raw File…** (one per detector) reads one raw frame read-only. It checks the HDF5 dataset, frame size against mask against PONI detector, and the monitor value, then fills the monitor list with the scalars found under `entry/instrument/NDAttributes` (gain settings such as `SPD_Sens` last).
+- At Save and Start, each PONI and mask is loaded, and the run is refused when:
+  - a file is not a pyFAI PONI (no `Distance` entry);
+  - the mask size differs from the PONI's detector (e.g. the SAXS mask in the WAXS slot);
+  - the mask hides every pixel;
+  - both detectors use the same PONI or mask.
+- You are asked to confirm before continuing when:
+  - the PONI names the other detector family (Pilatus in the WAXS slot);
+  - the folder on this PC cannot be reached.
+- The server data folder must be a Linux path, with both folders filled or both empty.
+- **Max wait for unfinished file** starts at 0.5 s. With 0 s, a frame the detector was still closing failed immediately.
+- The unused **Fallback title** field is gone. The experiment name always came from the raw-file folder.
+
+**Robustness (6.14.0):**
+
+- **Refused endpoint**: the listener now stops cleanly (it used to hang the thread while the window still said "Listening"), and the run is stopped with it.
+- **One name per file**: a frames_1d file is listed once however its path is spelled (`Y:/` vs `Y:\`; the engine no longer turns mapped drives into `\\server\share` paths). Adding a folder while a plan is running skips the file being written.
+- **Failed saves**: a failed append loses only that row, instead of ending saving for the rest of the plan.
+- **Server-side resource paths** are translated on Windows.
+- **History list** is written atomically; an unreadable list is kept as `online_reducer_history.json.unreadable` instead of being overwritten.
+- **After Stop**: documents that arrive after Stop open no new plan, and Run ▸ Stop is disabled while stopped.
+
 ---
 
 ## Downstream Integration
