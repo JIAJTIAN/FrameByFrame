@@ -108,6 +108,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self._loaders: list[_PlanFileLoader] = []
         self._pending_images: dict[str, tuple[np.ndarray, str]] = {}
         self._image_artists: dict[str, object] = {}
+        self._last_images: dict[str, tuple[np.ndarray, str]] = {}  # redrawn when the range changes
         self._display_timer = QtCore.QTimer(self)
         self._display_timer.setSingleShot(True)
         self._display_timer.setInterval(DISPLAY_INTERVAL_MS)
@@ -315,9 +316,101 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.image_figure = Figure(figsize=(11, 5.5), dpi=100, facecolor="white")
         self.image_canvas = FigureCanvas(self.image_figure)
         self._build_image_axes()
+        layout.addWidget(self._image_range_bar())
         layout.addWidget(NavigationToolbar(self.image_canvas, self))
         layout.addWidget(self.image_canvas, 1)
         return page
+
+    def _image_range_bar(self) -> QtWidgets.QWidget:
+        """Per detector: Auto, or a fixed Min/Max in counts (the image is shown on a log scale)."""
+        bar = QtWidgets.QWidget()
+        layout = QtWidgets.QHBoxLayout(bar)
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.image_range_boxes: dict[str, QtWidgets.QGroupBox] = {}
+        self.image_range_auto: dict[str, QtWidgets.QCheckBox] = {}
+        self.image_range_min: dict[str, QtWidgets.QDoubleSpinBox] = {}
+        self.image_range_max: dict[str, QtWidgets.QDoubleSpinBox] = {}
+        for detector in DETECTOR_COLUMNS:
+            box = QtWidgets.QGroupBox(f"{DETECTOR_LABELS[detector]} intensity range ({detector})")
+            row = QtWidgets.QHBoxLayout(box)
+            row.setContentsMargins(6, 2, 6, 2)
+            auto = QtWidgets.QCheckBox("Auto")
+            auto.setChecked(True)
+            auto.setToolTip("Scale each new image from its lowest to its highest pixel.")
+            spins = []
+            for label, value in (("Min", 0.0), ("Max", 1000.0)):
+                spin = QtWidgets.QDoubleSpinBox()
+                spin.setRange(0.0, 1e12)
+                spin.setDecimals(0)
+                spin.setValue(value)
+                spin.setKeyboardTracking(False)  # apply on Enter / focus out, not on every digit
+                spin.setSuffix(" counts")
+                spin.setMinimumWidth(110)
+                spin.setToolTip(f"{label} of the colour scale in detector counts; untick Auto to use it.")
+                row.addWidget(QtWidgets.QLabel(label))
+                row.addWidget(spin)
+                spins.append(spin)
+            row.insertWidget(0, auto)
+            row.addStretch(1)
+            low, high = spins
+            low.setEnabled(False)
+            high.setEnabled(False)
+            auto.toggled.connect(lambda _checked, d=detector: self._image_range_changed(d))
+            low.valueChanged.connect(lambda _value, d=detector: self._image_range_changed(d))
+            high.valueChanged.connect(lambda _value, d=detector: self._image_range_changed(d))
+            box.setVisible(detector in self._detectors)
+            self.image_range_boxes[detector] = box
+            self.image_range_auto[detector] = auto
+            self.image_range_min[detector] = low
+            self.image_range_max[detector] = high
+            layout.addWidget(box)
+        return bar
+
+    def image_range(self, detector: str) -> tuple[float, float] | None:
+        """(min, max) counts of *detector*'s colour scale; None = auto."""
+        if self.image_range_auto[detector].isChecked():
+            return None
+        low, high = self.image_range_min[detector].value(), self.image_range_max[detector].value()
+        return (low, high) if high > low else None
+
+    def set_image_range(self, detector: str, value: tuple[float, float] | None) -> None:
+        """None = auto; otherwise a fixed (min, max) in counts."""
+        if value is not None:
+            for spin, number in ((self.image_range_min[detector], value[0]), (self.image_range_max[detector], value[1])):
+                spin.blockSignals(True)
+                spin.setValue(float(number))
+                spin.blockSignals(False)
+        self.image_range_auto[detector].setChecked(value is None)
+        self._image_range_changed(detector)
+
+    def image_range_state(self) -> dict[str, list[float] | None]:
+        return {detector: (list(value) if (value := self.image_range(detector)) else None) for detector in DETECTOR_COLUMNS}
+
+    def restore_image_range_state(self, state: object) -> None:
+        if not isinstance(state, dict):
+            return
+        for detector in DETECTOR_COLUMNS:
+            value = state.get(detector)
+            try:
+                pair = None if value is None else (float(value[0]), float(value[1]))
+            except (TypeError, ValueError, IndexError):
+                continue
+            self.set_image_range(detector, pair if pair is None or pair[1] > pair[0] else None)
+
+    def _image_range_changed(self, detector: str) -> None:
+        auto = self.image_range_auto[detector].isChecked()
+        self.image_range_min[detector].setEnabled(not auto)
+        self.image_range_max[detector].setEnabled(not auto)
+        invalid = not auto and self.image_range_max[detector].value() <= self.image_range_min[detector].value()
+        # Max <= Min: keep the image as it is and mark the boxes until the range is valid again.
+        style = "QDoubleSpinBox { background: #ffd6d6; }" if invalid else ""
+        self.image_range_min[detector].setStyleSheet(style)
+        self.image_range_max[detector].setStyleSheet(style)
+        if invalid:
+            return
+        last = self._last_images.get(detector)
+        if last is not None:
+            self._draw_detector_image(detector, *last)
 
     def _build_image_axes(self) -> None:
         """One image panel per detector of the current mode."""
@@ -350,6 +443,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         for detector, column in DETECTOR_COLUMNS.items():
             self.curve_tree.setColumnHidden(column, detector not in detectors)
             self.qc_buttons[detector].setVisible(detector in detectors)
+            self.image_range_boxes[detector].setVisible(detector in detectors)
         names = " and ".join(DETECTOR_LABELS[detector] for detector in detectors)
         self.plot_button.setToolTip(f"Plot the {names} curves of the selected rows or plans.")
         self._build_image_axes()
@@ -689,16 +783,33 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
                 self._draw_detector_image(detector, image, title)
 
     def _draw_detector_image(self, detector: str, image: np.ndarray, title: str) -> None:
-        display = np.log1p(np.clip(np.asarray(image, dtype=float), 0.0, None))
+        self._last_images[detector] = (image, title)
+        counts = np.clip(np.asarray(image, dtype=float), 0.0, None)
+        display = np.log1p(counts)
+        fixed = self.image_range(detector)
+        if fixed is None:
+            finite = display[np.isfinite(display)]
+            clim = (float(np.min(finite)), float(np.max(finite))) if finite.size else (0.0, 1.0)
+            if self.image_range_auto[detector].isChecked():
+                # Show the auto range in the boxes, so unticking Auto starts from it.
+                for spin, value in ((self.image_range_min[detector], clim[0]), (self.image_range_max[detector], clim[1])):
+                    spin.blockSignals(True)
+                    spin.setValue(float(np.expm1(value)))
+                    spin.blockSignals(False)
+        else:
+            clim = (float(np.log1p(fixed[0])), float(np.log1p(fixed[1])))
+        if clim[1] <= clim[0]:
+            clim = (clim[0], clim[0] + 1e-9)
         for figure, canvas, axis in self.image_views.get(detector, []):
             artist = self._image_artists.get(detector)
             if artist is not None and artist.get_array().shape == display.shape:
                 artist.set_data(display)  # in place: no axes rebuild or layout pass
-                artist.set_clim(float(np.min(display)), float(np.max(display)))
+                artist.set_clim(*clim)
             else:
                 axis.clear()
                 self._image_artists[detector] = axis.imshow(
-                    display, origin="lower", cmap="magma", interpolation="nearest", aspect="equal"
+                    display, origin="lower", cmap="magma", interpolation="nearest", aspect="equal",
+                    vmin=clim[0], vmax=clim[1],
                 )
                 axis.set_xlabel("Detector x (pixel)")
                 axis.set_ylabel("Detector y (pixel)")

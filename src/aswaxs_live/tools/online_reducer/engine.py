@@ -361,7 +361,12 @@ class OnlineReductionEngine(QtCore.QObject):
         values = np.asarray(image)
         row_step = max(1, int(np.ceil(values.shape[0] / 700)))
         column_step = max(1, int(np.ceil(values.shape[1] / 700)))
-        preview = np.asarray(values[::row_step, ::column_step], dtype=np.float32)
+        sampled = values[::row_step, ::column_step]
+        preview = np.asarray(sampled, dtype=np.float32)
+        if np.issubdtype(sampled.dtype, np.unsignedinteger):
+            # Gap / dead pixels carry the type's largest value (Eiger: 4294967295); as NaN they are
+            # left out of the auto colour range and drawn blank instead of as the brightest pixels.
+            preview[sampled == np.iinfo(sampled.dtype).max] = np.nan
         metadata = {
             "sequence_index": plan.frames,
             "energy_index": 1,

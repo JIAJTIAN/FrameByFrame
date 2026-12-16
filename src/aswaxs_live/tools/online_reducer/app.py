@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import time
 from pathlib import Path
 import sys
@@ -804,7 +805,13 @@ class MainWindow(QtWidgets.QMainWindow):
         splitter_state = settings.value("workspace_splitter")
         active_tab = settings.value("active_tab", 0, type=int)
         browser_visible = settings.value("browser_visible", True, type=bool)
+        image_range = settings.value("image_range", "")
         settings.endGroup()
+        if image_range:
+            try:
+                self.analysis_workspace.restore_image_range_state(json.loads(str(image_range)))
+            except ValueError:
+                pass
         if geometry:
             self.restoreGeometry(geometry)
         if splitter_state:
@@ -819,6 +826,7 @@ class MainWindow(QtWidgets.QMainWindow):
         settings.setValue("workspace_splitter", self.analysis_workspace.splitter.saveState())
         settings.setValue("active_tab", self.analysis_workspace.tabs.currentIndex())
         settings.setValue("browser_visible", self.analysis_workspace.browser_button.isChecked())
+        settings.setValue("image_range", json.dumps(self.analysis_workspace.image_range_state()))
         settings.endGroup()
 
     def closeEvent(self, event) -> None:
