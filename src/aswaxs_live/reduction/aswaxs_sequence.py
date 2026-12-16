@@ -19,7 +19,7 @@ import re
 import shutil
 import tempfile
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -148,6 +148,7 @@ class GroupAverage:
     frame_norm_totals: np.ndarray | None = None  # integrated monitor-normalized I per frame (for display)
     frame_population: np.ndarray | None = None  # per frame: population index, -1 = in none
     rejection_reasons: dict[int, str] | None = None
+    frame_monitor_ok: np.ndarray | None = None  # per frame: monitor within MONITOR_BAND of the group median
     # Energy-trend result for this energy/group (see energy_trend.py).
     trend_status: str = STATUS_NOT_CHECKED
     trend_population_sizes: list[int] | None = None
@@ -496,6 +497,12 @@ def safe_output_name(name: str) -> str:
     return cleaned.strip("._") or "sample"
 
 
+def default_output_name(name: object, sample_group: object) -> str:
+    """The pair's output name; a blank name becomes sample_<group>, as in the Task Builder."""
+    text = "" if name is None else str(name).strip()
+    return safe_output_name(text) if text else f"sample_{int(sample_group)}"
+
+
 def extraction_recipes(args: argparse.Namespace) -> list[ExtractionRecipe]:
     """Return named ASAXS sample/solvent extraction recipes.
 
@@ -563,7 +570,7 @@ def _parse_extraction_pair(text: str) -> ExtractionRecipe:
     name, sample_group, solvent_group = parts[:3]
     offset_text = parts[3] if len(parts) == 4 else ""
     return ExtractionRecipe(
-        output_name=safe_output_name(name),
+        output_name=default_output_name(name, sample_group),
         sample_group=int(sample_group),
         air_group=None,
         empty_group=None,
@@ -592,10 +599,10 @@ def _recipe_from_mapping(row: object) -> ExtractionRecipe:
     sample_group = row.get("sample_group")
     water_group = row.get("water_group", row.get("solvent_group"))
     offset = row.get("energy_offset_ev")
-    if name in {None, ""} or sample_group in {None, ""}:
-        raise ValueError("Extraction plan rows require output_name and sample_group.")
+    if sample_group in {None, ""}:
+        raise ValueError("Extraction plan rows require sample_group.")
     return ExtractionRecipe(
-        output_name=safe_output_name(str(name)),
+        output_name=default_output_name(name, sample_group),
         sample_group=int(sample_group),
         air_group=None,
         empty_group=None,
@@ -1065,6 +1072,25 @@ def reduce_manifest_frames_parallel(
     return sorted(averages, key=lambda avg: (avg.energy_index, avg.group_index))
 
 
+# A frame whose monitor is outside this band around its group's median is a monitor glitch (e.g. a
+# diode read as 1 while the image is normal): normalizing by it would make that frame, and the group
+# average, wrong by the same factor. The within-energy filter works on raw totals and cannot see it.
+MONITOR_BAND = (0.5, 2.0)
+MONITOR_OUTLIER_REASON = "monitor_outlier"
+
+
+def monitor_within_band(monitor_values: Sequence[float], band: tuple[float, float] = MONITOR_BAND) -> np.ndarray:
+    """One bool per frame: monitor finite, non-zero and within *band* times the group's median."""
+    values = np.abs(np.asarray(monitor_values, dtype=float))
+    usable = np.isfinite(values) & (values > 0)
+    if not np.any(usable):
+        return usable
+    median = float(np.median(values[usable]))
+    with np.errstate(invalid="ignore", divide="ignore"):
+        ratio = values / median
+    return usable & (ratio >= band[0]) & (ratio <= band[1])
+
+
 def average_groups(
     curves: list[FrameCurve],
     zmax: float,
@@ -1090,8 +1116,14 @@ def average_groups(
                 raise ValueError(f"Frame selection for energy {key[0]}, group {key[1]} does not match its frames")
         else:
             keep = reject_outliers(totals, zmax)
-        reasons = None if rejection_reasons is None else rejection_reasons.get(key)
-        averages.append(_average_selected_frames(key, group_curves, totals, keep, reasons))
+        reasons = dict((rejection_reasons or {}).get(key) or {})
+        monitor_ok = monitor_within_band([curve.monitor_value for curve in group_curves])
+        for curve, keep_one, ok in zip(group_curves, keep, monitor_ok):
+            if keep_one and not ok:
+                reasons[curve.item.sequence_index] = MONITOR_OUTLIER_REASON
+        average = _average_selected_frames(key, group_curves, totals, keep & monitor_ok, reasons)
+        average.frame_monitor_ok = monitor_ok
+        averages.append(average)
     return averages
 
 
@@ -1226,7 +1258,9 @@ def apply_energy_trend_selection(
             current_keep = np.asarray(
                 [index in kept_now for index in average.frame_sequence_indices or []], dtype=bool
             )
-            if np.array_equal(current_keep, decision.keep):
+            monitor_ok = getattr(average, "frame_monitor_ok", None)
+            wanted_keep = decision.keep if monitor_ok is None or len(monitor_ok) != decision.keep.size else decision.keep & monitor_ok
+            if np.array_equal(current_keep, wanted_keep):
                 if decision.status == STATUS_HUMAN:
                     messages.append(
                         f"Energy trend: {label}: your choice, {_choice_text(decision)}; "
@@ -1717,6 +1751,14 @@ def apply_solvent_scale(args: argparse.Namespace, lookup: dict[tuple[int, int], 
                     metadata["solvent_scale_entered_sample_thickness"] = getattr(args, "capillary_thickness", None)
                     args.capillary_thickness = equivalent  # XAnoS CF / thickness uses the fitted thickness
                     print(f"Solvent scale ({output_name}): sample thickness set to alpha x {float(solvent_thickness):g} = {equivalent:.4g}")
+            if fit.energies_excluded:
+                left_out = ", ".join(
+                    f"energy {energy} (alpha {fit.per_energy[energy][0]:.3g})" for energy in fit.energies_excluded
+                )
+                print(
+                    f"Solvent scale ({output_name}): left out of the fit, far from the other energies' alpha: "
+                    f"{left_out}; check those energies' curves (monitor, frames)"
+                )
             print(
                 f"Solvent scale ({output_name}): alpha = {fit.alpha:.4f} +- {fit.sigma:.4f} from {len(fit.energies_used)} "
                 f"energies, q {q_range[0]:.2f}-{q_range[1]:.2f}, particle term q^-{fit.exponent:g}"

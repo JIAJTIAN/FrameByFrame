@@ -41,6 +41,12 @@ import numpy as np
 
 DEFAULT_Q_RANGE = (0.30, 0.55)
 MIN_POINTS_PER_ENERGY = 10
+# An energy whose own alpha is this far from the median of all energies' alphas is left out of the
+# global fit: the thickness does not change with energy, so such an energy has a broken curve (e.g. a
+# monitor glitch that scaled one group average). Both tests must fail: a relative and a robust one.
+OUTLIER_RELATIVE = 0.25  # |alpha_E / median - 1|
+OUTLIER_ZMAX = 5.0  # MAD modified z
+MIN_ENERGIES_FOR_OUTLIERS = 3
 SCALE_MODES = ("fit", "fixed")
 
 
@@ -56,6 +62,7 @@ class SolventScaleFit:
     exponent: float = 4.0
     exponent_fitted: bool = False
     exponent_sigma: float = 0.0
+    energies_excluded: list[int] = field(default_factory=list)  # left out: own alpha far from the others
 
     def as_metadata(self) -> dict[str, object]:
         return {
@@ -63,6 +70,7 @@ class SolventScaleFit:
             "solvent_scale_sigma": self.sigma,
             "solvent_scale_q_range": list(self.q_range),
             "solvent_scale_energies_used": list(self.energies_used),
+            "solvent_scale_energies_excluded": list(self.energies_excluded),
             "solvent_scale_points_used": int(self.points_used),
             "solvent_scale_reduced_chi2": self.reduced_chi2,
             "solvent_scale_per_energy": {str(key): list(value) for key, value in sorted(self.per_energy.items())},
@@ -151,16 +159,55 @@ def _global(usable, alpha: float, exponent: float) -> tuple[float, float, float,
     return alpha, sigma, chi2_red, chi2_red * dof, rows
 
 
+def outlier_energies(per_energy: dict[int, tuple[float, float]]) -> list[int]:
+    """Energies whose own alpha is far from the others' (both OUTLIER_RELATIVE and OUTLIER_ZMAX exceeded)."""
+    alphas = {energy: value[0] for energy, value in per_energy.items() if np.isfinite(value[0])}
+    if len(alphas) < MIN_ENERGIES_FOR_OUTLIERS:
+        return []
+    values = np.asarray(list(alphas.values()), dtype=float)
+    median = float(np.median(values))
+    if median <= 0:
+        return []
+    mad = float(np.median(np.abs(values - median)))
+    outliers = []
+    for energy, alpha in alphas.items():
+        relative = abs(alpha / median - 1.0)
+        robust = np.inf if mad == 0 else 0.6745 * abs(alpha - median) / mad
+        if relative > OUTLIER_RELATIVE and robust > OUTLIER_ZMAX:
+            outliers.append(int(energy))
+    # Never leave out half or more of the energies: then there is no consensus to compare with.
+    return sorted(outliers) if 2 * len(outliers) < len(alphas) else []
+
+
+def _fit_usable(usable, initial_alpha: float, exponent: float):
+    """(alpha, sigma, chi2_red, rows, chosen exponent, exponent sigma) of the global fit."""
+    if exponent and exponent > 0:
+        chosen = float(exponent)
+        alpha, sigma, chi2_red, _chi2, rows = _global(usable, float(initial_alpha), chosen)
+        return alpha, sigma, chi2_red, rows, chosen, 0.0
+    scan = [(n, *_global(usable, float(initial_alpha), float(n))) for n in FREE_EXPONENT_GRID]
+    best = min(scan, key=lambda item: item[4])
+    chosen, alpha, sigma, chi2_red, best_chi2, rows = best
+    # Exponents within delta-chi2 <= 1 (scaled by the reduced chi2) are equally good.
+    allowed = [item for item in scan if item[4] <= best_chi2 + max(1.0, best[3])]
+    spread = 0.5 * (max(item[1] for item in allowed) - min(item[1] for item in allowed))
+    exponent_sigma = 0.5 * (max(item[0] for item in allowed) - min(item[0] for item in allowed))
+    return alpha, float(np.hypot(sigma, spread)), chi2_red, rows, float(chosen), float(exponent_sigma)
+
+
 def fit_solvent_scale(
     curves: Sequence[ScaleCurve],
     q_range: tuple[float, float] = DEFAULT_Q_RANGE,
     initial_alpha: float = 1.0,
     exponent: float = 4.0,
+    exclude_outliers: bool = True,
 ) -> SolventScaleFit | None:
     """Global fit of one alpha (all energies) with a power-law term per energy; None without data.
 
     *exponent* is n of the particle term P * q**-n; 0 fits n (one value for all energies) on a grid
     from 1 to 4.5 and adds the alpha spread over the n range allowed by the data to the error.
+    With *exclude_outliers*, energies whose own alpha is far from the others' are left out of the
+    global fit (see ``outlier_energies``) and listed in ``energies_excluded``.
     """
     q_range = (float(min(q_range)), float(max(q_range)))
     usable = []
@@ -170,36 +217,40 @@ def fit_solvent_scale(
             usable.append((curve, mask))
     if not usable:
         return None
-    if exponent and exponent > 0:
-        chosen = float(exponent)
-        alpha, sigma, chi2_red, _chi2, rows = _global(usable, float(initial_alpha), chosen)
-        exponent_sigma = 0.0
+    alpha, sigma, chi2_red, rows, chosen, exponent_sigma = _fit_usable(usable, initial_alpha, exponent)
+
+    def per_energy_alphas(start_alpha: float, n: float) -> dict[int, tuple[float, float]]:
+        values = {}
+        for curve, mask in usable:
+            one_alpha, one_sigma, *_rest = _global([(curve, mask)], start_alpha, n)
+            values[int(curve.energy_index)] = (one_alpha, one_sigma)
+        return values
+
+    start = alpha if np.isfinite(alpha) and alpha > 0 else float(initial_alpha)
+    per_energy = per_energy_alphas(start, chosen)
+    excluded = outlier_energies(per_energy) if exclude_outliers else []
+    if excluded:
+        kept = [(curve, mask) for curve, mask in usable if int(curve.energy_index) not in excluded]
+        alpha, sigma, chi2_red, rows, chosen, exponent_sigma = _fit_usable(kept, initial_alpha, exponent)
+        if np.isfinite(alpha) and alpha > 0:
+            per_energy = per_energy_alphas(alpha, chosen)
+        usable_fit = kept
     else:
-        scan = [(n, *_global(usable, float(initial_alpha), float(n))) for n in FREE_EXPONENT_GRID]
-        best = min(scan, key=lambda item: item[4])
-        chosen, alpha, sigma, chi2_red, best_chi2, rows = best
-        # Exponents within delta-chi2 <= 1 (scaled by the reduced chi2) are equally good.
-        allowed = [item for item in scan if item[4] <= best_chi2 + max(1.0, best[3])]
-        spread = 0.5 * (max(item[1] for item in allowed) - min(item[1] for item in allowed))
-        exponent_sigma = 0.5 * (max(item[0] for item in allowed) - min(item[0] for item in allowed))
-        sigma = float(np.hypot(sigma, spread))
+        usable_fit = usable
     if not np.isfinite(alpha) or alpha <= 0:
         return None
-    per_energy: dict[int, tuple[float, float]] = {}
-    for curve, mask in usable:
-        one_alpha, one_sigma, *_rest = _global([(curve, mask)], alpha, float(chosen))
-        per_energy[int(curve.energy_index)] = (one_alpha, one_sigma)
     return SolventScaleFit(
         alpha=alpha,
         sigma=sigma,
         q_range=q_range,
-        energies_used=[int(curve.energy_index) for curve, _mask in usable],
+        energies_used=[int(curve.energy_index) for curve, _mask in usable_fit],
         points_used=int(rows),
         reduced_chi2=chi2_red,
         per_energy=per_energy,
         exponent=float(chosen),
         exponent_fitted=not (exponent and exponent > 0),
         exponent_sigma=float(exponent_sigma),
+        energies_excluded=excluded,
     )
 
 

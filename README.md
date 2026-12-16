@@ -131,6 +131,8 @@ $S$ and $W$ are the monitor-normalized sample and solvent curves. The Empty cell
 
 **Estimate from Data** reads a few frames of one energy from the raw files, stitches them the same way the run does, and shows $\alpha \pm \sigma$ plus the suggested sample thickness $\alpha \times$ solvent thickness. **Use alpha × solvent thickness as Sample thickness** copies that value into the field. **Run: Sample thickness = fitted alpha × solvent thickness** does the same with the all-energy fit when the task runs. The fitted value, its error, the q window, $n$, $\chi^2_\mathrm{red}$ and the per-energy values are written to `asaxs_outputs/<pair>/metadata/solvent_scale_*`.
 
+**Outlier energies (6.16.0).** The thickness does not change with energy, so an energy whose own $\alpha$ is more than 25 % and more than 5 MAD from the median of all energies' $\alpha$ is left out of the global fit (never half or more of the energies). It is printed in the log and listed in `solvent_scale_energies_excluded`; its own $\alpha$ stays in `solvent_scale_per_energy`. In Er_ASWAXS_1 the monitor glitch above gave energy 5 of 2 % Er its own $\alpha \approx 190$; with it in the fit, $\alpha = 0.80$ ($n = 1$, $\chi^2_\mathrm{red} = 29$); without it, $\alpha = 1.10$ ($n = 2.3$, $\chi^2_\mathrm{red} = 2.3$).
+
 Fit $\alpha$ on the stitched curves, not on one detector. Stitching rescales each group's WAXS onto its SAXS, so the two values differ. On FC_AuSiO2 the stitched fit gave $\alpha = 1.069$ while Eig1M alone gave $0.994$, so $\alpha = 1$ left about 7 % of the solvent in the stitched result.
 
 **Particle term $n$** — choose the one that matches the system:
@@ -180,6 +182,7 @@ Bad frames are found in two steps, both per detector group (groups are never com
    - **Majority off trend.** By default an energy uses all its frames, exactly as before. If that is off the trend but a population of frames is on it, the population is used (*majority off trend, minority used*). This works whether the bad frames form one block or wander, as in Mo132_Yb on 2026-12-12: at 8.6994 keV, sample frames 1–8 were steady and frames 9–20 wandered 0.8–1.3×; the 8 steady frames are used (7 kept).
    - **Nothing fits.** If no population fits the trend, the energy is flagged and its frames are kept.
 2. **Within an energy.** The MAD modified-z filter on total intensity (`--outlier-zmax`, default 3.5) runs as before. When an energy switched population, the filter is centred on the chosen population.
+3. **Monitor glitches (6.16.0).** A frame whose monitor is below ½ or above 2× its group's median monitor at that energy is dropped (reason `monitor_outlier`), also when the frames were chosen by hand. The filters above use raw totals and cannot see a bad monitor: in Er_ASWAXS_1, Pil300K frame S_0023_0944 (2 % Er, energy 5) read SPDS = 1 instead of ~3500 while its image was normal, so its normalized curve, and the group average, came out 176× too high.
 
 On the 2026-12 data, the trend check changed only three energies:
 - FC Empty at 11.8564 keV: off its neighbours' trend in all 100 frames (×61 at mid q on Pil300K); flagged.
@@ -195,7 +198,7 @@ Five other Mo132 tasks were unchanged.
 - Files reduced before 6.9.0 are checked in the window for display only; Redo Analysis applies the check.
 - Flagged energies also appear in the task's warnings.
 
-The results are stored in `/entry/process_01_reduction/energy_trend_qc` (status, populations, excess per q band, tolerance). `frame_filter_log` gains each frame's `frame_total_intensity` and `population`. Rejection reasons are `total_intensity_outlier`, `energy_trend_off_trend_population` or `human_choice_other_population`.
+The results are stored in `/entry/process_01_reduction/energy_trend_qc` (status, populations, excess per q band, tolerance). `frame_filter_log` gains each frame's `frame_total_intensity` and `population`. Rejection reasons are `total_intensity_outlier`, `energy_trend_off_trend_population`, `human_choice_other_population` or `monitor_outlier`.
 
 ---
 
