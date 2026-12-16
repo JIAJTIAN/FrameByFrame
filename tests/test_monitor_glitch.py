@@ -107,3 +107,15 @@ def test_blank_pair_names_default_to_sample_and_group() -> None:
         sample_group=None, asaxs_output_name="sample", asaxs_pair=["10pEr:6:4", ":7:4", " :8:4"],
     )
     assert [recipe.output_name for recipe in extraction_recipes(args)] == ["10pEr", "sample_7", "sample_8"]
+
+
+def test_single_sample_group_defaults_to_sample_and_group() -> None:
+    import argparse
+
+    from aswaxs_live.reduction.aswaxs_sequence import build_parser, extraction_recipes
+
+    base = dict(asaxs_extraction_plan=None, air_group=2, empty_group=3, gc_group=1, water_group=4, sample_group=6, asaxs_pair=[])
+    assert [r.output_name for r in extraction_recipes(argparse.Namespace(**base, asaxs_output_name=None))] == ["sample_6"]
+    assert [r.output_name for r in extraction_recipes(argparse.Namespace(**base, asaxs_output_name="  "))] == ["sample_6"]
+    assert [r.output_name for r in extraction_recipes(argparse.Namespace(**base, asaxs_output_name="10pEr"))] == ["10pEr"]
+    assert build_parser().get_default("asaxs_output_name") is None

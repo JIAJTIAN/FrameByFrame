@@ -1065,7 +1065,7 @@ def _write_single_detector_asaxs_outputs(task: TaskSpec, detector: str) -> None:
         energy_offset_ev=float(task.energy_offset_ev or 0.0),
         **task.solvent_scale_settings(),
         asaxs_extraction_plan=None,
-        asaxs_output_name="sample",
+        asaxs_output_name=None,
         write_text_output=False,
     )
     outputs = build_final_outputs_for_h5(load_reduction_core(), averages, args, task.output_path)

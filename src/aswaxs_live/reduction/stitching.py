@@ -158,7 +158,7 @@ def write_stitched_asaxs_outputs(combined_h5_path: Path, settings: StitchedAsaxs
         solvent_thickness=settings.solvent_thickness,
         solvent_scale_sets_thickness=bool(settings.solvent_scale_sets_thickness),
         asaxs_extraction_plan=None,
-        asaxs_output_name="sample",
+        asaxs_output_name=None,
         write_text_output=False,
     )
     core = load_reduction_core()

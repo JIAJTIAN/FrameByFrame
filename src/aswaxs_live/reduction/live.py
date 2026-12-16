@@ -377,7 +377,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--empty-group", type=int, default=None)
     parser.add_argument("--water-group", type=int, default=None)
     parser.add_argument("--sample-group", type=int, default=None)
-    parser.add_argument("--asaxs-output-name", default="sample")
+    parser.add_argument("--asaxs-output-name", default=None)
     parser.add_argument("--asaxs-pair", action="append", default=[])
     parser.add_argument("--asaxs-extraction-plan", default=None)
     parser.add_argument("--gc-reference-file", default=None)

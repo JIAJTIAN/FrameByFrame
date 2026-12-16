@@ -320,7 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument("--sample-group", type=int, help="Group index for sample.")
-    parser.add_argument("--asaxs-output-name", default="sample", help="Output name for the single sample-group workflow.")
+    parser.add_argument("--asaxs-output-name", default=None, help="Output name for the single sample-group workflow (default sample_<group>).")
     parser.add_argument(
         "--asaxs-pair",
         action="append",
@@ -519,7 +519,7 @@ def extraction_recipes(args: argparse.Namespace) -> list[ExtractionRecipe]:
     if not recipes and getattr(args, "sample_group", None) is not None:
         recipes.append(
             ExtractionRecipe(
-                output_name=safe_output_name(getattr(args, "asaxs_output_name", "sample")),
+                output_name=default_output_name(getattr(args, "asaxs_output_name", None), args.sample_group),
                 sample_group=int(args.sample_group),
                 air_group=args.air_group,
                 empty_group=args.empty_group,
