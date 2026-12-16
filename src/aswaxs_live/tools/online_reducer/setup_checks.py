@@ -197,4 +197,9 @@ def check_raw_file(setup: DetectorSetup, raw_path: str, dataset_path: str) -> Ch
             result.errors.append(f"{label}: monitor {setup.monitor_key} is zero in {path.name}.")
         else:
             result.notes.append(f"Monitor {setup.monitor_key} = {value:g}.")
+    from aswaxs_live.reduction.geometry_checks import calibration_position_problem  # pylint: disable=import-outside-toplevel
+
+    position_problem = calibration_position_problem(setup.key, setup.poni, path)
+    if position_problem:
+        result.warnings.append(position_problem)
     return result

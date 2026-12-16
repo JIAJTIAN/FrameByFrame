@@ -50,6 +50,7 @@ from aswaxs_live.workflows.queue import (
     AsaxsPair,
     TaskSpec,
     load_queue,
+    calibration_position_warnings,
     preflight_task,
     record_task_run_timing,
     run_task,
@@ -3462,6 +3463,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.tabs.setCurrentIndex(1)
         if ok:
             self.statusBar().showMessage(f"Added task to queue: {task.task_name}")
+            self._warn_calibration_position(task)
         else:
             self.statusBar().showMessage(f"Task needs attention: {message}")
             self._show_validation_failed(task.task_name, message)
@@ -3488,6 +3490,21 @@ class DashboardWindow(QtWidgets.QMainWindow):
         if not ok:
             self.statusBar().showMessage(f"Task needs attention: {message}")
             self._show_validation_failed(task.task_name, message)
+        else:
+            self._warn_calibration_position(task)
+
+    def _warn_calibration_position(self, task) -> None:
+        """Warn (without blocking) when a PONI was calibrated at another detector position than the data."""
+        problems = calibration_position_warnings(task)
+        if not problems:
+            return
+        for problem in problems:
+            self.log(f"Warning: {task.task_name}: {problem}")
+        QtWidgets.QMessageBox.warning(
+            self,
+            "Calibration may not match the data",
+            f"{task.task_name}\n\n" + "\n\n".join(problems),
+        )
 
     def _previous_calibration_files(self) -> tuple[str, str, str, str]:
         """PONI and mask files of the task just built, else of the last queued task."""

@@ -227,6 +227,9 @@ class SolventScaleEstimate:
     exponent: float = 4.0
     exponent_fitted: bool = False
     reduced_chi2: float = float("nan")
+    # Sample's WAXS stitch factor / solvent's; far from 1 means the detectors disagree in the overlap.
+    stitch_ratio: float | None = None
+    calibration_warnings: list[str] = field(default_factory=list)  # PONI calibrated at another detector position
 
 
 def sequence_files(files: Sequence[str], num_groups: int, num_frames: int, energy_index: int, group_index: int) -> list[str]:
@@ -290,9 +293,16 @@ def estimate_solvent_scale(
     curve as the pipeline does, and alpha is fitted on the stitched curves.
     """
     from aswaxs_live.reduction import aswaxs_sequence as core  # pylint: disable=import-outside-toplevel
+    from aswaxs_live.reduction.geometry_checks import calibration_position_problem  # pylint: disable=import-outside-toplevel
     from aswaxs_live.reduction.stitching import DEFAULT_OVERLAP_Q_MAX, scale_high_q_to_low_q  # pylint: disable=import-outside-toplevel
 
     frames = max(1, min(int(max_frames), int(num_frames)))
+    calibration_warnings = [
+        problem
+        for detector in detectors
+        if detector.files
+        and (problem := calibration_position_problem(detector.detector, detector.poni, detector.files[0]))
+    ]
     curves: dict[str, dict[str, tuple]] = {}
     for detector in detectors:
         per_role = {}
@@ -315,6 +325,7 @@ def estimate_solvent_scale(
             detector_alpha[name] = fit.alpha
     energy = curves[next(iter(curves))]["sample"][3]
 
+    stitch_factors: dict[str, float] = {}
     if {"Pil300K", "Eig1M"} <= set(curves):
         stitched = {}
         for role in ("sample", "solvent"):
@@ -323,6 +334,7 @@ def estimate_solvent_scale(
             scale, q_min, q_max, _n = scale_high_q_to_low_q(
                 np.column_stack([low_q, low_i, low_s]), np.column_stack([high_q, high_i, high_s]), DEFAULT_OVERLAP_Q_MAX
             )
+            stitch_factors[role] = float(scale)
             join = 0.5 * (q_min + q_max)
             keep_low, keep_high = low_q <= join, high_q > join
             q = np.concatenate([low_q[keep_low], high_q[keep_high]])
@@ -355,4 +367,10 @@ def estimate_solvent_scale(
         exponent=fit.exponent,
         exponent_fitted=fit.exponent_fitted,
         reduced_chi2=fit.reduced_chi2,
+        stitch_ratio=(
+            stitch_factors["sample"] / stitch_factors["solvent"]
+            if stitch_factors.get("solvent") and stitch_factors.get("sample")
+            else None
+        ),
+        calibration_warnings=calibration_warnings,
     )

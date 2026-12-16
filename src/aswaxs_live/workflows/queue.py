@@ -37,11 +37,13 @@ from aswaxs_live.reduction.stage_markers import (
     stage_state,
     stitching_input_record,
 )
+from aswaxs_live.reduction.geometry_checks import calibration_position_problem, stitch_ratio_problems
 from aswaxs_live.reduction.sequence import collect_files
 from aswaxs_live.reduction.stitching import (
     DEFAULT_OVERLAP_Q_MAX,
     StitchedAsaxsSettings,
     read_detector_group_averages,
+    stitch_factor_table,
     update_live_stitched_averages,
     write_stitched_asaxs_outputs,
 )
@@ -215,6 +217,44 @@ def preflight_task(task: TaskSpec) -> tuple[bool, str]:
     return True, "Ready"
 
 
+def _first_raw_file(task: TaskSpec, detector: str) -> Path | None:
+    """One raw file of *detector* (any: the detector does not move within a task)."""
+    selected = task.detector_files(detector)
+    if selected:
+        return selected[0]
+    try:
+        with os.scandir(task.detector_dir(detector)) as entries:
+            for entry in entries:
+                if entry.is_file() and entry.name.lower().endswith(".h5"):
+                    return Path(entry.path)
+    except OSError:
+        return None
+    return None
+
+
+def calibration_position_warnings(task: TaskSpec) -> list[str]:
+    """Warnings for PONI files calibrated at another detector position than the task's data."""
+    problems = []
+    for detector in task.active_detectors():
+        poni, _mask = _detector_calibration(task, detector)
+        problem = calibration_position_problem(detector, poni, _first_raw_file(task, detector))
+        if problem:
+            problems.append(problem)
+    return problems
+
+
+def stitch_warnings(task: TaskSpec) -> list[str]:
+    """Warnings for samples whose WAXS stitch factor is far from their solvent's."""
+    if len(task.active_detectors()) < 2 or not task.asaxs_pairs:
+        return []
+    try:
+        factors = stitch_factor_table(task.combined_h5_path())
+    except OSError:
+        return []
+    pairs = [(pair.output_name, pair.sample_group, pair.solvent_group) for pair in task.asaxs_pairs]
+    return [f"stitching: {problem}" for problem in stitch_ratio_problems(factors, pairs)]
+
+
 def _calibration_file_problems(label: str, value: str) -> list[str]:
     path_text = str(value).strip()
     if not path_text:
@@ -371,6 +411,7 @@ def run_task(
         raise RuntimeError(message)
     task.output_path.mkdir(parents=True, exist_ok=True)
     warnings = _TaskWarnings(task, log)
+    warnings.extend(calibration_position_warnings(task))
     if redo:
         progress(0.02, "Preparing restart")
         _prepare_restart_outputs(task, log)
@@ -751,6 +792,7 @@ def _ensure_corrections(task: TaskSpec, warnings: _TaskWarnings, log: Callable[[
     if all(stage_state(combined, group) in _KEPT_STATES for group in groups):
         log(f"{task.task_name}: corrections kept ({combined.name})")
         warnings.note_kept(combined, "combined")
+        warnings.extend(stitch_warnings(task))
         if stage_state(combined, ASAXS_OUTPUTS_GROUP) is StageState.DONE:
             stored = read_input_record(combined, ASAXS_OUTPUTS_GROUP)
             if stored is None:
@@ -768,6 +810,7 @@ def _ensure_corrections(task: TaskSpec, warnings: _TaskWarnings, log: Callable[[
         log(f"{task.task_name}: writing final ASAXS and XAnos outputs")
         if not write_stitched_asaxs_outputs(combined, _stitched_asaxs_settings(task)):
             raise RuntimeError("Stitched ASAXS output was not written.")
+        warnings.extend(stitch_warnings(task))
     for group in groups:  # one history line for the stage, written with its last marker
         mark_stage_done(combined, group, "corrections", current, history=group == groups[-1])
     return True

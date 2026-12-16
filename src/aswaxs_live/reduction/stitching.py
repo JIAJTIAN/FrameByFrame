@@ -218,6 +218,25 @@ def read_stitched_group_averages(combined_h5_path: Path, num_groups: int) -> lis
     return sorted(rows, key=lambda item: (item.energy_index, item.group_index))
 
 
+def stitch_factor_table(combined_h5_path: Path) -> dict[tuple[int, int], float]:
+    """(energy index, group) -> factor applied to the WAXS segment of that stitched curve."""
+    factors: dict[tuple[int, int], float] = {}
+    if not combined_h5_path.exists():
+        return factors
+    with h5py.File(combined_h5_path, "r") as handle:
+        curves = handle.get("/entry/stitched_averages/curves")
+        if curves is None:
+            return factors
+        for name in curves:
+            attrs = curves[name].attrs
+            try:
+                key = (int(attrs["energy_index"]), int(attrs["group_index"]))
+                factors[key] = float(attrs["high_q_scale_factor"])
+            except (KeyError, TypeError, ValueError):
+                continue
+    return factors
+
+
 def read_detector_group_averages(detector_h5_path: Path, detector: str) -> list[object]:
     """Convert one detector analysis HDF5 into reducer-compatible GroupAverage rows."""
     from aswaxs_live.reduction.aswaxs_sequence import GroupAverage  # pylint: disable=import-outside-toplevel

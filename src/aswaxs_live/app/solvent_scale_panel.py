@@ -8,6 +8,7 @@ the value (and the equivalent sample thickness) before the task runs.
 
 from __future__ import annotations
 
+import html
 from typing import Callable
 
 from aswaxs_live.app.qt import QtCore, QtWidgets, Signal, Slot
@@ -18,6 +19,7 @@ from aswaxs_live.reduction.solvent_scale import (
     SolventScaleEstimate,
     estimate_solvent_scale,
 )
+from aswaxs_live.reduction.geometry_checks import stitch_ratio_problem
 from aswaxs_live.workflows.task import TaskSpec
 
 
@@ -320,7 +322,16 @@ class SolventScalePanel(QtWidgets.QGroupBox):
                 f"On each detector's own curves: {others}. The stitched value is the one the correction uses: "
                 "stitching rescales each group's WAXS onto its SAXS."
             )
-        if estimate.alpha < 0.95 or estimate.alpha > 1.05:
+        stitch_problem = (
+            stitch_ratio_problem(getattr(self, "_pair_name", "") or "This sample", estimate.stitch_ratio)
+            if estimate.stitch_ratio is not None
+            else None
+        )
+        for problem in estimate.calibration_warnings:
+            lines.append(f"<span style='color:#b00020'><b>Warning:</b> {html.escape(problem, quote=False)}</span>")
+        if stitch_problem:
+            lines.append(f"<span style='color:#b00020'><b>Warning:</b> {html.escape(stitch_problem, quote=False)}</span>")
+        elif estimate.alpha < 0.95 or estimate.alpha > 1.05:
             lines.append("alpha differs from 1 by more than 5%: check the pair's groups, bubbles or the cell position.")
         self.result_label.setText("<br>".join(lines))
         self.use_thickness_button.setEnabled(True)

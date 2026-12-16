@@ -98,6 +98,13 @@ Set a **PONI file** and **Mask file** for each active detector. The PONI file en
 
 **Common settings** — sample and glassy-carbon capillary thickness (used for transmission correction and absolute calibration), and the CPU core budget for parallel reduction.
 
+**Calibration checks (6.15.0)** — two warnings point at a PONI or mask that does not belong to the data ("maybe check the PONI or mask file"); neither blocks the task:
+
+- *Detector position.* The calibrant frames saved next to a PONI (`<PONI folder>/<detector>/*.h5`) record where the detector stood (`WD_X/Y/Z/RY` for Eig1M, `SD_X/Y/Z` for Pil300K). When none of them matches the position in the task's raw data, the warning names the positions that differ. It appears when a task is added or updated, at the start of the run (queue log), in the solvent-scale estimate, and in the Online 1-D Reducer's *Test with Raw File*. Without calibrant frames next to the PONI nothing is said.
+- *Stitch factors.* Both detectors see the same frames, so the factor that puts each group's WAXS curve on its SAXS curve should be nearly the same for every group. When a sample's factor is more than 2× (or less than ½) its solvent's (median over energies), the detectors disagree in the overlap for that sample, and the solvent scale and the WAXS part of the result are not reliable. Shown after the corrections and in the solvent-scale estimate.
+
+Example: Er_ASWAXS_1 was reduced with a WAXS PONI calibrated at WD_Z = 1000 mm, but the data were taken at WD_Z = 600 mm. The samples' stitch factors came out 4–18× the solvent's and the fitted solvent scale 3–13. With the right PONI the scale is 1.0–1.1, and with SPDS on both detectors the stitch factor is the same for all ten groups.
+
 ---
 
 ### Step 5 — Samples & Finish
