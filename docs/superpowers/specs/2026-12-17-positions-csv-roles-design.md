@@ -61,4 +61,4 @@ retyped. Goal: no retyping, no group-number mistakes.
 ## Left to the builder
 
 - Start folder of the file dialog, message wording, test layout.
-- Version: 6.19.0 (the monitor-offset work moves to the next minor).
+- Version: 6.20.0 (6.19.0 is the online image Mask option; monitor-offset work moves to the next minor).

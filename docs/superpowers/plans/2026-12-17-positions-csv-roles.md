@@ -14,7 +14,7 @@
 
 - Rows whose role is Skip/Inlet/Outlet/Channel/Observation/Interpolated get no group. The other rows are numbered 1…N in CSV order, and N becomes the group count. The role comes from the CSV `role` column, with no guessing from names.
 - The CSV is only read. No change to the sample-stage app, the plan, or the reduction.
-- Run on `main` only; keep existing uncommitted work; version 6.19.0 in `src/aswaxs_live/__init__.py`.
+- Run on `main` only; keep existing uncommitted work; version 6.20.0 in `src/aswaxs_live/__init__.py`.
 - Interpreter: `C:\Users\jiajtian\AppData\Local\anaconda3\envs\pydm-env\python.exe`; tests `-m pytest -q -p no:warnings tests`; Qt tests use `QT_QPA_PLATFORM=offscreen`.
 - Commit when done; do not push.
 
@@ -104,7 +104,7 @@
 - [ ] **Step 2: Run, expect failure**
   Run: `QT_QPA_PLATFORM=offscreen <pydm-env python> -m pytest -q -p no:warnings tests/test_positions_csv_dialog.py`
 
-- [ ] **Step 3: Implement** the interfaces above, bump the version to `6.19.0`, and add a README item: "Positions CSV (6.19.0): Load Positions CSV… fills the rack from the sample-stage CSV: row n = group n, roles from the role column."
+- [ ] **Step 3: Implement** the interfaces above, bump the version to `6.20.0`, and add a README item: "Positions CSV (6.20.0): Load Positions CSV… fills the rack from the sample-stage CSV: row n = group n, roles from the role column."
 
 - [ ] **Step 4: Run the new tests, then the full suite**
   Expected: all pass (401 + new).
@@ -116,4 +116,4 @@
   - Then mark PTFE as Skip in the copy: group count 14, samples at 3–12, Hexane 13, empty 14.
   - Load the unedited original: all 15 rows come in as Sample, and nothing crashes.
 
-- [ ] **Step 6: Commit** the modified files by path: `6.19.0: Load Positions CSV fills sample roles from the sample-stage CSV`.
+- [ ] **Step 6: Commit** the modified files by path: `6.20.0: Load Positions CSV fills sample roles from the sample-stage CSV`.
