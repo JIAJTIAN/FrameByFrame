@@ -3886,6 +3886,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
                     f"Solvent scale: sample/solvent thickness {task.capillary_thickness:g}/{task.solvent_thickness:g} "
                     f"= {task.thickness_ratio:.4f}"
                     if task.solvent_scale_mode == "thickness"
+                    else "Solvent scale: none (solvent subtracted as measured, alpha = 1)"
+                    if task.solvent_scale_mode == "none"
                     else f"Solvent scale: fixed alpha {task.solvent_scale:.4f}"
                 )
             ),

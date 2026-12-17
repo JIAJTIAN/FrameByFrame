@@ -79,6 +79,7 @@ class TaskSpec:
     # Solvent scale alpha: I_net = I_sample - alpha * I_solvent. "fit" fits one alpha per pair over
     # all energies (sample = alpha*solvent + P*q^-4 in the q window); solvent_scale is the Task
     # Builder's one-energy estimate and the fallback. "fixed" subtracts solvent_scale x solvent.
+    # "none" subtracts the solvent as measured (alpha = 1); solvent_scale is only kept for the form.
     solvent_scale_mode: str = "fit"
     solvent_scale: float = 1.0
     solvent_scale_q_min: float = 0.30
@@ -128,7 +129,9 @@ class TaskSpec:
         mode = str(self.solvent_scale_mode)
         return {
             "solvent_scale_mode": mode,
-            "solvent_scale": self.thickness_ratio if mode == "thickness" else float(self.solvent_scale),
+            "solvent_scale": (
+                self.thickness_ratio if mode == "thickness" else 1.0 if mode == "none" else float(self.solvent_scale)
+            ),
             "solvent_thickness": float(self.solvent_thickness),
             "solvent_scale_sets_thickness": bool(self.solvent_scale_sets_thickness) and mode == "fit",
             "solvent_scale_q_range": list(self.solvent_scale_q_range),

@@ -588,8 +588,8 @@ def task_corrections_record(task: TaskSpec, upstream_stage: str, upstream_record
 
 
 def _solvent_scale_record(task: TaskSpec) -> dict | None:
-    """None for the pre-6.13 behaviour (fixed 1.0), so older finished tasks show no difference."""
-    if task.solvent_scale_mode == "fixed" and float(task.solvent_scale) == 1.0:
+    """None for the pre-6.13 behaviour (fixed 1.0, or "none"), so older finished tasks show no difference."""
+    if task.solvent_scale_mode == "none" or (task.solvent_scale_mode == "fixed" and float(task.solvent_scale) == 1.0):
         return None
     return task.solvent_scale_settings()
 

@@ -126,11 +126,12 @@ The sample and solvent are not measured through exactly the same path, so the so
 
 $$I_\mathrm{net}(q) = S(q) - \alpha\,W(q), \qquad \sigma_\mathrm{net}^2 = \sigma_S^2 + \alpha^2\sigma_W^2 + \sigma_\alpha^2 W^2$$
 
-$S$ and $W$ are the monitor-normalized sample and solvent curves. The Empty cell cancels, so $\alpha = 1$ is exactly the old $(S-E)-(W-E)$. The **Solvent Scale** box under the group roles has three modes:
+$S$ and $W$ are the monitor-normalized sample and solvent curves. The Empty cell cancels, so $\alpha = 1$ is exactly the old $(S-E)-(W-E)$. The **Solvent Scale** box under the group roles has four modes:
 
 - **Global fit (all energies)**, the default for new tasks. $\alpha$ comes from the high-q window (default 0.30–0.55 Å⁻¹), where the particle term should be a power law. One $\alpha$ is shared by all energies, and each energy gets its own $P_E$:
   $$S_E(q) = \alpha\,W_E(q) + P_E\,q^{-n}$$
   The weighted linear least-squares fit runs on the curves that are actually subtracted (the stitched SAXS+WAXS curves when both detectors are used). This works without a solvent peak. If no energy has 10 points in the window, the setup value is used and the run says so.
+- **No scaling (α = 1)** (6.19.1) — the solvent is subtracted as measured; nothing is fitted and the α field is locked at 1. The value typed before comes back when you switch to another mode.
 - **Fixed** — the value entered (1.0 = no scaling). Tasks saved before 6.13.0 load as Fixed 1.0.
 - **From thicknesses** — $\alpha$ = Sample thickness ÷ Solvent thickness.
 

@@ -222,3 +222,58 @@ def test_builder_panel_round_trip_and_estimate(tmp_path, monkeypatch) -> None:
     panel.set_settings({"solvent_scale_mode": "thickness", "solvent_thickness": 0.15})
     assert panel.alpha_spin.value() == pytest.approx(window.capillary_spin.value() / 0.15, abs=1e-4)
     window.close()
+
+
+# ---- "No scaling" mode (6.19.1) ---------------------------------------------------
+
+def test_no_scaling_mode_subtracts_the_solvent_as_measured() -> None:
+    averages = _averages(1.07)
+    outputs = _outputs(_args(solvent_scale_mode="none", solvent_scale=1.3, solvent_thickness=0.12), averages)
+    sample, solvent = averages[2].avg_intensity, averages[1].avg_intensity
+    np.testing.assert_array_equal(outputs[0].I, sample - solvent)  # no fit, the typed 1.3 is ignored
+    meta = outputs[0].metadata
+    assert meta["solvent_scale_mode"] == "none" and meta["solvent_scale_factor"] == 1.0
+    assert meta["solvent_scale_status"] == "not scaled (alpha = 1)"
+    assert "solvent_scale_reduced_chi2" not in meta
+
+
+def test_no_scaling_task_passes_one_and_records_like_the_former_default() -> None:
+    task = _task(solvent_scale_mode="none", solvent_scale=1.3, solvent_scale_sets_thickness=True)
+    settings = task.solvent_scale_settings()
+    assert settings["solvent_scale"] == 1.0 and settings["solvent_scale_sets_thickness"] is False
+    assert "solvent_scale" not in task_corrections_record(task, "stitching", None)
+    assert task_from_json(task_to_json(task)).solvent_scale_mode == "none"
+
+
+def test_builder_panel_no_scaling_locks_alpha_and_keeps_the_typed_value(tmp_path, monkeypatch) -> None:
+    from aswaxs_live.app import dashboard
+    from aswaxs_live.app.qt import QtWidgets
+
+    monkeypatch.setattr(dashboard, "BUILDER_SETTINGS_PATH", tmp_path / "builder.json")
+    monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
+    QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+    window = dashboard.DashboardWindow()
+    panel = window.solvent_scale_panel
+    assert panel.mode_combo.findData("none") >= 0
+    panel.set_settings({"solvent_scale_mode": "fixed", "solvent_scale": 1.07})
+    panel.mode_combo.setCurrentIndex(panel.mode_combo.findData("none"))
+    assert panel.alpha_spin.value() == 1.0 and not panel.alpha_spin.isEnabled()
+    assert not panel.exponent_combo.isEnabled() and not panel.q_min_spin.isEnabled()
+    assert not panel.sets_thickness_check.isEnabled()
+    assert window.builder_task().solvent_scale_mode == "none"
+    assert window.builder_task().solvent_scale_settings()["solvent_scale"] == 1.0
+
+    estimate = ss.SolventScaleEstimate(alpha=1.069, sigma=0.002, space="stitched SAXS+WAXS", energy_index=1,
+                                       energy_kev=11.919, frames_per_group=10, detector_alpha={})
+    panel.show_estimate(estimate)  # an estimate is shown but does not change the locked 1
+    assert panel.alpha_spin.value() == 1.0 and "1.069" in panel.result_label.text()
+
+    saved = panel.settings()
+    panel.mode_combo.setCurrentIndex(panel.mode_combo.findData("fixed"))
+    assert panel.alpha_spin.value() == pytest.approx(1.069) and panel.alpha_spin.isEnabled()
+
+    panel.set_settings(saved)  # reload a "none" task: still locked, the kept value comes back on leaving
+    assert panel.mode_combo.currentData() == "none" and panel.alpha_spin.value() == 1.0
+    panel.mode_combo.setCurrentIndex(panel.mode_combo.findData("fit"))
+    assert panel.alpha_spin.value() == pytest.approx(1.069)
+    window.close()

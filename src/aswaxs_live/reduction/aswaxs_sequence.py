@@ -368,9 +368,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--solvent-scale-mode",
-        choices=("fixed", "fit", "thickness"),
+        choices=("fixed", "fit", "thickness", "none"),
         default="fixed",
-        help="fixed: subtract --solvent-scale x solvent. fit: fit one scale for all energies "
+        help="fixed: subtract --solvent-scale x solvent. none: subtract the solvent as measured (alpha = 1). fit: fit one scale for all energies "
         "(sample = alpha*solvent + P*q^-4 in --solvent-scale-q-range); --solvent-scale is the fallback. Default: fixed.",
     )
     parser.add_argument(
@@ -1715,6 +1715,8 @@ def apply_solvent_scale(args: argparse.Namespace, lookup: dict[tuple[int, int], 
     q_range = tuple(float(value) for value in (getattr(args, "solvent_scale_q_range", None) or DEFAULT_SOLVENT_SCALE_Q_RANGE))
     exponent = float(getattr(args, "solvent_scale_exponent", 4.0) or 0.0)
     solvent_thickness = getattr(args, "solvent_thickness", None)
+    if mode == "none":
+        fixed = 1.0
     if mode == "thickness":
         sample_thickness = getattr(args, "capillary_thickness", None)
         if solvent_thickness and sample_thickness:
@@ -1725,7 +1727,9 @@ def apply_solvent_scale(args: argparse.Namespace, lookup: dict[tuple[int, int], 
         "solvent_scale_mode": mode,
         "solvent_scale_factor": fixed,
         "solvent_scale_sigma": 0.0,
-        "solvent_scale_status": "sample thickness / solvent thickness" if mode == "thickness" else "fixed",
+        "solvent_scale_status": (
+            "sample thickness / solvent thickness" if mode == "thickness" else "not scaled (alpha = 1)" if mode == "none" else "fixed"
+        ),
         "solvent_scale_q_range": list(q_range),
         "solvent_scale_setup_value": fixed,
         "solvent_thickness": float(solvent_thickness) if solvent_thickness else None,

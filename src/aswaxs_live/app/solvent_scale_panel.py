@@ -102,11 +102,13 @@ class SolventScalePanel(QtWidgets.QGroupBox):
         form = QtWidgets.QFormLayout(self)
         self.mode_combo = QtWidgets.QComboBox()
         self.mode_combo.addItem("Global fit (all energies)", "fit")
+        self.mode_combo.addItem("No scaling (\u03b1 = 1)", "none")
         self.mode_combo.addItem("Fixed value", "fixed")
         self.mode_combo.addItem("From thicknesses (sample \u00f7 solvent)", "thickness")
         self.mode_combo.setToolTip(
             "Global fit: alpha is fitted for each sample over all energies when the task runs;\n"
             "the value below is used only if the fit is not possible (q window not measured).\n"
+            "No scaling: the solvent is subtracted as measured (alpha = 1); nothing is fitted.\n"
             "Fixed value: the value below is subtracted as is (1 = the solvent unscaled).\n"
             "From thicknesses: alpha = Sample thickness / Solvent thickness, both entered by hand."
         )
@@ -198,6 +200,9 @@ class SolventScalePanel(QtWidgets.QGroupBox):
         self.sets_thickness_check.toggled.connect(self._emit_changed)
         self.solvent_thickness_spin.valueChanged.connect(self.refresh_thickness_ratio)
         self.mode_combo.currentIndexChanged.connect(self._update_mode)
+        # Mode "none" shows alpha locked at 1; the value typed before is kept and comes back on leaving it.
+        self._previous_mode: object = None
+        self._kept_alpha: float | None = None
         self._update_mode()
 
     @staticmethod
@@ -217,11 +222,18 @@ class SolventScalePanel(QtWidgets.QGroupBox):
     def _update_mode(self, *_args) -> None:
         mode = self.mode_combo.currentData()
         fit = mode == "fit"
+        if mode == "none" and self._previous_mode != "none":
+            self._kept_alpha = float(self.alpha_spin.value())
+            self.alpha_spin.setValue(1.0)
+        elif mode != "none" and self._previous_mode == "none" and self._kept_alpha is not None:
+            self.alpha_spin.setValue(self._kept_alpha)
+        self._previous_mode = mode
         self.alpha_spin.setPrefix("fallback " if fit else "")
         self.alpha_spin.setReadOnly(mode == "thickness")
+        self.alpha_spin.setEnabled(mode != "none")
         self.sets_thickness_check.setEnabled(fit)
         for widget in (self.exponent_combo, self.q_min_spin, self.q_max_spin):
-            widget.setEnabled(mode != "thickness")
+            widget.setEnabled(mode not in ("thickness", "none"))
         self.refresh_thickness_ratio()
 
     @Slot()
@@ -235,7 +247,9 @@ class SolventScalePanel(QtWidgets.QGroupBox):
     def settings(self) -> dict[str, object]:
         return {
             "solvent_scale_mode": str(self.mode_combo.currentData()),
-            "solvent_scale": float(self.alpha_spin.value()),
+            "solvent_scale": float(
+                self._kept_alpha if self.mode_combo.currentData() == "none" and self._kept_alpha is not None else self.alpha_spin.value()
+            ),
             "solvent_scale_q_min": float(min(self.q_min_spin.value(), self.q_max_spin.value())),
             "solvent_scale_q_max": float(max(self.q_min_spin.value(), self.q_max_spin.value())),
             "solvent_scale_exponent": float(self.exponent_combo.currentData()),
@@ -245,8 +259,9 @@ class SolventScalePanel(QtWidgets.QGroupBox):
 
     def set_settings(self, values: dict) -> None:
         mode = str(values.get("solvent_scale_mode", "fit"))
-        self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(mode)))
+        self._previous_mode = None  # the loaded alpha is the value to keep if the mode is "none"
         self.alpha_spin.setValue(float(values.get("solvent_scale", 1.0) or 1.0))
+        self.mode_combo.setCurrentIndex(max(0, self.mode_combo.findData(mode)))
         self.q_min_spin.setValue(float(values.get("solvent_scale_q_min", DEFAULT_Q_RANGE[0])))
         self.q_max_spin.setValue(float(values.get("solvent_scale_q_max", DEFAULT_Q_RANGE[1])))
         exponent = float(values.get("solvent_scale_exponent", 4.0))
@@ -304,7 +319,9 @@ class SolventScalePanel(QtWidgets.QGroupBox):
     def show_estimate(self, estimate: SolventScaleEstimate) -> None:
         self.last_estimate = estimate
         self.estimate_button.setEnabled(True)
-        if self.mode_combo.currentData() != "thickness":
+        if self.mode_combo.currentData() == "none":
+            self._kept_alpha = round(estimate.alpha, 4)  # shown below; alpha stays 1 in this mode
+        elif self.mode_combo.currentData() != "thickness":
             self.alpha_spin.setValue(round(estimate.alpha, 4))
         thickness = float(self.solvent_thickness_spin.value())
         energy = f" ({estimate.energy_kev:.4f} keV)" if estimate.energy_kev else ""
