@@ -37,6 +37,8 @@ from .config import OnlineConfig
 DEFAULT_V6_ROOT = Path(__file__).resolve().parents[4]
 ONLINE_UNIT = "q_A^-1"
 READY_RETRY_DELAYS = (0.05, 0.1, 0.2, 0.4)
+# An Eiger gap pixel (uint32 max, 4294967295) after the reader's float32 conversion.
+GAP_PIXEL_FLOAT = float(np.float32(np.iinfo(np.uint32).max))
 _REDUCTION_MODULE = "aswaxs_live.reduction.aswaxs_sequence"
 
 
@@ -274,7 +276,7 @@ class OnlineReductionEngine(QtCore.QObject):
             plan.seen.add(path)
             plan.frames += 1
             saved = self._record(plan, calibration, path, raw_energy_kev, integration_energy, monitor_value, q, intensity, sigma, image.shape)
-            self._emit_image_preview(detector, image, path, plan)
+            self._emit_image_preview(detector, image, path, plan, calibration.mask)
             self.curve_ready.emit(
                 {
                     "detector": detector,
@@ -357,17 +359,22 @@ class OnlineReductionEngine(QtCore.QObject):
             return False
         return True
 
-    def _emit_image_preview(self, detector: str, image: np.ndarray, path: Path, plan: _Plan) -> None:
+    def _emit_image_preview(
+        self, detector: str, image: np.ndarray, path: Path, plan: _Plan, mask: np.ndarray | None = None
+    ) -> None:
         values = np.asarray(image)
         row_step = max(1, int(np.ceil(values.shape[0] / 700)))
         column_step = max(1, int(np.ceil(values.shape[1] / 700)))
         sampled = values[::row_step, ::column_step]
         preview = np.asarray(sampled, dtype=np.float32)
+        # Gap / dead pixels carry the type's largest value (Eiger uint32: 4294967295); as NaN they are
+        # left out of the auto colour range and drawn blank instead of as the brightest pixels.
+        # read_frame_inputs hands the image over as float32, where that value reads 4294967296.
         if np.issubdtype(sampled.dtype, np.unsignedinteger):
-            # Gap / dead pixels carry the type's largest value (Eiger: 4294967295); as NaN they are
-            # left out of the auto colour range and drawn blank instead of as the brightest pixels.
             preview[sampled == np.iinfo(sampled.dtype).max] = np.nan
-        metadata = {
+        else:
+            preview[preview >= GAP_PIXEL_FLOAT] = np.nan
+        metadata: dict[str, object] = {
             "sequence_index": plan.frames,
             "energy_index": 1,
             "group_index": plan.frames,
@@ -375,6 +382,9 @@ class OnlineReductionEngine(QtCore.QObject):
             "source_path": str(path),
             "experiment_title": plan.title,
         }
+        # The integration mask (True = masked), sampled like the image, for the plotter's Mask option.
+        if mask is not None and np.shape(mask) == values.shape[:2]:
+            metadata["mask"] = np.asarray(mask, dtype=bool)[::row_step, ::column_step].copy()
         self.image_ready.emit(detector, preview, metadata)
 
     def _close_plan(self, detector: str) -> Path | None:

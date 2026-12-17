@@ -267,6 +267,8 @@ The list of saved plan files is kept in `%APPDATA%\FrameByFrame\online_reducer_h
 
 **Detector image range (6.17.0).** Above the images, each detector has an intensity-range box: **Auto** (default) scales each new image from its lowest to its highest pixel and shows that range in the boxes; untick it to type a fixed **Min** / **Max** in counts, which then applies to every following image (the colour scale stays logarithmic). Max ≤ Min turns the boxes red and keeps the current scale. The setting is remembered between sessions. Gap and dead pixels (the largest value of an unsigned detector type, e.g. 4294967295 on the Eiger) are drawn blank and left out of the auto range; before, they set the top of the scale and the WAXS image looked black.
 
+**Detector image mask (6.19.0).** Each detector's image box also has a **Mask** drop-down for the mask the reducer integrates with: **Off** (default) shows the image as recorded, **Hide** draws masked pixels blank, **Shade** tints them cyan over the image so you can check that the mask lines up with the beamstop and module gaps. With Hide or Shade the Auto range comes from the unmasked pixels only, so a hot pixel under the mask no longer sets the scale. The drop-down is greyed out until an image arrives with its mask, and the choice is remembered between sessions.
+
 **Setup inputs (6.14.0).** Each input checks what it can as you type, and **Save & Close Setup** and **Start** check the rest before anything runs:
 
 - **PONI** and **Mask**: Browse offers only `*.poni` files and only `*.msk *.edf *.npy` masks. It opens next to the calibration file already chosen. A field with a missing file or the wrong file type is outlined red. Paths pasted from Explorer's *Copy as path* (with quotes) are accepted.

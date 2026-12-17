@@ -806,12 +806,17 @@ class MainWindow(QtWidgets.QMainWindow):
         active_tab = settings.value("active_tab", 0, type=int)
         browser_visible = settings.value("browser_visible", True, type=bool)
         image_range = settings.value("image_range", "")
+        image_mask = settings.value("image_mask", "")
         settings.endGroup()
-        if image_range:
-            try:
-                self.analysis_workspace.restore_image_range_state(json.loads(str(image_range)))
-            except ValueError:
-                pass
+        for text, restore in (
+            (image_range, self.analysis_workspace.restore_image_range_state),
+            (image_mask, self.analysis_workspace.restore_image_mask_state),
+        ):
+            if text:
+                try:
+                    restore(json.loads(str(text)))
+                except ValueError:
+                    pass
         if geometry:
             self.restoreGeometry(geometry)
         if splitter_state:
@@ -827,6 +832,7 @@ class MainWindow(QtWidgets.QMainWindow):
         settings.setValue("active_tab", self.analysis_workspace.tabs.currentIndex())
         settings.setValue("browser_visible", self.analysis_workspace.browser_button.isChecked())
         settings.setValue("image_range", json.dumps(self.analysis_workspace.image_range_state()))
+        settings.setValue("image_mask", json.dumps(self.analysis_workspace.image_mask_state()))
         settings.endGroup()
 
     def closeEvent(self, event) -> None:

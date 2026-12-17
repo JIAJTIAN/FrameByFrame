@@ -7,6 +7,7 @@ import numpy as np
 from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets, Signal, Slot
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
+from matplotlib.colors import ListedColormap
 from matplotlib.figure import Figure
 
 from aswaxs_live.tools.iq_viewer.qc_widget import FrameStabilityWidget
@@ -40,6 +41,12 @@ DISPLAY_INTERVAL_MS = 250
 PLOT_LIMIT = 100
 WAITING_COLOR = "#8a94a3"
 FAILED_COLOR = "#b42318"
+# Detector image Mask option: the integration mask (sent with each image) shown or not.
+MASK_OFF = "Off"
+MASK_HIDE = "Hide"
+MASK_SHADE = "Shade"
+MASK_MODES = (MASK_OFF, MASK_HIDE, MASK_SHADE)
+MASK_SHADE_RGBA = (0.10, 0.75, 1.0, 0.45)  # cyan: stands out on the magma colour map
 
 
 class _LoaderSignals(QtCore.QObject):
@@ -106,9 +113,11 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self._live_files: set[str] = set()  # frames_1d files written by this session's reducer
         self._listed_files: set[str] = set()  # frames_1d files whose rows are in the store
         self._loaders: list[_PlanFileLoader] = []
-        self._pending_images: dict[str, tuple[np.ndarray, str]] = {}
+        self._pending_images: dict[str, tuple[np.ndarray, str, np.ndarray | None]] = {}
         self._image_artists: dict[str, object] = {}
-        self._last_images: dict[str, tuple[np.ndarray, str]] = {}  # redrawn when the range changes
+        self._mask_artists: dict[str, object] = {}
+        # Redrawn when the range or the mask option changes.
+        self._last_images: dict[str, tuple[np.ndarray, str, np.ndarray | None]] = {}
         self._display_timer = QtCore.QTimer(self)
         self._display_timer.setSingleShot(True)
         self._display_timer.setInterval(DISPLAY_INTERVAL_MS)
@@ -322,7 +331,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         return page
 
     def _image_range_bar(self) -> QtWidgets.QWidget:
-        """Per detector: Auto, or a fixed Min/Max in counts (the image is shown on a log scale)."""
+        """Per detector: Auto or a fixed Min/Max in counts (log colour scale), and the Mask option."""
         bar = QtWidgets.QWidget()
         layout = QtWidgets.QHBoxLayout(bar)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -330,8 +339,9 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.image_range_auto: dict[str, QtWidgets.QCheckBox] = {}
         self.image_range_min: dict[str, QtWidgets.QDoubleSpinBox] = {}
         self.image_range_max: dict[str, QtWidgets.QDoubleSpinBox] = {}
+        self.image_mask_boxes: dict[str, QtWidgets.QComboBox] = {}
         for detector in DETECTOR_COLUMNS:
-            box = QtWidgets.QGroupBox(f"{DETECTOR_LABELS[detector]} intensity range ({detector})")
+            box = QtWidgets.QGroupBox(f"{DETECTOR_LABELS[detector]} image ({detector})")
             row = QtWidgets.QHBoxLayout(box)
             row.setContentsMargins(6, 2, 6, 2)
             auto = QtWidgets.QCheckBox("Auto")
@@ -351,6 +361,19 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
                 row.addWidget(spin)
                 spins.append(spin)
             row.insertWidget(0, auto)
+            mask_combo = QtWidgets.QComboBox()
+            mask_combo.addItems(MASK_MODES)
+            mask_combo.setToolTip(
+                "The reducer's mask on this image.\n"
+                "Off: image as recorded. Hide: masked pixels blank. Shade: masked pixels tinted.\n"
+                "Hide and Shade take the Auto range from the unmasked pixels."
+            )
+            mask_combo.setEnabled(False)  # until an image arrives with a mask
+            mask_combo.currentTextChanged.connect(lambda _text, d=detector: self._redraw_last_image(d))
+            row.addSpacing(12)
+            row.addWidget(QtWidgets.QLabel("Mask"))
+            row.addWidget(mask_combo)
+            self.image_mask_boxes[detector] = mask_combo
             row.addStretch(1)
             low, high = spins
             low.setEnabled(False)
@@ -408,14 +431,36 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.image_range_max[detector].setStyleSheet(style)
         if invalid:
             return
+        self._redraw_last_image(detector)
+
+    def _redraw_last_image(self, detector: str) -> None:
         last = self._last_images.get(detector)
         if last is not None:
             self._draw_detector_image(detector, *last)
+
+    def image_mask_mode(self, detector: str) -> str:
+        return self.image_mask_boxes[detector].currentText()
+
+    def set_image_mask_mode(self, detector: str, mode: str) -> None:
+        if mode in MASK_MODES:
+            self.image_mask_boxes[detector].setCurrentText(mode)  # redraws through the signal
+
+    def image_mask_state(self) -> dict[str, str]:
+        return {detector: self.image_mask_mode(detector) for detector in DETECTOR_COLUMNS}
+
+    def restore_image_mask_state(self, state: object) -> None:
+        if not isinstance(state, dict):
+            return
+        for detector in DETECTOR_COLUMNS:
+            mode = state.get(detector)
+            if isinstance(mode, str) and mode in MASK_MODES:
+                self.set_image_mask_mode(detector, mode)
 
     def _build_image_axes(self) -> None:
         """One image panel per detector of the current mode."""
         self.image_figure.clear()
         self._image_artists.clear()
+        self._mask_artists.clear()
         self.image_views = {detector: [] for detector in DETECTOR_COLUMNS}
         axes = np.atleast_1d(self.image_figure.subplots(1, len(self._detectors)))
         for detector, axis in zip(self._detectors, axes):
@@ -754,7 +799,12 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
     @Slot(str, object, object)
     def update_detector_image(self, detector: str, image: object, metadata: object) -> None:
         info = dict(metadata)
-        self._pending_images[detector] = (np.asarray(image), curve_file_label(str(info.get("source_path", "")), detector))
+        mask = info.get("mask")
+        self._pending_images[detector] = (
+            np.asarray(image),
+            curve_file_label(str(info.get("source_path", "")), detector),
+            None if mask is None else np.asarray(mask, dtype=bool),
+        )
         self._schedule_display()
 
     def _schedule_display(self) -> None:
@@ -779,16 +829,23 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
                 self.plot_selected(switch_tab=False)
         if self._pending_images and self.tabs.currentIndex() == 1:
             pending, self._pending_images = self._pending_images, {}
-            for detector, (image, title) in pending.items():
-                self._draw_detector_image(detector, image, title)
+            for detector, (image, title, mask) in pending.items():
+                self._draw_detector_image(detector, image, title, mask)
 
-    def _draw_detector_image(self, detector: str, image: np.ndarray, title: str) -> None:
-        self._last_images[detector] = (image, title)
+    def _draw_detector_image(self, detector: str, image: np.ndarray, title: str, mask: np.ndarray | None = None) -> None:
+        self._last_images[detector] = (image, title, mask)
         counts = np.clip(np.asarray(image, dtype=float), 0.0, None)
         display = np.log1p(counts)
+        if mask is not None and mask.shape != display.shape:
+            mask = None  # not this image's mask
+        self.image_mask_boxes[detector].setEnabled(mask is not None)
+        mode = self.image_mask_mode(detector) if mask is not None else MASK_OFF
+        if mode == MASK_HIDE:
+            display[mask] = np.nan
         fixed = self.image_range(detector)
         if fixed is None:
-            finite = display[np.isfinite(display)]
+            in_range = np.isfinite(display) if mode == MASK_OFF else np.isfinite(display) & ~mask
+            finite = display[in_range]
             clim = (float(np.min(finite)), float(np.max(finite))) if finite.size else (0.0, 1.0)
             if self.image_range_auto[detector].isChecked():
                 # Show the auto range in the boxes, so unticking Auto starts from it.
@@ -807,6 +864,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
                 artist.set_clim(*clim)
             else:
                 axis.clear()
+                self._mask_artists.pop(detector, None)  # cleared with the axis
                 self._image_artists[detector] = axis.imshow(
                     display, origin="lower", cmap="magma", interpolation="nearest", aspect="equal",
                     vmin=clim[0], vmax=clim[1],
@@ -814,6 +872,20 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
                 axis.set_xlabel("Detector x (pixel)")
                 axis.set_ylabel("Detector y (pixel)")
                 figure.tight_layout()
+            overlay = self._mask_artists.get(detector)
+            if mode == MASK_SHADE:
+                # Only the masked pixels are drawn; the rest of the layer is transparent.
+                layer = np.ma.masked_array(np.ones(display.shape), mask=~mask)
+                if overlay is None:
+                    overlay = self._mask_artists[detector] = axis.imshow(
+                        layer, origin="lower", cmap=ListedColormap([MASK_SHADE_RGBA]),
+                        interpolation="nearest", aspect="equal", vmin=0.0, vmax=1.0,
+                    )
+                else:
+                    overlay.set_data(layer)
+                overlay.set_visible(True)
+            elif overlay is not None:
+                overlay.set_visible(False)
             axis.set_title(title)
             canvas.draw_idle()
 
