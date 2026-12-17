@@ -26,22 +26,26 @@ retyped. Goal: no retyping, no group-number mistakes.
 
 ## Design
 
-- **Group = row.** Row *n* of the CSV is group *n* (the plan visits the rows in
-  order). The `group` column is not used for numbering; a numeric `group` that
-  disagrees with the row number gives a warning.
-- **Role**, case-insensitive: Sample, Solvent, GC, Air, Empty, Skip map one-to-one.
-  Blank → Sample (the sample-stage app's own default). Its other roles (Standard,
-  Background, Inlet, Outlet, Channel, Observation, Interpolated) → Skip, with a
-  warning that counts them.
+- **New group numbers (user).** CSV row numbers are not group numbers. Rows whose
+  role is Skip, Inlet, Outlet, Channel, Observation or Interpolated are not measured
+  and get no group. The remaining rows are numbered 1, 2, 3… in CSV order. The
+  rack and the Task Builder's group count become that number; the load message
+  says when it changes (e.g. "15 groups from 17 rows; group count 13 → 15").
+- **Role**, case-insensitive: Sample, Solvent, GC, Air, Empty map one-to-one.
+  Blank → Sample (the sample-stage app's own default). Standard and Background
+  get a group number with role Skip, and a warning counts them.
 - **Name** → slot name, which becomes the output name for samples.
-- **solvent_group**: a number is a group number; text matching another row's name
-  (case-insensitive) is that row's group; blank → 0 ("nearest solvent", the rack
-  builder's existing rule); anything else → 0 with a warning.
-- **Reducer Pairs export** (`name, sample_group, solvent_group, …`) is also accepted:
-  each row is placed at its `sample_group`; other groups stay as they are in the
-  rack.
-- **Row count ≠ task group count:** the rack keeps the task's group count; extra
-  rows are dropped and missing groups become Skip; a warning says so.
+- **solvent_group**, resolved to the new group number:
+  - text matching another row's name (case-insensitive) → that row's group;
+  - a number matching another row's `group` column → that row's group;
+  - any other number → CSV row number (1-based, data rows);
+  - blank → 0 ("nearest solvent", the rack builder's existing rule);
+  - a reference to a left-out row, or to nothing → 0, with a warning.
+  The `group` column is otherwise only a label.
+- **Reducer Pairs export** (`name, sample_group, solvent_group, …`) is also accepted.
+  Its numbers are already group numbers: each row is placed at its `sample_group`,
+  other groups stay as they are in the rack, and the group count is unchanged
+  unless a number exceeds it.
 - UTF-8 with or without BOM; the CSV is only read.
 - **Where:** Visual Rack Builder File menu → "Load Positions CSV…", and a
   "Load Positions CSV…" button next to "Visual Rack Builder" on the samples page,
