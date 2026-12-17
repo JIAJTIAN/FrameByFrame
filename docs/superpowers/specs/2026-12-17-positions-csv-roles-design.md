@@ -26,10 +26,17 @@ retyped. Goal: no retyping, no group-number mistakes.
 
 ## Design
 
+- **Comment lines (user).** The CSV keeps only measurement positions; anything else is
+  commented out with `#`. Lines starting with `#` are ignored, except that before a
+  header has been found a `#` line naming `x`/`s_x` and `y`/`s_y` columns is the header
+  (the sample-stage app's own reader does the same). Row numbers count uncommented
+  data rows only.
 - **New group numbers (user).** CSV row numbers are not group numbers. Rows whose
   role is Skip, Inlet, Outlet, Channel, Observation or Interpolated are not measured
   and get no group. The remaining rows are numbered 1, 2, 3… in CSV order. The
-  rack and the Task Builder's group count become that number; the load message
+  rack and the Task Builder's group count become that number. An uncommented row with
+  one of those roles also gets a warning ("row N is Inlet: comment it out if it is not
+  measured"), since the plan would still move there if it is in the form; the load message
   says when it changes (e.g. "15 groups from 17 rows; group count 13 → 15").
 - **Role**, case-insensitive: Sample, Solvent, GC, Air, Empty map one-to-one.
   Blank → Sample (the sample-stage app's own default). Standard and Background

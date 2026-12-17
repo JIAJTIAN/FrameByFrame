@@ -56,6 +56,8 @@
 - [ ] **Step 1: Write the failing tests** (write CSVs to `tmp_path`)
   - `test_rows_become_groups_in_order`: Bluesky header `name,s_x,s_y,s_z,role,layout,group,solvent_group,note`. Rows: GC/GC, Air/Air, Hexane/Solvent, s1/Sample with solvent `Hexane`, Empty Capillary/Empty. Result: roles `["GC","Air","Solvent","Sample","Empty"]`, names match, `positions[3]["solvent_group"] == 3`, `warnings == []`, `group_rows == [1,2,3,4,5]`.
   - `test_left_out_rows_renumber_groups`: rows Screen/Skip, GC/GC, Inlet-1/Inlet, Hexane/Solvent, s1/Sample with solvent `Hexane`, Obs/Observation, s2/Sample with solvent `4` (CSV row 4 = Hexane). Result: 4 groups `["GC","Solvent","Sample","Sample"]`, `group_rows == [2,4,5,7]`, both samples have `solvent_group == 2`, `rows_read == 7`.
+  - `test_comment_lines_are_ignored`: a `# made with sample stage` first line, a `#name,s_x,s_y,s_z,role,layout,group,solvent_group,note` header, a commented-out position row `#PTFE,-44.5,11.4,23.4,Sample,…` between GC and s1 → PTFE is not read, s1 is group 3, and a solvent row-number reference counts data rows only.
+  - `test_uncommented_non_measured_role_warns`: a data row with role `Inlet` gets no group and a warning containing `"comment it out"`.
   - `test_solvent_number_matches_group_column_first`: Hexane's `group` column is `S1`; s1's `solvent_group` is `S1` → Hexane's new group. A numeric `group` value `9` on Hexane with s1 `solvent_group` `9` → Hexane, not CSV row 9.
   - `test_reference_to_left_out_row_warns`: s1 `solvent_group` `Screen` (a Skip row) → `0` plus a warning containing `"Screen"`.
   - `test_blank_role_is_sample_standard_is_skip_group`: blank role → `"Sample"`; `Standard`, `Background` get a group with role `"Skip"`; one warning containing `"2"`.
@@ -69,7 +71,7 @@
   Run: `QT_QPA_PLATFORM=offscreen <pydm-env python> -m pytest -q -p no:warnings tests/test_positions_csv.py`
 
 - [ ] **Step 3: Implement `read_positions_csv`**
-  - Open with `encoding="utf-8-sig"` and use `csv.DictReader`.
+  - Open with `encoding="utf-8-sig"`; drop `#` lines (taking a `#` line as the header only when no header has been found and it names x/y columns), then use `csv.DictReader` on the rest.
   - Header keys are canonicalised as lower case with spaces/dashes → `_`.
   - Reducer Pairs format = the header has `sample_group`.
   - Role match is case-insensitive.
