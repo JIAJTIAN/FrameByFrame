@@ -227,3 +227,19 @@ def test_selected_curves_kind_and_scale(app, tmp_path: Path) -> None:
     assert corrected.energy_kev == pytest.approx(11.8)
     stitched = panel.curve_for_record(by_path[("/entry/stitched_averages/curves/curve_0001", None)])
     assert stitched.absolute_scale is None
+
+
+def test_plot_label_uses_the_tree_names(app, tmp_path: Path) -> None:
+    """The legend reads like the tree ("Au · 11.9000 keV  (#001)"), not the long HDF5 label."""
+    panel = _open(_asaxs_file(tmp_path))
+    final = next(r for r in panel.curves if r.group_path == "/entry/asaxs_outputs/Au/corrected_I_q_E")
+    assert panel.curve_for_record(final).label == "Au · 11.9000 keV  (#001)"
+    stitched = next(r for r in panel.curves if "stitched_averages" in r.group_path and r.group_index == 1)
+    assert panel.curve_for_record(stitched).label == "Stitched group averages · Group 1 · GC · 11.9000 keV"
+
+
+def test_plot_label_names_the_file_when_several_are_open(app, tmp_path: Path) -> None:
+    panel, _a, _b = _loaded(tmp_path)
+    labels = {panel.curve_for_record(r).label for r in panel.curves}
+    assert any(label.startswith("film_analysis | ") for label in labels)
+    assert any(label.startswith("air_analysis | ") for label in labels)

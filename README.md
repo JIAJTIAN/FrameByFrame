@@ -187,7 +187,7 @@ References: Porod's law ([overview](https://en.wikipedia.org/wiki/Porod's_law), 
 
 Each command has one home (6.11.1):
 
-- **Menu bar** — application-level only. **File** (the queue file): New Queue (Ctrl+Shift+N), Open Queue… (Ctrl+O), Save Queue (Ctrl+S), Save Queue As… (Ctrl+Shift+S), Recover Completed Results…, Clear Queue, Exit (Ctrl+Q). **Analysis**: Review Frame Outliers…, Send to XAnoS Components, HDF5 I-q Plot Viewer (Ctrl+I), HDF5 Metadata, Open Output Folder. **Tools**: pyFAI PONI / Mask Setup, Online 1-D Reducer, Sample Position / Pair Planner, XAnoS Components, XModFit, Settings…. **Help**.
+- **Menu bar** — application-level only. **File** (the queue file): New Queue (Ctrl+Shift+N), Open Queue… (Ctrl+O), Save Queue (Ctrl+S), Save Queue As… (Ctrl+Shift+S), Recover Completed Results…, Clear Queue, Exit (Ctrl+Q). **Analysis**: Review Frame Outliers…, Send to XAnoS Components, HDF5 I-q Plot Viewer (Ctrl+I), HDF5 Metadata, Open Output Folder. **Tools**: pyFAI PONI / Mask Setup, Online 1-D Reducer (the I-q Plot Viewer and the Online 1-D Reducer open the same FrameByFrame Viewer window, 6.22.0), Sample Position / Pair Planner, XAnoS Components, XModFit, Settings…. **Help**.
 - **Toolbar** — the everyday commands in workflow order: New Task (Ctrl+N), Edit Task | Start Queue (F5), Stop (Shift+F5), Redo Analysis | I-q Viewer, Frame Outliers, Output Folder. Stop is active only while the queue runs.
 - **Queue right-click menu** — everything about the selected task(s): Edit Task (Ctrl+E), Run Task (Ctrl+F5), Redo Analysis, Review Frame Outliers, Send to XAnoS, Open Output Folder, Copy / Paste / Duplicate (Ctrl+C / Ctrl+V / Ctrl+D), Move Up / Down (Ctrl+↑ / Ctrl+↓), Set Status…, Delete Task (Del, last).
 - **Tabs** — Task Builder (Ctrl+1) and Dashboard (Ctrl+2).
@@ -251,7 +251,45 @@ The right panel of the dashboard plots I(q) curves for the selected task as it r
 
 The **Tools** menu at the top of the dashboard opens additional utilities without leaving the application.
 
-### HDF5 I(q) Viewer
+### FrameByFrame Viewer (6.22.0): live curves and HDF5 files in one window
+
+**Online 1-D Reducer** and **HDF5 I-q Plot Viewer** (Ctrl+I) now open the same window. The live Setup panel stays under File → Acquisition Setup…; listening to the detectors works as before. From the Dashboard with a task selected, the task's output files are added to the Files list.
+
+The left column has three lists. One selection runs across them: **Plot Selected** plots everything selected in all three.
+
+- **Live**: one node per Bluesky plan, SAXS/WAXS paired by file name, as before. Saved plans (`*_frames_1d.h5`) stay listed here, and a frames_1d file opened under Files also lands here.
+- **Files**: any HDF5 opened with **Open… → HDF5 Files… / Folder…** (or File → Open HDF5…). The viewer works out what each file is:
+  - analysis.h5 results appear in the section tree described below;
+  - saved Processed files go to Processed;
+  - raw detector frames are listed by experiment folder, SAXS and WAXS of one exposure on one row.
+  - A file that is none of these is named in the status line with the reason.
+- **Processed**: curves made in this session with **Average** or **Subtract & Keep**. Each one remembers its inputs, the background and the factor (see the tooltip). **Save…** writes them all to one HDF5 file, which Open… reads back. Closing the window with unsaved Processed curves asks first.
+
+**Background.** Select a curve in any list and press **Background**. The background bar under the plot names it and holds the factor (default 0.99, plotted = curve − factor × background). Every later plot is shown minus the background until **Clear**, including the live view with Follow Latest on.
+
+There is one background slot each for SAXS, WAXS and Combined (stitched analysis.h5) curves. Selecting a SAXS and a WAXS curve together fills both slots. A curve uses the background of its own kind. If that slot is empty and only one background is set, that one is used and the status line says so.
+
+Live, raw and frames_1d curves are I/monitor, while analysis.h5 curves are corrected further. Mixing the two levels is allowed as a quick look, with a warning in the status line.
+
+**Average** puts the mean of the selection into Processed, one curve per detector: $\bar I=\frac{1}{N}\sum I_i$, $\sigma_{\bar I}=\frac{1}{N}\sqrt{\sum\sigma_i^2}$, on the first curve's q grid within the common q range. Curves of different energies (more than 0.5 eV apart), or whose q ranges do not overlap, are not averaged.
+
+**Subtract & Keep** puts the selection minus the background into Processed. **Export…** writes the selected curves, as plotted, to XAnoS .dat files. The I-q viewer's sample–background pair table is gone: Subtract & Keep, Processed and Export do its job.
+
+**Follow Latest.** Following replaces only the Live curves in the plot; curves selected under Files or Processed stay overlaid for comparison. Selecting in Files or Processed does not pause following. Selecting or double-clicking Live rows pauses it, as before.
+
+**Raw frames.** Plotting a raw row gives its curve in one of three ways:
+
+1. the online reducer's frames_1d row for that file (same name and size), if there is one;
+2. this PC's cache, `%LOCALAPPDATA%\FrameByFrame\frames_1d_cache`;
+3. integration with the Acquisition Setup's PONI/mask, done exactly as the online reducer does it, then cached on this PC.
+
+Nothing is written next to the data, and raw files are only read. The monitor follows the beam-stop rule: SPDS when the partner detector's file exists (a SAXS+WAXS measurement), otherwise that detector's beam-stop diode.
+
+If the setup has no PONI/mask for a detector, or the mask size does not match the image, the viewer asks once for a PONI and a mask. Selecting one raw row shows its frames under Detector Images. QC SAXS / QC WAXS also work on selected raw rows.
+
+**Tabs**: I-q Curves (with log q / log I / errors / legend / Absolute scale), Detector Images, Frame Stability QC (live or raw selection; otherwise the QC stored in the selected analysis file), HDF5 Metadata.
+
+#### analysis.h5 curves in the Files list
 
 A full-featured curve viewer for analysis HDF5 files. Tabs cover single frames, group averages, final curves, and Frame Stability QC. Single-frame view modes include latest frame, a specific frame, the last N frames, all frames in a group, average overlaid with individual frames, and a heatmap of frame index versus q.
 
@@ -268,19 +306,19 @@ Select a heading to plot every curve in it (up to Max). Filter matches names in 
 
 Group names come from the task. ASAXS: GC, air, empty, the sample (output name) and its solvent. SAXS only has no GC, air or empty group, so its groups are named with the sample names from the Samples page (6.10.0). Files made earlier by a SAXS-only task listed the hidden GC/air/empty defaults (groups 1–3); the viewer now ignores them. They show "Group N" until the task is run again, which stores the names.
 
-**Absolute scale: I × CF / thickness** plots each curve with the XAnoS calibration factor and sample thickness stored for it in the HDF5 (cm⁻¹), as XAnoS does with the exported files. Final ASAXS curves and their solvent / empty / air references carry a CF; other curves are plotted unscaled and marked *(no CF)*. The status line shows the CF and thickness used. Exported .dat files are not changed.
+**Absolute scale: I × CF / thickness** (option above the plot) plots each curve with the XAnoS calibration factor and sample thickness stored for it in the HDF5 (cm⁻¹), as XAnoS does with the exported files. Final ASAXS curves and their solvent / empty / air references carry a CF; other curves are plotted unscaled and marked *(no CF)*. The status line shows the CF and thickness used. Exported .dat files are not changed.
 
 The per-energy CF is stored in `corrected_I_q_E/xanos_calibration_factor` and, from 6.8.0, also in `/entry/asaxs_outputs/<name>/metadata` (with `energy`, `energy_index`, `absolute_scale_factor`). Files made before 6.8.0 have it in `corrected_I_q_E` only (the viewer and Dashboard read it from there); **Redo Analysis** adds it to metadata.
 
 **Background subtraction on a log I axis (6.21.4).** Where the background is larger than the sample (factor too high, or the wrong background), sample − factor × background is ≤ 0 and cannot be drawn on log I. Those points are no longer dropped silently, which made a SAXS+WAXS curve look as if only SAXS (or only WAXS) had been plotted: negative points are drawn as hollow markers at |I| in the curve's colour, and the status line gives how many points are ≤ 0 and over which q range. Subtracting a background from a **Final results** curve, or from a background-subtraction / GC-normalization processing step, adds a note that its background is already removed; use the group averages (Original data, References) as sample and background. Plots without a background are unchanged.
 
-### Frame Stability QC Tab
+#### Frame Stability QC Tab
 
 Automatically computed before each group average and loaded from the analysis HDF5 without re-opening raw data. The report includes frame overlays, I_i(q)/I_1(q) ratio heatmap, invariant-like and low-q intensity ratios, reduced chi-square, CorMap longest-run probability, optional Guinier Rg / I(0) and peak trends, and an advisory label (Good / Acceptable / Bad).
 
-### HDF5 Metadata Tab
+#### HDF5 Metadata Tab
 
-The metadata viewer is a tab of the I-q viewer (6.10.0; it was a separate window). It shows the internal tree of an HDF5 file — datasets, attributes, shapes and dtypes — with a search box, the selected item (for a group, its datasets and attributes) and a summary of all metadata/parameter groups. The file is opened read-only. Right-click a curve in the I-q list and choose **Show HDF5 metadata of this curve** to open its file with the curve's group selected. **Open HDF5...** shows any other file. Dashboard: Analysis → HDF5 Metadata opens the tab on the selected task's analysis file.
+The metadata viewer is a tab of the FrameByFrame Viewer (6.10.0; it was a separate window). It shows the internal tree of an HDF5 file — datasets, attributes, shapes and dtypes — with a search box, the selected item (for a group, its datasets and attributes) and a summary of all metadata/parameter groups. The file is opened read-only. Right-click a curve under Files and choose **Show HDF5 metadata of this curve** to open its file with the curve's group selected. **Open HDF5...** shows any other file. Dashboard: Analysis → HDF5 Metadata opens the tab on the selected task's analysis file.
 
 ### pyFAI PONI / Mask Setup
 
@@ -288,7 +326,7 @@ pyFAI-calib2 runs inside this window with its own steps: Experiment settings, Ma
 
 ### Online 1-D Reducer
 
-A live reduction window that receives detector frames over ZMQ as the beamline acquires data, performs azimuthal integration immediately on each incoming frame, and displays I(q) curves in real time. SAXS, WAXS, and stitched views are available as separate tabs. On plan stop, reduced curves are exported automatically to the canonical Extracted folder.
+Part of the FrameByFrame Viewer from 6.22.0 (see above): the Live list, the plot and Detector Images are the online reducer's. A live reduction window that receives detector frames over ZMQ as the beamline acquires data, performs azimuthal integration immediately on each incoming frame, and displays I(q) curves in real time. SAXS, WAXS, and stitched views are available as separate tabs. On plan stop, reduced curves are exported automatically to the canonical Extracted folder.
 
 Two detector modes, chosen under **File > Acquisition Setup**: **SAXS + WAXS** listens to both detectors and plots each curve as soon as it is reduced; neither detector waits for the other (6.21.3). The SAXS and WAXS files of an exposure share one row, matched by file name, and the plot shows the newest row with whatever curves it has; a column with no file of that name shows —; **Single detector** listens to one detector (SAXS Pil300K or WAXS Eig1M), needs only that detector's endpoint, PONI, mask and monitor, and plots each curve as soon as it is reduced. Each mode keeps its own settings.
 

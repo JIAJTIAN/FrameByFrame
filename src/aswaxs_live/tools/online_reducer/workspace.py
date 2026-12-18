@@ -207,6 +207,8 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self._raw_job: _RawJob | None = None
         self._raw_queue: list[tuple[str, str]] = []
         self._raw_declined: set[str] = set()  # detectors whose calibration the user did not give
+        # The QC tab reloads the stored QC of the Files selection only after that selection changed.
+        self._qc_file_dirty = True
         self._build_ui()
         self.curve_tree.itemSelectionChanged.connect(self._on_selection_changed)
         self.files_panel.status.connect(self.selection_status.setText)
@@ -216,8 +218,10 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.files_panel.metadata_requested.connect(self.show_metadata)
         self.processed_panel.status.connect(self.selection_status.setText)
         self.files_panel.selection_changed.connect(self._raw_selection_changed)
+        self.files_panel.selection_changed.connect(lambda: setattr(self, "_qc_file_dirty", True))
         self.processed_panel.activated.connect(lambda: self.plot_selected(user=True))
         self.tabs.currentChanged.connect(lambda _index: self.flush_display())
+        self.tabs.currentChanged.connect(self._qc_tab_shown)
 
     # ---- layout -------------------------------------------------------------
 
@@ -319,7 +323,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.plot_button.setObjectName("PrimaryActionButton")
         self.plot_button.setToolTip("Plot the selected curves of all three lists (background subtracted when one is set).")
         self.plot_button.clicked.connect(lambda _checked=False: self.plot_selected(user=True))
-        buttons.addWidget(self.plot_button, 0, 0, 1, 3)
+        buttons.addWidget(self.plot_button, 0, 0, 1, 2)
         self.background_button = QtWidgets.QPushButton("Background")
         self.background_button.setToolTip(
             "Use the selected curve(s) as the background: one per detector (SAXS, WAXS) or a combined curve.\n"
@@ -340,18 +344,21 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.export_button = QtWidgets.QPushButton("Export…")
         self.export_button.setToolTip("Write the selected curves, as plotted, to XAnoS .dat files.")
         self.export_button.clicked.connect(lambda _checked=False: self.export_selection())
+        # Two columns so every caption fits the narrow list column: background, new curves, output, QC.
         buttons.addWidget(self.background_button, 1, 0)
         buttons.addWidget(self.clear_background_button, 1, 1)
-        buttons.addWidget(self.average_button, 1, 2)
-        buttons.addWidget(self.subtract_button, 2, 0)
-        buttons.addWidget(self.export_button, 2, 1)
+        buttons.addWidget(self.average_button, 2, 0)
+        buttons.addWidget(self.subtract_button, 2, 1)
+        buttons.addWidget(self.export_button, 3, 0, 1, 2)
         self.qc_buttons: dict[str, QtWidgets.QPushButton] = {}
         for column, detector in enumerate(("Pil300K", "Eig1M")):
             button = QtWidgets.QPushButton(f"QC {DETECTOR_LABELS[detector]}")
             button.setToolTip(f"Frame-stability QC on the {DETECTOR_LABELS[detector]} ({detector}) curves of the selected rows or plans.")
             button.clicked.connect(lambda _checked=False, name=detector: self.run_qc(name))
             self.qc_buttons[detector] = button
-            buttons.addWidget(button, 3, column)
+            buttons.addWidget(button, 4, column)
+        buttons.setColumnStretch(0, 1)
+        buttons.setColumnStretch(1, 1)
         list_layout.addLayout(buttons)
         self.selection_status = QtWidgets.QLabel("Waiting for reduced curves.")
         self.selection_status.setWordWrap(True)
@@ -1445,7 +1452,11 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             return
         kept: list[ViewCurve] = []
         notes: list[str] = []
+        already = 0
         for curve in curves:
+            if curve.background_label:
+                already += 1  # a kept curve: its background is already off
+                continue
             background, note = self.backgrounds.for_curve(curve)
             if note and note not in notes:
                 notes.append(note)
@@ -1453,6 +1464,8 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
                 continue
             kept.append(replace(subtract(curve, background, self.backgrounds.factor), origin="processed"))
         self.processed_panel.add(kept)
+        if already:
+            notes.append(f" Skipped {already} curve(s) that already has its background subtracted.")
         levels = {curve.level for curve in curves} | {curve.level for curve in self.backgrounds.slots.values()}
         self.selection_status.setText(
             f"Kept {len(kept)} background-subtracted curve(s) under Processed.{''.join(notes)}{level_note(levels)}"
@@ -1490,6 +1503,18 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.metadata_panel.load(path, select=group or None)
         self.tabs.setCurrentWidget(self.metadata_panel)
 
+    def _qc_tab_shown(self, index: int) -> None:
+        """The QC tab shows the frame QC stored in the selected analysis file (as the I-q viewer did),
+        unless QC was just calculated from Live or raw-frame curves."""
+        if self.tabs.widget(index) is not self.qc_widget or not self._qc_file_dirty:
+            return
+        records = self.files_panel.selected_records() or self.files_panel.curves[:1]
+        path = records[0].h5_path if records else None
+        if path:
+            self._qc_file_dirty = False
+            if self.qc_widget.path_edit.text() != str(path):
+                self.qc_widget.open_file(Path(path))
+
     def run_qc(self, detector: str) -> None:
         try:
             live = self.selected_indices((detector,))
@@ -1504,6 +1529,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         finally:
             # The QC keeps its own stacked copy; curves read back for it go back to disk.
             self.store.trim_loaded(keep=self._plotted)
+        self._qc_file_dirty = False  # keep this QC when the tab is shown again
         self.tabs.setCurrentIndex(2)
         self.selection_status.setText(f"QC calculated from {series.frame_index.size} selected curves.")
 

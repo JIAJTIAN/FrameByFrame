@@ -719,6 +719,24 @@ class FilesPanel(QtWidgets.QWidget):
     def selected_records(self) -> list[H5CurveRecord]:
         return [self.curves[index] for index in self._selected_curve_indices()]
 
+    def plot_label(self, record: H5CurveRecord) -> str:
+        """Legend text: the names shown in the tree, "Au · 11.9000 keV  (#001)".
+
+        The file name goes in front when the curve's tree section holds curves of several files,
+        the same rule the tree uses for its file nodes.
+        """
+        base = self._base_curves if len(self._base_curves) == len(self.curves) else self.curves
+        index = next((i for i, curve in enumerate(self.curves) if curve is record), None)
+        source = base[index] if index is not None else record
+        final_files = {curve.h5_path or "" for curve in base if _is_final_record(curve)}
+        category, nodes, leaf = curve_tree_place(source, final_files)
+        label = " · ".join([title for _key, title in nodes] + [leaf])
+        files = {curve.h5_path or "" for curve in base if curve_tree_place(curve, final_files)[0] == category}
+        if len(files) > 1 and record.h5_path:
+            prefix = _file_prefixes([curve.h5_path for curve in self.curves if curve.h5_path]).get(record.h5_path, "")
+            label = f"{Path(prefix).name} | {label}" if prefix else label
+        return label
+
     def curve_for_record(self, record: H5CurveRecord) -> ViewCurve:
         h5_path = Path(record.h5_path or "")
         q, intensity, sigma = _read_curve_from_h5_path(h5_path, record)
@@ -728,7 +746,7 @@ class FilesPanel(QtWidgets.QWidget):
         if factors is not None:
             scale = factors[0] / factors[1]
         return ViewCurve(
-            label=record.label,
+            label=self.plot_label(record),
             q=q,
             intensity=intensity,
             sigma=sigma,

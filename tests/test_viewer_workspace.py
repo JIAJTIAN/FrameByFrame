@@ -70,7 +70,7 @@ def test_background_from_files_applies_to_live_follow(app, tmp_path: Path) -> No
     workspace.add_curve(_payload("Pil300K", 1))
     assert workspace.following
     labels = _plotted(workspace)
-    assert labels == [f"{_pair(1)[0]} - 0.99 x Stitched / pil300k_solvent | I"]
+    assert labels == [f"{_pair(1)[0]} - 0.99 x BG"]  # the bar under the plot names the background
     workspace.clear_background()
     assert _plotted(workspace) == _pair(1)[:1]
 
@@ -136,9 +136,23 @@ def test_subtract_and_keep_records_inputs(app, tmp_path: Path) -> None:
     workspace.subtract_and_keep()
     (kept,) = workspace.processed_panel.curves
     np.testing.assert_allclose(kept.intensity, 4.5)
-    assert kept.background_label == "Stitched / pil300k_solvent | I" and kept.background_factor == 1.0
+    assert kept.background_label == "Stitched curves · pil300k_solvent" and kept.background_factor == 1.0
     assert kept.inputs and "pil300k_film" in kept.inputs[0]
 
+
+
+def test_subtract_and_keep_skips_curves_already_subtracted(app, tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    _select_file_curve(workspace, "solvent")
+    workspace.set_background_from_selection()
+    workspace.background_factor_spin.setValue(1.0)
+    _select_file_curve(workspace, "film")
+    workspace.subtract_and_keep()
+    workspace.files_panel.clear_selection()
+    workspace.processed_panel.select_all()
+    workspace.subtract_and_keep()  # the kept curve is selected: it must not lose the background twice
+    assert len(workspace.processed_panel.curves) == 1
+    assert "already" in workspace.selection_status.text()
 
 def test_mixed_levels_status_note(app, tmp_path: Path) -> None:
     workspace = _workspace(tmp_path)
@@ -198,3 +212,25 @@ def test_trim_still_runs_with_files_curves(app, tmp_path: Path, monkeypatch) -> 
     workspace.plot_selected(user=True)
     assert len(workspace.curve_axis.get_lines()) == 2 + 1
     assert workspace.store.loaded_count() <= 2 * 3 + 2
+
+
+def test_qc_tab_reads_the_selected_analysis_file(app, tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    _select_file_curve(workspace, "film")
+    workspace.tabs.setCurrentWidget(workspace.qc_widget)
+    assert workspace.qc_widget.path_edit.text() == str(tmp_path / "buffer_analysis.h5")
+
+
+def test_qc_tab_keeps_live_qc_until_files_selection_changes(app, tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    for number in (1, 2, 3):
+        workspace.add_curve(_payload("Pil300K", number))
+    _select(workspace, [0, 1, 2])
+    workspace.run_qc("Pil300K")
+    workspace.tabs.setCurrentIndex(0)
+    workspace.tabs.setCurrentWidget(workspace.qc_widget)
+    assert workspace.qc_widget.path_edit.text() != str(tmp_path / "buffer_analysis.h5")  # live QC stays
+    _select_file_curve(workspace, "film")
+    workspace.tabs.setCurrentIndex(0)
+    workspace.tabs.setCurrentWidget(workspace.qc_widget)
+    assert workspace.qc_widget.path_edit.text() == str(tmp_path / "buffer_analysis.h5")
