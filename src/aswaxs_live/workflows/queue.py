@@ -19,6 +19,7 @@ from typing import Callable, Mapping, Sequence
 
 from aswaxs_live.workflows.task import ANALYSIS_SUFFIX, AsaxsPair, TaskSpec, safe_name, task_output_dir
 from aswaxs_live.paths import PROJECT_DIR
+from aswaxs_live.reduction.monitor_offset import record_settings as monitor_offset_record
 from aswaxs_live.reduction.stage_markers import (
     ASAXS_OUTPUTS_GROUP,
     BACKGROUND_GROUP,
@@ -52,7 +53,6 @@ from aswaxs_live.reduction.xanos_export import XANOS_FOLDER_NAME, export_analysi
 
 
 DEFAULT_QUEUE_PATH = PROJECT_DIR / "aswaxs_v6_queue.json"
-GC_Q_RANGE = (0.03, 0.20)
 GC_REFERENCE = "NIST_SRM3600_builtin"
 OLDER_FILE_NOTE = "older analysis file: stages kept, inputs not recorded"
 _KEPT_STATES = (StageState.DONE, StageState.DONE_UNKNOWN_INPUTS)
@@ -136,6 +136,8 @@ def task_from_json(payload: dict[str, object]) -> TaskSpec:
     clean.setdefault("reduction_mode", "asaxs")
     clean.setdefault("pil300k_monitor_key", "SPDS")
     clean.setdefault("eig1m_monitor_key", "WPDS")
+    # Tasks saved before 6.21.0 keep the uncorrected monitor until edited.
+    clean.setdefault("monitor_offset_mode", "off")
     clean.setdefault("last_run_seconds", None)
     clean.setdefault("last_run_finished_at", "")
     # Tasks saved before 6.13.0 subtracted the solvent unscaled; they keep doing so until edited.
@@ -479,6 +481,7 @@ def run_task(
     if should_stop():
         raise RuntimeError("Stopped by user")
     warnings.extend(_energy_trend_warnings(task))
+    warnings.extend(_monitor_offset_warnings(task))
     if blocked:
         log(f"{task.task_name}: later stages skipped; a detector analysis file was written by newer FrameByFrame")
         progress(1.0, "Skipped: newer analysis file")
@@ -566,7 +569,19 @@ def detector_reduction_record(task: TaskSpec, detector: str) -> dict:
         energy_offset_ev=float(task.energy_offset_ev or 0.0),
         energy_trend_tolerance=float(parser.get_default("energy_trend_tolerance")),
         population_choices=task.detector_population_choices(detector),
+        monitor_offset=monitor_offset_record(
+            str(task.monitor_offset_mode or "off"),
+            str(task.monitor_reference_key or "MonitorS"),
+            _detector_monitor_offset(task, detector),
+            int(parser.get_default("monitor_offset_min_frames")),
+            float(parser.get_default("monitor_offset_min_ratio")),
+        ),
     )
+
+
+def _detector_monitor_offset(task: TaskSpec, detector: str) -> float:
+    """The manual b0 of this detector's normalization monitor."""
+    return float((task.pil300k_monitor_offset if detector == "Pil300K" else task.eig1m_monitor_offset) or 0.0)
 
 
 def task_corrections_record(task: TaskSpec, upstream_stage: str, upstream_record: Mapping | None) -> dict:
@@ -579,7 +594,7 @@ def task_corrections_record(task: TaskSpec, upstream_stage: str, upstream_record
         gc_group=_optional_int(task.gc_group),
         capillary_thickness=float(task.capillary_thickness),
         gc_thickness=float(task.gc_thickness),
-        gc_q_range=list(GC_Q_RANGE),
+        gc_q_range=list(task.gc_q_range),
         gc_reference=GC_REFERENCE,
         asaxs_pairs=[pair.cli_value() for pair in task.asaxs_pairs],
         subtract_fluorescence=False,
@@ -623,6 +638,24 @@ def _plan_detector_reductions(task: TaskSpec, warnings: _TaskWarnings) -> tuple[
         if state is StageState.DONE:
             warnings.extend(_reduction_differences(task, detector, read_input_record(path, REDUCTION_GROUP)))
     return to_reduce, blocked
+
+
+def _monitor_offset_warnings(task: TaskSpec) -> list[str]:
+    """The monitor-offset warnings stored by each detector's reduction (newly reduced or kept)."""
+    from aswaxs_live.reduction.monitor_offset import read_monitor_linearity  # pylint: disable=import-outside-toplevel
+
+    lines: list[str] = []
+    for detector in task.active_detectors():
+        path = task.detector_analysis_h5_path(detector)
+        try:
+            if analysis_file_state(path) not in (FileState.CURRENT, FileState.OLDER):
+                continue
+        except Exception:  # pylint: disable=broad-except
+            continue
+        stored = read_monitor_linearity(path)
+        if stored is not None:
+            lines.extend(f"{detector} monitor offset: {line}" for line in stored.warnings)
+    return lines
 
 
 def _energy_trend_warnings(task: TaskSpec) -> list[str]:
@@ -866,7 +899,7 @@ def _stitched_asaxs_settings(task: TaskSpec) -> StitchedAsaxsSettings:
         water_group=None,
         gc_group=task.gc_group,
         gc_reference_file=None,
-        gc_q_range=GC_Q_RANGE,
+        gc_q_range=task.gc_q_range,
         capillary_thickness=task.capillary_thickness,
         gc_thickness=task.gc_thickness,
         subtract_fluorescence=False,
@@ -957,6 +990,7 @@ def _task_summary(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> d
         "thickness": {
             "capillary_thickness": float(task.capillary_thickness),
             "gc_thickness": float(task.gc_thickness),
+            "gc_q_range": list(task.gc_q_range),
         },
         "solvent_scale": task.solvent_scale_settings(),
         "energy": {
@@ -976,6 +1010,10 @@ def _task_summary(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> d
             "eig1m_poni": task.eig1m_poni,
             "eig1m_mask": task.eig1m_mask,
             "eig1m_monitor_key": task.eig1m_monitor_key,
+            "monitor_offset_mode": task.monitor_offset_mode,
+            "monitor_reference_key": task.monitor_reference_key,
+            "pil300k_monitor_offset": float(task.pil300k_monitor_offset),
+            "eig1m_monitor_offset": float(task.eig1m_monitor_offset),
             "npt": int(task.npt),
             "unit": task.unit,
         },
@@ -1095,7 +1133,7 @@ def _write_single_detector_asaxs_outputs(task: TaskSpec, detector: str) -> None:
         water_group=None,
         gc_group=task.gc_group,
         gc_reference_file=None,
-        gc_q_range=GC_Q_RANGE,
+        gc_q_range=task.gc_q_range,
         capillary_thickness=task.capillary_thickness,
         gc_thickness=task.gc_thickness,
         subtract_fluorescence=False,
@@ -1398,6 +1436,11 @@ def _detector_batch_command(
     ]
     if task.energy_offset_ev:
         cmd.extend(["--energy-offset-ev", repr(float(task.energy_offset_ev))])
+    if str(task.monitor_offset_mode or "off") != "off":
+        cmd.extend(["--monitor-offset-mode", str(task.monitor_offset_mode)])
+        cmd.extend(["--monitor-reference-key", str(task.monitor_reference_key or "MonitorS")])
+        if task.monitor_offset_mode == "manual":
+            cmd.extend(["--monitor-offset", repr(_detector_monitor_offset(task, detector))])
     for choice in task.detector_population_choices(detector):
         cmd.extend(["--population-choice", choice])
     cmd[4:4] = source_args

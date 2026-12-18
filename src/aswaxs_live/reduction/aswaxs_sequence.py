@@ -59,6 +59,7 @@ from aswaxs_live.reduction.energy_trend import (
 from aswaxs_live.reduction.frame_curves import FrameCurveLookup, energies_match, frame_curve_lookup_for_args
 from aswaxs_live.reduction.solvent_scale import DEFAULT_Q_RANGE as DEFAULT_SOLVENT_SCALE_Q_RANGE
 from aswaxs_live.reduction.solvent_scale import ScaleCurve, fit_solvent_scale
+from aswaxs_live.reduction import monitor_offset as monitor_offset_mod
 from aswaxs_live.reduction.stage_markers import (
     REDUCTION_GROUP,
     mark_stage_done,
@@ -120,6 +121,7 @@ class FrameCurve:
     timing_seconds: dict[str, float] | None = None
     image_shape: tuple[int, ...] | None = None
     source_file_bytes: int | None = None
+    monitor_offset: float = 0.0  # b0 subtracted from monitor_value before normalizing (monitor_offset.py)
 
 
 @dataclass
@@ -287,6 +289,28 @@ def build_parser() -> argparse.ArgumentParser:
         default=0.0,
         help="Added to the Mono_Energy metadata of every frame (E = E_metadata + offset, in eV). "
         "Changes the wavelength used for q and the energy written to the outputs. Default: 0",
+    )
+    parser.add_argument(
+        "--monitor-offset-mode",
+        choices=monitor_offset_mod.MODES,
+        default=monitor_offset_mod.MODE_OFF,
+        help="Fixed offset b0 in the normalization monitor (frames are normalized by monitor - b0). "
+        "auto: fit b0 from blocks where the beam changed (monitor vs. --monitor-reference-key) and apply it "
+        "only if the fit passes its checks; manual: apply --monitor-offset; off: no correction (default).",
+    )
+    parser.add_argument("--monitor-offset", type=float, default=0.0, help="b0 in monitor counts for --monitor-offset-mode manual.")
+    parser.add_argument(
+        "--monitor-reference-key",
+        default=monitor_offset_mod.DEFAULT_REFERENCE_KEY,
+        help="Reference monitor for the offset fit. Default: MonitorS.",
+    )
+    parser.add_argument(
+        "--monitor-offset-min-frames", type=int, default=monitor_offset_mod.DEFAULT_MIN_FRAMES,
+        help="Frames an energy/group block needs to enter the offset fit. Default: 8.",
+    )
+    parser.add_argument(
+        "--monitor-offset-min-ratio", type=float, default=monitor_offset_mod.DEFAULT_MIN_RATIO,
+        help="Reference-monitor max/min a block needs (the beam must have changed). Default: 1.3.",
     )
     parser.add_argument(
         "--detector",
@@ -762,6 +786,22 @@ def stack_ragged_rows(rows: list[np.ndarray], fill_value: float = np.nan) -> np.
     return stacked
 
 
+def frame_monitor_offset(args: argparse.Namespace, path: Path) -> float:
+    """b0 to subtract from this frame's monitor (0 when not corrected)."""
+    return float((getattr(args, "monitor_offset_map", None) or {}).get(str(path), 0.0) or 0.0)
+
+
+def normalize_by_monitor(
+    intensity: np.ndarray, error: np.ndarray, monitor_value: float, offset: float = 0.0
+) -> tuple[np.ndarray, np.ndarray]:
+    """I / (monitor - b0). A frame at or below the offset floor is rejected later (average_groups);
+    its curve is then divided by the raw monitor only so the frame displays stay finite."""
+    denominator = float(monitor_value) - float(offset)
+    if offset and not monitor_offset_mod.corrected_monitor_ok(monitor_value, offset):
+        denominator = float(monitor_value)
+    return intensity / denominator, error / abs(denominator)
+
+
 def _reuse_online_curve(
     lookup: FrameCurveLookup | None,
     item: ManifestItem,
@@ -769,6 +809,7 @@ def _reuse_online_curve(
     delta_energy_percent: float,
     frame_start: float,
     energy_offset_ev: float = 0.0,
+    monitor_offset: float = 0.0,
 ) -> FrameCurve | None:
     """Return the online curve for *item*, with q at the energy this reducer would use.
 
@@ -792,6 +833,7 @@ def _reuse_online_curve(
     if not np.isfinite(row.monitor_value) or row.monitor_value == 0:
         return None
     q = row.q_at(energy_kev)
+    normalized, normalized_error = normalize_by_monitor(row.intensity, row.sigma, row.monitor_value, monitor_offset)
     return FrameCurve(
         item=item,
         energy_kev=energy_kev,
@@ -800,11 +842,12 @@ def _reuse_online_curve(
         intensity=row.intensity,
         intensity_error=row.sigma,
         total_intensity=_integrated_intensity(q, row.intensity),
-        normalized_intensity=row.intensity / row.monitor_value,
-        normalized_error=row.sigma / abs(row.monitor_value),
+        normalized_intensity=normalized,
+        normalized_error=normalized_error,
         timing_seconds={"total": time.perf_counter() - frame_start, "reused_online": 1.0},
         image_shape=row.image_shape,
         source_file_bytes=None,
+        monitor_offset=float(monitor_offset),
     )
 
 
@@ -831,8 +874,9 @@ def reduce_manifest_frames(
     for idx, item in enumerate(items, start=1):
         frame_start = time.perf_counter()
         energy_offset_ev = float(getattr(args, "energy_offset_ev", 0.0) or 0.0)
+        monitor_offset = frame_monitor_offset(args, item.path)
         reused = _reuse_online_curve(
-            online_curves, item, previous_energy_kev, args.delta_energy_percent, frame_start, energy_offset_ev
+            online_curves, item, previous_energy_kev, args.delta_energy_percent, frame_start, energy_offset_ev, monitor_offset
         )
         if reused is not None:
             curves.append(reused)
@@ -861,6 +905,7 @@ def reduce_manifest_frames(
             raise ValueError(f"Monitor key {monitor_key} is zero in {item.path}")
         total_intensity = _integrated_intensity(q, intensity)
         total_seconds = time.perf_counter() - frame_start
+        normalized, normalized_error = normalize_by_monitor(intensity, intensity_error, monitor_value, monitor_offset)
         curves.append(
             FrameCurve(
                 item=item,
@@ -870,8 +915,9 @@ def reduce_manifest_frames(
                 intensity=intensity,
                 intensity_error=intensity_error,
                 total_intensity=total_intensity,
-                normalized_intensity=intensity / monitor_value,
-                normalized_error=intensity_error / abs(monitor_value),
+                normalized_intensity=normalized,
+                normalized_error=normalized_error,
+                monitor_offset=float(monitor_offset),
                 timing_seconds={
                     "total": total_seconds,
                     "h5_open": input_timings["h5_open"],
@@ -1118,10 +1164,16 @@ def average_groups(
             keep = reject_outliers(totals, zmax)
         reasons = dict((rejection_reasons or {}).get(key) or {})
         monitor_ok = monitor_within_band([curve.monitor_value for curve in group_curves])
-        for curve, keep_one, ok in zip(group_curves, keep, monitor_ok):
+        offset_ok = np.asarray(
+            [monitor_offset_mod.corrected_monitor_ok(curve.monitor_value, curve.monitor_offset) for curve in group_curves],
+            dtype=bool,
+        )
+        for curve, keep_one, ok, above_offset in zip(group_curves, keep, monitor_ok, offset_ok):
             if keep_one and not ok:
                 reasons[curve.item.sequence_index] = MONITOR_OUTLIER_REASON
-        average = _average_selected_frames(key, group_curves, totals, keep & monitor_ok, reasons)
+            elif keep_one and not above_offset:
+                reasons[curve.item.sequence_index] = monitor_offset_mod.REJECT_REASON
+        average = _average_selected_frames(key, group_curves, totals, keep & monitor_ok & offset_ok, reasons)
         average.frame_monitor_ok = monitor_ok
         averages.append(average)
     return averages
@@ -1998,6 +2050,7 @@ def main() -> int:
     )
 
     geometry_metadata = poni_geometry_metadata(args.poni)
+    monitor_offset = measure_monitor_offset_for_run(items, args, monitor_key)
     averages = reduce_manifest_frames_parallel(items, args, monitor_key)
     first_averages = list(averages)
     try:
@@ -2022,6 +2075,7 @@ def main() -> int:
             detector=detector,
             summary_path=summary_path,
             geometry_metadata=geometry_metadata,
+            monitor_offset=monitor_offset,
         )
     finally:
         cleanup_frame_stability_shards(first_averages + averages)
@@ -2034,6 +2088,62 @@ def main() -> int:
     else:
         print("No final sample files written because --sample-group was not provided.")
     return 0
+
+
+def monitor_offset_report_groups(args: argparse.Namespace) -> dict[int, str]:
+    """Sample, solvent and GC groups (the groups whose monitor the offset warning compares with)."""
+    groups: dict[int, str] = {}
+    try:
+        recipes = extraction_recipes(args)
+    except Exception:  # pylint: disable=broad-except
+        recipes = []
+    for recipe in recipes:
+        groups.setdefault(int(recipe.sample_group), recipe.output_name)
+        if recipe.water_group is not None:
+            groups.setdefault(int(recipe.water_group), f"solvent G{int(recipe.water_group)}")
+        if recipe.gc_group is not None:
+            groups.setdefault(int(recipe.gc_group), "GC")
+    if not groups and getattr(args, "gc_group", None) is not None:
+        groups[int(args.gc_group)] = "GC"
+    return groups
+
+
+def measure_monitor_offset_for_run(
+    items: list[ManifestItem], args: argparse.Namespace, monitor_key: str
+) -> "monitor_offset_mod.MonitorOffsetResult | None":
+    """Read every frame's monitors, fit the offset and set ``args.monitor_offset_map`` (approach: monitors first)."""
+    mode = str(getattr(args, "monitor_offset_mode", monitor_offset_mod.MODE_OFF) or monitor_offset_mod.MODE_OFF)
+    args.monitor_offset_map = {}
+    if mode == monitor_offset_mod.MODE_OFF:
+        return None
+    reference_key = str(getattr(args, "monitor_reference_key", "") or monitor_offset_mod.DEFAULT_REFERENCE_KEY)
+    start = time.perf_counter()
+    table = monitor_offset_mod.read_monitor_table(items, monitor_key, reference_key, jobs=int(getattr(args, "jobs", 1) or 1))
+    result = monitor_offset_mod.measure_monitor_offset(
+        table,
+        mode=mode,
+        monitor_key=monitor_key,
+        reference_key=reference_key,
+        manual_value=float(getattr(args, "monitor_offset", 0.0) or 0.0),
+        min_frames=int(getattr(args, "monitor_offset_min_frames", monitor_offset_mod.DEFAULT_MIN_FRAMES)),
+        min_ratio=float(getattr(args, "monitor_offset_min_ratio", monitor_offset_mod.DEFAULT_MIN_RATIO)),
+        report_groups=monitor_offset_report_groups(args),
+    )
+    args.monitor_offset_map = result.offset_map()
+    print(f"{result.summary()} (monitors of {len(table)} frames read in {time.perf_counter() - start:.1f}s)")
+    for line in result.warnings:
+        print(f"WARNING: {line}")
+    return result
+
+
+def monitor_offset_record_from_args(args: argparse.Namespace) -> dict | None:
+    return monitor_offset_mod.record_settings(
+        str(getattr(args, "monitor_offset_mode", monitor_offset_mod.MODE_OFF) or monitor_offset_mod.MODE_OFF),
+        str(getattr(args, "monitor_reference_key", "") or monitor_offset_mod.DEFAULT_REFERENCE_KEY),
+        float(getattr(args, "monitor_offset", 0.0) or 0.0),
+        int(getattr(args, "monitor_offset_min_frames", monitor_offset_mod.DEFAULT_MIN_FRAMES)),
+        float(getattr(args, "monitor_offset_min_ratio", monitor_offset_mod.DEFAULT_MIN_RATIO)),
+    )
 
 
 def reduction_record_from_args(items: list[ManifestItem], args: argparse.Namespace, monitor_key: str) -> dict:
@@ -2060,6 +2170,7 @@ def reduction_record_from_args(items: list[ManifestItem], args: argparse.Namespa
             for group, energies in parse_population_choices(getattr(args, "population_choice", None) or []).items()
             for energy, pop in energies.items()
         ],
+        monitor_offset=monitor_offset_record_from_args(args),
     )
 
 
@@ -2080,6 +2191,7 @@ def _write_sequence_analysis_h5(
     geometry_metadata: Mapping[str, object] | None = None,
     *,
     mark_done: bool = True,
+    monitor_offset: "monitor_offset_mod.MonitorOffsetResult | None" = None,
 ) -> None:
     """Mirror the sequence reduction products into the structured analysis HDF5.
 
@@ -2104,6 +2216,15 @@ def _write_sequence_analysis_h5(
     reduction_i = stack_ragged_rows([avg.avg_intensity for avg in averages]) if averages else np.empty((0, 0))
     reduction_sigma = stack_ragged_rows([avg.avg_error for avg in averages]) if averages else np.empty((0, 0))
     frame_log = _frame_filter_log_from_averages(averages, items, args.outlier_zmax)
+    if monitor_offset is not None and monitor_offset.table is not None:
+        # Per frame (sequence order, like the rest of the log): reference monitor and the b0 subtracted.
+        table = monitor_offset.table
+        by_sequence = {int(seq): row for row, seq in enumerate(table.sequence_index)}
+        rows = [by_sequence.get(int(seq)) for seq in frame_log["sequence_index"]]
+        frame_log["reference_monitor"] = np.asarray([np.nan if row is None else table.reference[row] for row in rows], dtype=float)
+        frame_log["monitor_offset"] = np.asarray(
+            [0.0 if row is None else monitor_offset.offset_for_setting(table.setting[row]) for row in rows], dtype=float
+        )
     reduction_metadata = {
         "input_h5_file": str(manifest_path),
         "input_data_path": args.dataset_path,
@@ -2129,7 +2250,8 @@ def _write_sequence_analysis_h5(
         "q_max": float(np.nanmax(q)) if q.size else "unknown",
         "n_q_bins": args.npt,
         "integration_method": "pyFAI.integrate1d",
-        "normalization_method": f"monitor:{monitor_key}",
+        "normalization_method": f"monitor:{monitor_key}"
+        + (" minus offset b0 (monitor_linearity)" if monitor_offset is not None and monitor_offset.applied else ""),
         "dark_subtraction": False,
         "flatfield_correction": False,
         "solid_angle_correction": "pyFAI_default",
@@ -2150,6 +2272,8 @@ def _write_sequence_analysis_h5(
     )
     write_frame_stability_results(analysis_path, reduction_process_path, detector, averages)
     write_energy_trend_results(analysis_path, reduction_process_path, averages)
+    if monitor_offset is not None:
+        monitor_offset_mod.write_monitor_linearity(analysis_path, reduction_process_path, monitor_offset)
     if mark_done:
         _mark_reduction_done(Path(analysis_path), items, args, monitor_key)
 

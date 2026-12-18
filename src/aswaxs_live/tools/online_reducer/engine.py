@@ -95,6 +95,7 @@ def online_task_summary(
         "thickness": {
             "capillary_thickness": None,
             "gc_thickness": None,
+            "gc_q_range": None,
         },
         # No solvent is subtracted online; the offline task fits or sets the scale.
         "solvent_scale": {"solvent_scale_mode": None, "solvent_scale": None, "solvent_scale_q_range": None, "solvent_scale_exponent": None, "solvent_thickness": None, "solvent_scale_sets_thickness": None},
@@ -131,6 +132,11 @@ def _calibration_summary(config: OnlineConfig) -> dict[str, object]:
         summary[f"{prefix}_poni"] = setup.poni if setup else ""
         summary[f"{prefix}_mask"] = setup.mask if setup else ""
         summary[f"{prefix}_monitor_key"] = setup.monitor_key if setup else ""
+    # Online curves are normalized by the raw monitor; the monitor offset is an offline setting.
+    summary["monitor_offset_mode"] = "off"
+    summary["monitor_reference_key"] = ""
+    summary["pil300k_monitor_offset"] = 0.0
+    summary["eig1m_monitor_offset"] = 0.0
     summary["npt"] = int(config.npt)
     summary["unit"] = ONLINE_UNIT
     return summary

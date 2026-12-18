@@ -101,6 +101,24 @@ Set a **PONI file** and **Mask file** for each active detector. The PONI file en
 
 **Monitor normalization PV** — choose the beamline intensity monitor channel for flux normalization. The PV names are read from the raw files when the step opens; *Scan PVs from HDF5* reads them again.
 
+**Monitor offset (6.21.0)** — frames are normalized by $W - b_0$ instead of $W$ (WPDS for Eig1M, SPDS for Pil300K). If the monitor carries $b_0$ counts that are not beam, $I/W$ is too low by $(W-b_0)/W$; this is largest where $W$ is small (absorbing samples, low energies), so in an energy scan it fakes an I-vs-energy trend. Before reducing, the monitor and a reference monitor (default `MonitorS`) of every frame are read (metadata only, in parallel). In each energy/group block where the beam changed (at least 8 frames, reference max/min ≥ 1.3) the fit
+
+$$W = a\,M + b$$
+
+gives a slope $a$ and an intercept $b$. Air, sample and solvent positions transmit differently, so their slopes differ, and across blocks
+
+$$b = b_0 - a\,c$$
+
+gives $b_0$ (the normalization monitor's offset) and $c$ (the reference monitor's), one per gain setting (`*_Sens`, `*_Sens_Unit`).
+- *Auto* (new tasks): $b_0$ is applied only if at least 5 blocks with $r \ge 0.99$ were fitted, $b_0 > 3\sigma$, the blocks scatter by at most 25 % of $b_0$ about the line, and $b_0$ is below half the smallest group monitor. A stable beam gives "not measurable — beam was stable" and no correction; one position gives "not determinable".
+- *Manual b0*: one value per detector, for every gain setting. *Off*: the former normalization (tasks saved before 6.21.0).
+- A frame with $W - b_0 \le \max(1, 0.1\,b_0)$ is rejected (`monitor_at_offset`). The same $b_0$ is used for every group, so the subtraction, the GC CF and the export inherit it. The online reducer is unchanged.
+- The fit is stored in `/entry/process_01_reduction/monitor_linearity` (per block $a$, $b$, $r$, $n$; per gain setting $b_0$, $c$, their errors, rms, status, the $b_0$ applied; the frames of the blocks). `frame_filter_log` gains `reference_monitor` and `monitor_offset`.
+- A warning appears when $b_0$ exceeds 1 % of a sample, solvent or GC group's monitor, with the fake trend $b_0/W(E_\mathrm{first}) - b_0/W(E_\mathrm{last})$ of each group. **Review Monitor Offset…** (Analysis menu, queue right-click) plots $W$ against $M$ with each block's line drawn to zero, and $b$ against $a$ with the $b_0 - a\,c$ line.
+- Changing the setting on a finished task gives a warning ("file used monitor offset off, task says auto"); Redo Analysis applies it.
+
+On ASWAXS_Yb_L3 (Eig1M, S_0009 + S_0010) 157 blocks give $b_0 = 394.8 \pm 6.1$ and $c = 218.3 \pm 7.6$ counts (rms 31): 1–5 % of the sample, solvent and GC monitors, a fake rise of 0.6–3.4 % from the first to the last energy.
+
 **Common settings** — sample and glassy-carbon capillary thickness (used for transmission correction and absolute calibration), and the CPU core budget for parallel reduction.
 
 **Calibration checks (6.15.0)** — two warnings point at a PONI or mask that does not belong to the data ("maybe check the PONI or mask file"); neither blocks the task:
@@ -114,7 +132,7 @@ Example: Er_ASWAXS_1 was reduced with a WAXS PONI calibrated at WD_Z = 1000 mm, 
 
 ### Step 5 — Samples & Finish
 
-Assign sequence group numbers to their physical roles (GC, Air, Empty). Then define **sample / solvent pairs**: each row names one output file and maps a sample group to its solvent background group.
+Assign sequence group numbers to their physical roles (GC, Air, Empty). **GC q range (6.21.0)**, next to the GC group, sets the q window (default 0.03–0.20 Å⁻¹) where the glassy carbon is compared with the NIST SRM 3600 reference for the calibration factor; pick a range both detectors cover. Changing it on a finished task needs Redo Analysis. Then define **sample / solvent pairs**: each row names one output file and maps a sample group to its solvent background group.
 
 **Visual Rack Builder** — opens a graphical capillary rack layout where you drag and assign roles to physical positions. Assignments feed back into the pair table automatically.
 

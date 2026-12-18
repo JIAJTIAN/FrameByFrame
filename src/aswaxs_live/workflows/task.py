@@ -74,6 +74,9 @@ class TaskSpec:
     reduction_mode: str = "asaxs"
     capillary_thickness: float = 0.15
     gc_thickness: float = 0.1055
+    # q window (A^-1) of the glassy-carbon calibration factor fit; the default is the former fixed range.
+    gc_q_min: float = 0.03
+    gc_q_max: float = 0.20
     # Added to the Mono_Energy metadata of every frame: E = E_metadata + offset (eV).
     energy_offset_ev: float = 0.0
     # Solvent scale alpha: I_net = I_sample - alpha * I_solvent. "fit" fits one alpha per pair over
@@ -99,6 +102,13 @@ class TaskSpec:
     dataset_path: str = "entry/data/data"
     pil300k_monitor_key: str = "SPDS"
     eig1m_monitor_key: str = "WPDS"
+    # Monitor offset b0 (6.21.0): frames are normalized by monitor - b0. "auto" fits b0 from blocks
+    # where the beam changed (vs. monitor_reference_key) and applies it only if the fit passes its
+    # checks; "manual" applies the per-detector value below; "off" = the former normalization.
+    monitor_offset_mode: str = "auto"
+    monitor_reference_key: str = "MonitorS"
+    pil300k_monitor_offset: float = 0.0
+    eig1m_monitor_offset: float = 0.0
     npt: int = 1000
     unit: str = "q_A^-1"
     asaxs_pairs: list[AsaxsPair] = field(default_factory=list)
@@ -124,6 +134,11 @@ class TaskSpec:
         """Sample / solvent thickness: the alpha of mode "thickness"."""
         solvent = float(self.solvent_thickness or 0.0)
         return float(self.capillary_thickness) / solvent if solvent > 0 else 1.0
+
+    @property
+    def gc_q_range(self) -> tuple[float, float]:
+        low, high = float(self.gc_q_min), float(self.gc_q_max)
+        return (min(low, high), max(low, high))
 
     def solvent_scale_settings(self) -> dict[str, object]:
         mode = str(self.solvent_scale_mode)

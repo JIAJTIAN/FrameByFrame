@@ -56,7 +56,7 @@ easy-bluesky-plans checker, uploaded by the user.
      list, with a warning naming them (see below).
 - CSV reading uses the same rules as FrameByFrame's positions-CSV import, including
   comment lines,
-  (6.20.0 spec `2026-12-17-positions-csv-roles-design.md`): roles from the `role`
+  (6.22.0 spec `2026-12-17-positions-csv-roles-design.md`): roles from the `role`
   column, case-insensitive; solvent by row name, `group` label or row number.
   The plan keeps its own small copy of the parser (the server cannot import
   FrameByFrame).
@@ -81,7 +81,7 @@ easy-bluesky-plans checker, uploaded by the user.
   - `num_positions`, `num_frame`, `num_energies`, `energy_list_keV`
 - The console prints the group → name/role table before the first move.
 
-## Part B: FrameByFrame (version after 6.20.0)
+## Part B: FrameByFrame (version after 6.22.0)
 
 - **Receiver** (`tools/online_reducer/zmq_receiver.py`): pass the whole start
   document on (new signal carrying detector, scan id, the document).
@@ -107,7 +107,7 @@ easy-bluesky-plans checker, uploaded by the user.
   - roles: from `samples` (GC/Air/Empty = first group with that role; each Sample
     paired with its `solvent_group`, else the nearest Solvent as the rack builder
     does); if the start document has no samples and the raw root holds one CSV,
-    open the Visual Rack Builder with it loaded (6.20.0 parser) and say it was not
+    open the Visual Rack Builder with it loaded (6.22.0 parser) and say it was not
     checked against this scan; never fill roles silently from an unchecked file;
   - PONI, mask and monitor per detector from the online setup;
   - task name `<sample_name>_S<scan, 4 digits>`, e.g. `Er_ASWAXS_1_S0023`;

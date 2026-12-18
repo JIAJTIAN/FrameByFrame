@@ -1469,6 +1469,12 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "check flagged; choose which frame population each of them uses (applied on Redo Analysis)."
         )
         self.frame_outliers_action.triggered.connect(self.review_frame_outliers)
+        self.monitor_offset_action = QtGui.QAction("Review Monitor Offset…", self)
+        self.monitor_offset_action.setToolTip(
+            "The monitor-offset fit of the selected task: monitor vs. reference in the blocks where the beam\n"
+            "changed, the b0 - a*c fit, the b0 applied and any warning."
+        )
+        self.monitor_offset_action.triggered.connect(self.review_monitor_offset)
         self.send_to_xanos_action = QtGui.QAction("Send to XAnoS Components", self)
         self.send_to_xanos_action.triggered.connect(self.send_selected_task_to_xanos)
         self.frame_stability_help_action = QtGui.QAction("Frame Stability QC Guide", self)
@@ -1540,7 +1546,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         file_menu.addAction(self.exit_action)
 
         analysis_menu = self.analysis_menu = menu.addMenu("&Analysis")
-        analysis_menu.addActions([self.frame_outliers_action, self.send_to_xanos_action])
+        analysis_menu.addActions([self.frame_outliers_action, self.monitor_offset_action, self.send_to_xanos_action])
         analysis_menu.addSeparator()
         analysis_menu.addActions([self.h5_iq_viewer_action, self.h5_structure_viewer_action])
         analysis_menu.addSeparator()
@@ -2188,6 +2194,41 @@ class DashboardWindow(QtWidgets.QMainWindow):
         monitor_scan_row.addWidget(self.scan_monitor_button)
         monitor_scan_row.addStretch(1)
         monitor_form.addRow("Read from data", monitor_scan_row)
+        # Monitor offset b0 (6.21.0): normalize by monitor - b0.
+        self.monitor_offset_combo = QtWidgets.QComboBox()
+        self.monitor_offset_combo.addItem("Auto: fit, apply if it passes the checks", "auto")
+        self.monitor_offset_combo.addItem("Manual b0", "manual")
+        self.monitor_offset_combo.addItem("Off", "off")
+        self.monitor_offset_combo.setToolTip(
+            "A fixed number of counts in the monitor that is not beam (b0) makes I/monitor too low where the\n"
+            "monitor is small (absorbing samples, low energies), which can fake an I-vs-energy trend.\n"
+            "Auto: before reducing, the monitor of every frame is read and compared with the reference monitor in\n"
+            "the energy/group blocks where the beam changed; b0 is fitted per gain setting and applied (monitor - b0)\n"
+            "only if the fit passes its checks. A stable beam gives no estimate and no correction.\n"
+            "Manual: subtract the b0 entered for each detector. Off: the former normalization.\n"
+            "Review Monitor Offset… shows the fit. Changing it on a finished task needs Redo Analysis."
+        )
+        self.monitor_reference_combo = QtWidgets.QComboBox()
+        self.monitor_reference_combo.setEditable(True)
+        self.monitor_reference_combo.addItems(["MonitorS", "MonitorF", "I0"])
+        self.monitor_reference_combo.setToolTip("Reference monitor the normalization monitor is compared with in the offset fit.")
+        self.pil_monitor_offset_spin = self._double_spin(0.0, 1.0e7, 0.0)
+        self.eig_monitor_offset_spin = self._double_spin(0.0, 1.0e7, 0.0)
+        for spin, name in ((self.pil_monitor_offset_spin, "Pil300K (SPDS)"), (self.eig_monitor_offset_spin, "Eig1M (WPDS)")):
+            spin.setDecimals(1)
+            spin.setSuffix(" counts")
+            spin.setToolTip(f"Manual b0 of the {name} normalization monitor, for every gain setting.")
+        offset_row = QtWidgets.QHBoxLayout()
+        offset_row.addWidget(QtWidgets.QLabel("Pil300K"))
+        offset_row.addWidget(self.pil_monitor_offset_spin)
+        offset_row.addWidget(QtWidgets.QLabel("Eig1M"))
+        offset_row.addWidget(self.eig_monitor_offset_spin)
+        offset_row.addStretch(1)
+        monitor_form.addRow("Monitor offset", self.monitor_offset_combo)
+        monitor_form.addRow("Reference monitor", self.monitor_reference_combo)
+        monitor_form.addRow("Manual b0", offset_row)
+        self.monitor_offset_combo.currentIndexChanged.connect(self._update_monitor_offset_controls)
+        self._update_monitor_offset_controls()
         # Added to the Calibration page below: the PV names are read from the raw files.
         pil_poni_row = self._calibration_browse_row(self.pil_poni_edit, "Choose Pil300K PONI", "PONI files (*.poni);;All files (*)")
         pil_mask_row = self._calibration_browse_row(self.pil_mask_edit, "Choose Pil300K mask", "Mask files (*.msk *.edf *.npy);;All files (*)")
@@ -2217,6 +2258,16 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "Glassy-carbon standard thickness used when fitting the calibration factor (CF)."
         )
         self.gc_group_spin = self._spin(0, 999, 1)
+        self.gc_q_min_spin = self._double_spin(0.001, 10.0, 0.03)
+        self.gc_q_max_spin = self._double_spin(0.001, 10.0, 0.20)
+        for spin in (self.gc_q_min_spin, self.gc_q_max_spin):
+            spin.setDecimals(3)
+            spin.setSingleStep(0.01)
+            spin.setToolTip(
+                "q window (\u00c5\u207b\u00b9) where the measured glassy carbon is compared with the NIST SRM 3600\n"
+                "reference to get the calibration factor (CF). Default 0.03-0.20. Pick a range both detectors\n"
+                "cover and where the GC curve is smooth. Changing it on a finished task needs Redo Analysis."
+            )
         self.air_group_spin = self._spin(0, 999, 2)
         self.empty_group_spin = self._spin(0, 999, 3)
         self.available_cores = max(1, os.cpu_count() or 1)
@@ -2377,6 +2428,13 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "GC, air, and empty are 1-based sequence group numbers used to build reduced outputs. Use 0 when absent."
         )
         group_roles_form.addRow("GC group", self.gc_group_spin)
+        gc_q_row = QtWidgets.QHBoxLayout()
+        gc_q_row.addWidget(self.gc_q_min_spin)
+        gc_q_row.addWidget(QtWidgets.QLabel("to"))
+        gc_q_row.addWidget(self.gc_q_max_spin)
+        gc_q_row.addWidget(QtWidgets.QLabel("\u00c5\u207b\u00b9"))
+        gc_q_row.addStretch(1)
+        group_roles_form.addRow("GC q range", gc_q_row)
         group_roles_form.addRow("Air group", self.air_group_spin)
         group_roles_form.addRow("Empty group", self.empty_group_spin)
         self.pair_table_label = QtWidgets.QLabel("ASAXS sample/solvent pairs")
@@ -2666,6 +2724,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
             edit.textChanged.connect(self.schedule_save_builder_settings)
         self.pil_monitor_combo.currentTextChanged.connect(self.schedule_save_builder_settings)
         self.eig_monitor_combo.currentTextChanged.connect(self.schedule_save_builder_settings)
+        self.monitor_offset_combo.currentIndexChanged.connect(self.schedule_save_builder_settings)
+        self.monitor_reference_combo.currentTextChanged.connect(self.schedule_save_builder_settings)
+        self.pil_monitor_offset_spin.valueChanged.connect(self.schedule_save_builder_settings)
+        self.eig_monitor_offset_spin.valueChanged.connect(self.schedule_save_builder_settings)
         self.detector_mode_combo.currentIndexChanged.connect(self._detector_mode_changed)
         self.reduction_mode_combo.currentIndexChanged.connect(self._reduction_mode_changed)
         self.raw_folder_edit.textChanged.connect(self._raw_folder_changed)
@@ -2682,7 +2744,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.core_spin,
         ]:
             spin.valueChanged.connect(self.schedule_save_builder_settings)
-        for spin in [self.capillary_spin, self.gc_thickness_spin, self.energy_offset_spin]:
+        for spin in [self.capillary_spin, self.gc_thickness_spin, self.energy_offset_spin, self.gc_q_min_spin, self.gc_q_max_spin]:
             spin.valueChanged.connect(self.schedule_save_builder_settings)
         self.solvent_scale_panel.changed.connect(self.schedule_save_builder_settings)
         self.capillary_spin.valueChanged.connect(self.solvent_scale_panel.refresh_thickness_ratio)
@@ -2725,8 +2787,14 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "eig1m_mask": self.eig_mask_edit.text(),
             "pil300k_monitor_key": self.pil_monitor_combo.currentText(),
             "eig1m_monitor_key": self.eig_monitor_combo.currentText(),
+            "monitor_offset_mode": str(self.monitor_offset_combo.currentData()),
+            "monitor_reference_key": self.monitor_reference_combo.currentText(),
+            "pil300k_monitor_offset": self.pil_monitor_offset_spin.value(),
+            "eig1m_monitor_offset": self.eig_monitor_offset_spin.value(),
             "capillary_thickness": self.capillary_spin.value(),
             "gc_thickness": self.gc_thickness_spin.value(),
+            "gc_q_min": self.gc_q_min_spin.value(),
+            "gc_q_max": self.gc_q_max_spin.value(),
             "energy_offset_ev": self.energy_offset_spin.value(),
             "gc_group": self.gc_group_spin.value(),
             "air_group": self.air_group_spin.value(),
@@ -2782,8 +2850,16 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.eig_mask_edit.setText(str(payload.get("eig1m_mask", self.eig_mask_edit.text())))
             self._set_combo_text(self.pil_monitor_combo, str(payload.get("pil300k_monitor_key", "SPDS")))
             self._set_combo_text(self.eig_monitor_combo, str(payload.get("eig1m_monitor_key", "WPDS")))
+            self._set_monitor_offset_controls(
+                str(payload.get("monitor_offset_mode", "auto")),
+                str(payload.get("monitor_reference_key", "MonitorS")),
+                float(payload.get("pil300k_monitor_offset", 0.0) or 0.0),
+                float(payload.get("eig1m_monitor_offset", 0.0) or 0.0),
+            )
             self.capillary_spin.setValue(float(payload.get("capillary_thickness", self.capillary_spin.value())))
             self.gc_thickness_spin.setValue(float(payload.get("gc_thickness", self.gc_thickness_spin.value())))
+            self.gc_q_min_spin.setValue(float(payload.get("gc_q_min", 0.03)))
+            self.gc_q_max_spin.setValue(float(payload.get("gc_q_max", 0.20)))
             self.energy_offset_spin.setValue(float(payload.get("energy_offset_ev", 0.0)))
             self.gc_group_spin.setValue(int(payload.get("gc_group", self.gc_group_spin.value())))
             self.air_group_spin.setValue(int(payload.get("air_group", self.air_group_spin.value())))
@@ -3433,12 +3509,18 @@ class DashboardWindow(QtWidgets.QMainWindow):
             eig1m_mask=self.eig_mask_edit.text().strip(),
             pil300k_monitor_key=self.pil_monitor_combo.currentText().strip() or "SPDS",
             eig1m_monitor_key=self.eig_monitor_combo.currentText().strip() or "WPDS",
+            monitor_offset_mode=str(self.monitor_offset_combo.currentData() or "auto"),
+            monitor_reference_key=self.monitor_reference_combo.currentText().strip() or "MonitorS",
+            pil300k_monitor_offset=self.pil_monitor_offset_spin.value(),
+            eig1m_monitor_offset=self.eig_monitor_offset_spin.value(),
             pil300k_files=pil_files,
             eig1m_files=eig_files,
             detector_mode=str(self.detector_mode_combo.currentData() or "both"),
             reduction_mode=str(self.reduction_mode_combo.currentData() or "asaxs"),
             capillary_thickness=self.capillary_spin.value(),
             gc_thickness=self.gc_thickness_spin.value(),
+            gc_q_min=min(self.gc_q_min_spin.value(), self.gc_q_max_spin.value()),
+            gc_q_max=max(self.gc_q_min_spin.value(), self.gc_q_max_spin.value()),
             energy_offset_ev=self.energy_offset_spin.value(),
             gc_group=self._optional_group(self.gc_group_spin.value()),
             air_group=self._optional_group(self.air_group_spin.value()),
@@ -3624,6 +3706,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.eig_mask_edit.clear()
             self.capillary_spin.setValue(0.15)
             self.gc_thickness_spin.setValue(0.1055)
+            self.gc_q_min_spin.setValue(0.03)
+            self.gc_q_max_spin.setValue(0.20)
             self.energy_offset_spin.setValue(0.0)
             self.gc_group_spin.setValue(1)
             self.air_group_spin.setValue(2)
@@ -3808,6 +3892,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         # Reading results is fine while the queue runs.
         self.open_output_action.setEnabled(has_selection)
         self.frame_outliers_action.setEnabled(has_selection and not locked)
+        self.monitor_offset_action.setEnabled(has_selection and not locked)
         self.run_all_action.setEnabled(not locked and bool(self.tasks))
         self.clear_queue_action.setEnabled(not locked and bool(self.tasks))
         self.stop_current_action.setEnabled(locked)
@@ -3875,7 +3960,13 @@ class DashboardWindow(QtWidgets.QMainWindow):
             f"Sequence: {task.sequence_label}",
             f"PONI/mask: {task.detector_label} configured",
             f"Monitor PVs: Pil300K={task.pil300k_monitor_key}, Eig1M={task.eig1m_monitor_key}",
+            "Monitor offset: "
+            + {
+                "auto": f"auto (fit vs {task.monitor_reference_key}, applied if it passes)",
+                "manual": f"manual b0 Pil300K {task.pil300k_monitor_offset:g}, Eig1M {task.eig1m_monitor_offset:g} counts",
+            }.get(task.monitor_offset_mode, "off"),
             f"Thickness: sample={task.capillary_thickness}, GC={task.gc_thickness}",
+            f"GC calibration q range: {task.gc_q_range[0]:g}-{task.gc_q_range[1]:g} \u00c5\u207b\u00b9",
             f"Energy offset: {task.energy_offset_ev:+g} eV (added to Mono_Energy)",
             (
                 f"Solvent scale: global fit per sample, q {task.solvent_scale_q_min:g}-{task.solvent_scale_q_max:g}, "
@@ -4204,7 +4295,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         menu.addSeparator()
         menu.addActions([self.run_selected_action, self.redo_selected_action])
         menu.addSeparator()
-        menu.addActions([self.frame_outliers_action, self.send_to_xanos_action, self.open_output_action])
+        menu.addActions([self.frame_outliers_action, self.monitor_offset_action, self.send_to_xanos_action, self.open_output_action])
         menu.addSeparator()
         menu.addActions([self.copy_task_action, self.paste_task_action, self.duplicate_task_action])
         menu.addSeparator()
@@ -4213,6 +4304,28 @@ class DashboardWindow(QtWidgets.QMainWindow):
         menu.addAction(self.remove_task_action)
         self._update_send_to_xanos_action()
         menu.exec(self.queue_table.viewport().mapToGlobal(position))
+
+    def _update_monitor_offset_controls(self, *_args) -> None:
+        mode = self.monitor_offset_combo.currentData()
+        self.monitor_reference_combo.setEnabled(mode != "off")
+        for spin in (self.pil_monitor_offset_spin, self.eig_monitor_offset_spin):
+            spin.setEnabled(mode == "manual")
+
+    def _set_monitor_offset_controls(self, mode: str, reference: str, pil_offset: float, eig_offset: float) -> None:
+        self.monitor_offset_combo.setCurrentIndex(max(0, self.monitor_offset_combo.findData(str(mode or "off"))))
+        self._set_combo_text(self.monitor_reference_combo, str(reference or "MonitorS"))
+        self.pil_monitor_offset_spin.setValue(float(pil_offset or 0.0))
+        self.eig_monitor_offset_spin.setValue(float(eig_offset or 0.0))
+        self._update_monitor_offset_controls()
+
+    def review_monitor_offset(self) -> None:
+        index = self.selected_index()
+        if index is None:
+            QtWidgets.QMessageBox.information(self, "Monitor Offset", "Select a task in the queue first.")
+            return
+        from aswaxs_live.app.monitor_offset_view import open_monitor_offset_dialog  # pylint: disable=import-outside-toplevel
+
+        open_monitor_offset_dialog(self.tasks[index], self)
 
     def review_frame_outliers(self) -> None:
         index = self.selected_index()
@@ -4276,8 +4389,13 @@ class DashboardWindow(QtWidgets.QMainWindow):
                     break
             self._set_combo_text(self.pil_monitor_combo, task.pil300k_monitor_key or "SPDS")
             self._set_combo_text(self.eig_monitor_combo, task.eig1m_monitor_key or "WPDS")
+            self._set_monitor_offset_controls(
+                task.monitor_offset_mode, task.monitor_reference_key, task.pil300k_monitor_offset, task.eig1m_monitor_offset
+            )
             self.capillary_spin.setValue(task.capillary_thickness)
             self.gc_thickness_spin.setValue(task.gc_thickness)
+            self.gc_q_min_spin.setValue(task.gc_q_range[0])
+            self.gc_q_max_spin.setValue(task.gc_q_range[1])
             self.energy_offset_spin.setValue(float(task.energy_offset_ev or 0.0))
             self.gc_group_spin.setValue(task.gc_group or 0)
             self.air_group_spin.setValue(task.air_group or 0)

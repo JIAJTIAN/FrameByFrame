@@ -85,6 +85,7 @@ def reduction_input_record(
     energy_offset_ev: float = 0.0,
     energy_trend_tolerance: float | None = None,
     population_choices: Sequence[str] | None = None,
+    monitor_offset: Mapping | None = None,
 ) -> dict:
     record = {
         "stage": "reduction",
@@ -113,6 +114,9 @@ def reduction_input_record(
         record["energy_trend_tolerance"] = float(energy_trend_tolerance)
     if population_choices:
         record["population_choices"] = sorted(str(value) for value in population_choices)
+    # Monitor offset (6.21.0): only when not off, so files reduced before it still match.
+    if monitor_offset:
+        record["monitor_offset"] = dict(monitor_offset)
     return record
 
 
@@ -361,6 +365,20 @@ def record_differences(stage: str, stored: Mapping, current: Mapping) -> list[st
             messages.append(
                 f"{stage}: file used {len(old)} raw files, task has {len(new)} ({differ} differ); redo analysis to apply"
             )
+        elif key == "monitor_offset":
+            messages.append(
+                f"{stage}: file used monitor offset {_monitor_offset_text(old)}, task says {_monitor_offset_text(new)}; "
+                "redo analysis to apply"
+            )
         else:
             messages.append(f"{stage}: file used {key} {old}, task says {new}; redo analysis to apply")
     return messages
+
+
+def _monitor_offset_text(record: Mapping | None) -> str:
+    if not record:
+        return "off"
+    text = str(record.get("mode", "?"))
+    if record.get("mode") == "manual":
+        text += f" {float(record.get('manual_value', 0.0)):g} counts"
+    return f"{text} (reference {record.get('reference_key', '?')})"
