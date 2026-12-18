@@ -11,8 +11,24 @@ from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as Navigation
 from matplotlib.colors import ListedColormap
 from matplotlib.figure import Figure
 
+from dataclasses import replace
+
 from aswaxs_live.tools.iq_viewer.qc_widget import FrameStabilityWidget
-from aswaxs_live.tools.iq_viewer.viewer import IQ_X_LABEL, IQ_Y_LABEL, PUBLICATION_COLORS
+from aswaxs_live.tools.iq_viewer.viewer import IQ_X_LABEL, IQ_Y_LABEL, H5CurveRecord, H5MetadataPanel
+from aswaxs_live.tools.viewer.curves import (
+    LEVEL_MONITOR,
+    AverageError,
+    BackgroundSlots,
+    ViewCurve,
+    average,
+    kind_for_detector,
+    level_note,
+    subtract,
+)
+from aswaxs_live.tools.viewer.export import export_file_name, export_view_curve
+from aswaxs_live.tools.viewer.files_panel import FilesPanel
+from aswaxs_live.tools.viewer.plotting import PlotOptions, draw_curves, prepared_curves
+from aswaxs_live.tools.viewer.processed_panel import ProcessedPanel
 
 from .session import (
     HistoryIndex,
@@ -85,6 +101,20 @@ class _PlanFileLoader(QtCore.QRunnable):
         self.signals.loaded.emit(plans, missing)
 
 
+def _section(title: str) -> tuple[QtWidgets.QWidget, QtWidgets.QVBoxLayout]:
+    """A titled part of the left column; the title row is the layout's first item."""
+    widget = QtWidgets.QWidget()
+    layout = QtWidgets.QVBoxLayout(widget)
+    layout.setContentsMargins(0, 2, 0, 0)
+    layout.setSpacing(3)
+    row = QtWidgets.QHBoxLayout()
+    label = QtWidgets.QLabel(title)
+    label.setStyleSheet("font-weight: bold;")
+    row.addWidget(label, 1)
+    layout.addLayout(row)
+    return widget, layout
+
+
 class OnlineAnalysisWorkspace(QtWidgets.QWidget):
     """Curve browser (every plan, live and saved), detector images, and frame QC.
 
@@ -131,8 +161,19 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         # True while the live view changes the selection itself, so that only a
         # selection made by the user pauses Follow Latest.
         self._live_selecting = False
+        # Live rows the live view selected itself; a user plot of only these keeps following.
+        self._follow_selection: set[int] = set()
+        # One background per curve kind (SAXS, WAXS, Combined), used by every plot until cleared.
+        self.backgrounds = BackgroundSlots()
         self._build_ui()
         self.curve_tree.itemSelectionChanged.connect(self._on_selection_changed)
+        self.files_panel.status.connect(self.selection_status.setText)
+        self.files_panel.activated.connect(lambda: self.plot_selected(user=True))
+        self.files_panel.plan_files_opened.connect(lambda paths: self.load_history(list(paths)))
+        self.files_panel.processed_opened.connect(lambda curves: self.processed_panel.add(list(curves), from_file=True))
+        self.files_panel.metadata_requested.connect(self.show_metadata)
+        self.processed_panel.status.connect(self.selection_status.setText)
+        self.processed_panel.activated.connect(lambda: self.plot_selected(user=True))
         self.tabs.currentChanged.connect(lambda _index: self.flush_display())
 
     # ---- layout -------------------------------------------------------------
@@ -169,12 +210,15 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         root.addWidget(self.splitter, 1)
 
         self.list_panel = QtWidgets.QWidget()
-        self.list_panel.setMinimumWidth(220)
-        self.list_panel.setMaximumWidth(380)
+        self.list_panel.setMinimumWidth(240)
+        self.list_panel.setMaximumWidth(480)
         list_layout = QtWidgets.QVBoxLayout(self.list_panel)
         list_layout.setContentsMargins(0, 0, 6, 0)
-        title_row = QtWidgets.QHBoxLayout()
-        title_row.addWidget(QtWidgets.QLabel("Reduced files by plan"), 1)
+        self.list_splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+        self.list_splitter.setChildrenCollapsible(False)
+
+        live_section, live_layout = _section("Live")
+        title_row = live_layout.itemAt(0).layout()
         self.history_button = QtWidgets.QToolButton()
         self.history_button.setText("History")
         self.history_button.setToolTip("Add saved plans, collapse or remove plans from the list.")
@@ -189,8 +233,6 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.clear_history_action = self.history_menu.addAction("Clear History List…", self.clear_history)
         self.history_button.setMenu(self.history_menu)
         title_row.addWidget(self.history_button)
-        list_layout.addLayout(title_row)
-
         self.curve_tree = QtWidgets.QTreeWidget()
         self.curve_tree.setColumnCount(3)
         self.curve_tree.setHeaderLabels(["File", "SAXS", "WAXS"])
@@ -210,24 +252,63 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
         for column in (1, 2):
             header.setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
-        self.curve_tree.doubleClicked.connect(lambda _index: self.plot_selected(user=True))
+        self.curve_tree.doubleClicked.connect(lambda _index: self._plot_live_double_click())
         self.curve_tree.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.CustomContextMenu)
         self.curve_tree.customContextMenuRequested.connect(self._show_tree_menu)
-        list_layout.addWidget(self.curve_tree, 1)
+        live_layout.addWidget(self.curve_tree, 1)
+        self.list_splitter.addWidget(live_section)
+
+        files_section, files_layout = _section("Files")
+        self.files_panel = FilesPanel()
+        files_layout.addWidget(self.files_panel, 1)
+        self.list_splitter.addWidget(files_section)
+
+        processed_section, processed_layout = _section("Processed")
+        self.processed_panel = ProcessedPanel()
+        processed_layout.addWidget(self.processed_panel, 1)
+        self.list_splitter.addWidget(processed_section)
+        self.list_splitter.setSizes([340, 220, 140])
+        list_layout.addWidget(self.list_splitter, 1)
+
         buttons = QtWidgets.QGridLayout()
         buttons.setSpacing(5)
         self.plot_button = QtWidgets.QPushButton("Plot Selected")
         self.plot_button.setObjectName("PrimaryActionButton")
-        self.plot_button.setToolTip("Plot the SAXS and WAXS curves of the selected rows or plans.")
+        self.plot_button.setToolTip("Plot the selected curves of all three lists (background subtracted when one is set).")
         self.plot_button.clicked.connect(lambda _checked=False: self.plot_selected(user=True))
+        buttons.addWidget(self.plot_button, 0, 0, 1, 3)
+        self.background_button = QtWidgets.QPushButton("Background")
+        self.background_button.setToolTip(
+            "Use the selected curve(s) as the background: one per detector (SAXS, WAXS) or a combined curve.\n"
+            "Every later plot, also the live view, is shown minus factor × background until you clear it."
+        )
+        self.background_button.clicked.connect(self.set_background_from_selection)
+        self.clear_background_button = QtWidgets.QPushButton("Clear Background")
+        self.clear_background_button.clicked.connect(self.clear_background)
+        self.average_button = QtWidgets.QPushButton("Average")
+        self.average_button.setToolTip(
+            "Average the selected curves (per detector) into the Processed list.\n"
+            "Curves of different energies, or whose q ranges do not overlap, are not averaged."
+        )
+        self.average_button.clicked.connect(self.average_selection)
+        self.subtract_button = QtWidgets.QPushButton("Subtract && Keep")
+        self.subtract_button.setToolTip("Put the selected curves minus the background into the Processed list.")
+        self.subtract_button.clicked.connect(self.subtract_and_keep)
+        self.export_button = QtWidgets.QPushButton("Export…")
+        self.export_button.setToolTip("Write the selected curves, as plotted, to XAnoS .dat files.")
+        self.export_button.clicked.connect(lambda _checked=False: self.export_selection())
+        buttons.addWidget(self.background_button, 1, 0)
+        buttons.addWidget(self.clear_background_button, 1, 1)
+        buttons.addWidget(self.average_button, 1, 2)
+        buttons.addWidget(self.subtract_button, 2, 0)
+        buttons.addWidget(self.export_button, 2, 1)
         self.qc_buttons: dict[str, QtWidgets.QPushButton] = {}
         for column, detector in enumerate(("Pil300K", "Eig1M")):
             button = QtWidgets.QPushButton(f"QC {DETECTOR_LABELS[detector]}")
             button.setToolTip(f"Frame-stability QC on the {DETECTOR_LABELS[detector]} ({detector}) curves of the selected rows or plans.")
             button.clicked.connect(lambda _checked=False, name=detector: self.run_qc(name))
             self.qc_buttons[detector] = button
-            buttons.addWidget(button, 1, column)
-        buttons.addWidget(self.plot_button, 0, 0, 1, 2)
+            buttons.addWidget(button, 3, column)
         list_layout.addLayout(buttons)
         self.selection_status = QtWidgets.QLabel("Waiting for reduced curves.")
         self.selection_status.setWordWrap(True)
@@ -243,6 +324,8 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.qc_widget.setMinimumWidth(0)
         self.qc_widget.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Expanding)
         self.tabs.addTab(self.qc_widget, "Frame Stability QC")
+        self.metadata_panel = H5MetadataPanel(self)
+        self.tabs.addTab(self.metadata_panel, "HDF5 Metadata")
         self.splitter.addWidget(self.tabs)
         self.splitter.setSizes([290, 1000])
         self.splitter.setStretchFactor(0, 0)
@@ -313,11 +396,47 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.curve_toolbar = NavigationToolbar(self.curve_canvas, self, coordinates=False)
         self.curve_axis = self.curve_figure.add_subplot(111)
         self._style_iq_axis()
+        options = QtWidgets.QHBoxLayout()
+        self.log_q_check = QtWidgets.QCheckBox("log q")
+        self.log_i_check = QtWidgets.QCheckBox("log I")
+        self.error_check = QtWidgets.QCheckBox("errors")
+        self.legend_check = QtWidgets.QCheckBox("legend")
+        self.absolute_check = QtWidgets.QCheckBox("Absolute scale: I × CF / thickness")
+        self.absolute_check.setToolTip(
+            "analysis.h5 curves that have a calibration factor are shown as I × CF / thickness (cm⁻¹),\n"
+            "applied after the background subtraction. Other curves are marked (no CF)."
+        )
+        for box, checked in ((self.log_q_check, True), (self.log_i_check, True), (self.error_check, False),
+                             (self.legend_check, True), (self.absolute_check, False)):
+            box.setChecked(checked)
+            box.toggled.connect(lambda _checked: self._replot())
+            options.addWidget(box)
+        options.addStretch(1)
+        layout.addLayout(options)
         layout.addWidget(self.curve_toolbar)
         layout.addWidget(self.curve_canvas, 1)
         self.curve_cursor = CursorReadout()
         attach_matplotlib(self.curve_canvas, self.curve_cursor)
         layout.addWidget(self.curve_cursor)
+        bar = QtWidgets.QHBoxLayout()
+        self.background_label = QtWidgets.QLabel(self.backgrounds.label())
+        self.background_label.setWordWrap(True)
+        self.background_label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+        self.background_factor_spin = QtWidgets.QDoubleSpinBox()
+        self.background_factor_spin.setDecimals(4)
+        self.background_factor_spin.setRange(-10.0, 10.0)
+        self.background_factor_spin.setSingleStep(0.01)
+        self.background_factor_spin.setValue(self.backgrounds.factor)
+        self.background_factor_spin.setToolTip("Plotted curve = curve − factor × background.")
+        self.background_factor_spin.valueChanged.connect(self._factor_changed)
+        bar_clear = QtWidgets.QToolButton()
+        bar_clear.setText("Clear")
+        bar_clear.clicked.connect(self.clear_background)
+        bar.addWidget(self.background_label, 1)
+        bar.addWidget(QtWidgets.QLabel("Factor"))
+        bar.addWidget(self.background_factor_spin)
+        bar.addWidget(bar_clear)
+        layout.addLayout(bar)
         return page
 
     def _image_page(self) -> QtWidgets.QWidget:
@@ -836,6 +955,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
                     self.curve_tree.clearSelection()
                     item.setSelected(True)
                     self.curve_tree.setCurrentItem(item, 0, QtCore.QItemSelectionModel.SelectionFlag.NoUpdate)
+                    self._follow_selection = {id(item)}
                 finally:
                     self._live_selecting = False
                 self.curve_tree.scrollToItem(item)
@@ -961,10 +1081,8 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         return chosen
 
     def plot_selected(self, *, switch_tab: bool = True, user: bool = False) -> None:
+        """Plot the selected curves of Live, Files and Processed, minus the background when one is set."""
         indices = self.selected_indices()
-        if not indices:
-            self.selection_status.setText("Select one or more completed curves or a plan.")
-            return
         # SAXS first, then WAXS, so a detector keeps the same colour from one
         # live update to the next regardless of which frame arrived last.
         ordered = self._plot_subset(indices)
@@ -973,32 +1091,209 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         except ValueError as exc:
             self.selection_status.setText(str(exc))
             return
-        if user:
-            self.set_following(False)  # keep this plot while the scan goes on
+        try:
+            others = self.files_panel.selected_curves(PLOT_LIMIT) + self.processed_panel.selected_curves()
+        except (OSError, KeyError, ValueError) as exc:
+            self.selection_status.setText(f"Could not read the selected file curves: {exc}")
+            return
+        if not ordered and not others:
+            self.selection_status.setText(
+                "Select one or more completed curves or a plan, or curves under Files or Processed."
+            )
+            return
+        if user and ordered and {id(item) for item in self.curve_tree.selectedItems()} != self._follow_selection:
+            self.set_following(False)  # the user's own Live rows: keep this plot while the scan goes on
         if set(ordered) != self._plotted:
             # Curves read back for the previous plot are not needed in RAM any more.
             self.store.trim_loaded(keep=set(ordered))
         self._plotted = set(ordered)
-        self.curve_axis.clear()
-        for number, index in enumerate(ordered):
-            record = self.store.records[index]
-            self.curve_axis.plot(
-                record.q,
-                record.intensity,
-                linewidth=1.0,
-                color=PUBLICATION_COLORS[number % len(PUBLICATION_COLORS)],
-                label=record.label,
-            )
-        self._style_iq_axis()
-        if len(ordered) <= 15:
-            self.curve_axis.legend(fontsize=7, loc="best")
+        report = draw_curves(self.curve_axis, self._live_view_curves(ordered) + others, self._plot_options(), self.backgrounds)
         self.curve_figure.tight_layout()
         self.curve_canvas.draw_idle()
         if switch_tab:
             self.tabs.setCurrentIndex(0)
-        suffix = f" ({len(ordered)} of {len(indices)} shown, evenly spaced)" if len(ordered) < len(indices) else ""
+        suffix = f" ({len(ordered)} of {len(indices)} live curves shown, evenly spaced)" if len(ordered) < len(indices) else ""
+        background = " with background subtraction" if not self.backgrounds.is_empty else ""
         paused = "" if self.following else " Live view paused; Follow Latest resumes it."
-        self.selection_status.setText(f"Plotted {len(ordered)} selected curve(s){suffix}.{paused}")
+        self.selection_status.setText(
+            f"Plotted {report.plotted} selected curve(s){suffix}{background}.{report.status()}{paused}"
+        )
+
+    def _plot_live_double_click(self) -> None:
+        """Double-clicking a Live row is choosing it: the live view pauses, as selecting rows does."""
+        self.set_following(False)
+        self.plot_selected(user=True)
+
+    def _plot_options(self) -> PlotOptions:
+        return PlotOptions(
+            log_q=self.log_q_check.isChecked(),
+            log_i=self.log_i_check.isChecked(),
+            errors=self.error_check.isChecked(),
+            legend=self.legend_check.isChecked(),
+            absolute=self.absolute_check.isChecked(),
+        )
+
+    def _live_view_curves(self, indices: list[int]) -> list[ViewCurve]:
+        curves = []
+        for index in indices:
+            record = self.store.records[index]
+            energy = float(record.energy_kev) if np.isfinite(record.energy_kev) else None
+            curves.append(
+                ViewCurve(
+                    label=record.label,
+                    q=np.asarray(record.q, dtype=float),
+                    intensity=np.asarray(record.intensity, dtype=float),
+                    sigma=None if record.sigma is None else np.asarray(record.sigma, dtype=float),
+                    kind=kind_for_detector(record.detector),
+                    level=LEVEL_MONITOR,
+                    energy_kev=energy,
+                    origin="live",
+                    source_path=record.source_path,
+                )
+            )
+        return curves
+
+    def selected_view_curves(self) -> list[ViewCurve]:
+        """Every selected curve of the three lists (Live curves read back from disk when needed)."""
+        indices = self.selected_indices()
+        self.store.ensure_loaded(indices)
+        try:
+            live = self._live_view_curves(indices)
+        finally:
+            self.store.trim_loaded(keep=self._plotted)
+        return live + self.files_panel.selected_curves() + self.processed_panel.selected_curves()
+
+    def _selection_or_message(self, action: str) -> list[ViewCurve] | None:
+        try:
+            curves = self.selected_view_curves()
+        except (OSError, KeyError, ValueError) as exc:
+            self.selection_status.setText(f"Could not read the selected curves: {exc}")
+            return None
+        if not curves:
+            self.selection_status.setText(f"Select the curves to {action} in Live, Files or Processed.")
+            return None
+        return curves
+
+    def _replot(self) -> None:
+        if self.curve_tree.selectedItems() or self.files_panel.selected_records() or self.processed_panel.selected_indices():
+            self.plot_selected(switch_tab=False)
+
+    # ---- background, average, subtract, export -------------------------------
+
+    def set_background_from_selection(self) -> None:
+        curves = self._selection_or_message("use as the background")
+        if curves is None:
+            return
+        kinds = [curve.kind for curve in curves]
+        repeated = sorted({kind for kind in kinds if kinds.count(kind) > 1})
+        if repeated:
+            self.selection_status.setText(
+                f"Select one background curve per detector ({len(curves)} selected, several {', '.join(repeated)}). "
+                "To use their mean, Average them first and pick the average under Processed."
+            )
+            return
+        self.backgrounds.set(curves)
+        self._show_background_marks()
+        # The background itself is not plotted minus itself: start from an empty selection.
+        self._live_selecting = True
+        try:
+            self.curve_tree.clearSelection()
+        finally:
+            self._live_selecting = False
+        self._follow_selection = set()
+        self.files_panel.clear_selection()
+        self.processed_panel.clear_selection()
+        self.selection_status.setText(f"{self.backgrounds.label()}. Select curves to plot them minus the background.")
+        if self.following:
+            self._pending_key = self._newest_complete_key()
+            self.flush_display()
+
+    def _show_background_marks(self) -> None:
+        curves = list(self.backgrounds.slots.values())
+        self.files_panel.set_background_records([curve.record for curve in curves if isinstance(curve.record, H5CurveRecord)])
+        self.processed_panel.set_background_curves([curve for curve in curves if curve.origin == "processed"])
+        self.background_label.setText(self.backgrounds.label())
+
+    def clear_background(self) -> None:
+        self.backgrounds.clear()
+        self._show_background_marks()
+        self._replot()
+        self.selection_status.setText("Background cleared.")
+
+    def _factor_changed(self, value: float) -> None:
+        self.backgrounds.factor = float(value)
+        self.background_label.setText(self.backgrounds.label())
+        if not self.backgrounds.is_empty:
+            self._replot()
+
+    def average_selection(self) -> None:
+        curves = self._selection_or_message("average")
+        if curves is None:
+            return
+        try:
+            results = average(curves)
+        except AverageError as exc:
+            self.selection_status.setText(str(exc))
+            return
+        self.processed_panel.add(results)
+        note = level_note({curve.level for curve in curves})
+        self.selection_status.setText(
+            f"Averaged {len(curves)} curve(s) into {len(results)} processed curve(s) under Processed.{note}"
+        )
+
+    def subtract_and_keep(self) -> None:
+        if self.backgrounds.is_empty:
+            self.selection_status.setText("Choose a background first (select a curve, then Background).")
+            return
+        curves = self._selection_or_message("subtract the background from")
+        if curves is None:
+            return
+        kept: list[ViewCurve] = []
+        notes: list[str] = []
+        for curve in curves:
+            background, note = self.backgrounds.for_curve(curve)
+            if note and note not in notes:
+                notes.append(note)
+            if background is None or background is curve:
+                continue
+            kept.append(replace(subtract(curve, background, self.backgrounds.factor), origin="processed"))
+        self.processed_panel.add(kept)
+        levels = {curve.level for curve in curves} | {curve.level for curve in self.backgrounds.slots.values()}
+        self.selection_status.setText(
+            f"Kept {len(kept)} background-subtracted curve(s) under Processed.{''.join(notes)}{level_note(levels)}"
+        )
+
+    def export_selection(self, folder: str | Path | None = None) -> list[Path]:
+        """Write the selected curves, as plotted (background subtracted, absolute scale), to .dat files."""
+        curves = self._selection_or_message("export")
+        if curves is None:
+            return []
+        shown, _notes, _unscaled = prepared_curves(curves, self.backgrounds, self.absolute_check.isChecked())
+        if folder is None:
+            folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Export the selected curves as XAnoS .dat files")
+            if not folder:
+                return []
+        folder = Path(folder)
+        folder.mkdir(parents=True, exist_ok=True)
+        written: list[Path] = []
+        used: set[str] = set()
+        try:
+            for curve in shown:
+                name = export_file_name(curve)
+                stem, number = name[:-4], 2
+                while name.lower() in used:
+                    name, number = f"{stem}_{number}.dat", number + 1
+                used.add(name.lower())
+                written.append(export_view_curve(folder / name, curve))
+        except (OSError, ValueError) as exc:
+            self.selection_status.setText(f"Could not export: {exc}")
+            return written
+        self.selection_status.setText(f"Exported {len(written)} curve(s) to {folder}.")
+        return written
+
+    def show_metadata(self, path: str, group: str = "") -> None:
+        self.metadata_panel.load(path, select=group or None)
+        self.tabs.setCurrentWidget(self.metadata_panel)
 
     def run_qc(self, detector: str) -> None:
         try:
