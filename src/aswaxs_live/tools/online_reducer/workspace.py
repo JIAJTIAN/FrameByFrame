@@ -39,6 +39,9 @@ SORT_ROLE = QtCore.Qt.ItemDataRole.UserRole + 2
 DISPLAY_INTERVAL_MS = 250
 # Plotting more curves than this shows an evenly spaced subset of the selection.
 PLOT_LIMIT = 100
+# During a plan the saved curves in RAM are trimmed to the newest
+# LOADED_CURVE_LIMIT per detector once every this many reduced curves.
+TRIM_EVERY = 200
 WAITING_COLOR = "#8a94a3"
 FAILED_COLOR = "#b42318"
 # Detector image Mask option: the integration mask (sent with each image) shown or not.
@@ -110,6 +113,8 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self._live_scan: dict[str, str] = {}  # detector -> scan id of its newest plan start
         self._run_id = ""
         self._latest_plan: str | None = None
+        self._plotted: set[int] = set()  # store indices drawn in the I(q) plot
+        self._added_since_trim = 0
         self._live_files: set[str] = set()  # frames_1d files written by this session's reducer
         self._listed_files: set[str] = set()  # frames_1d files whose rows are in the store
         self._loaders: list[_PlanFileLoader] = []
@@ -648,6 +653,10 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             if record.frames_1d_path not in self._plan_files[record.plan_key]:
                 self._plan_files[record.plan_key].add(record.frames_1d_path)
                 self.history.add([record.frames_1d_path])
+        self._added_since_trim += 1
+        if self._added_since_trim >= TRIM_EVERY:
+            self._added_since_trim = 0
+            self.store.trim_loaded(keep=self._plotted)
         item = self._set_curve_cell(record, index)
         self._failed.pop((record.plan_key, pair_key(record.source_path), record.detector), None)
         self._update_plan_item(record.plan_key)
@@ -766,6 +775,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.history.remove(files)
         self._listed_files -= {file_key(path) for path in files}
         self.store.remove_plans(keys)
+        self._plotted.clear()  # store indices shift
         self._failed = {name: value for name, value in self._failed.items() if name[0] not in keys}
         for key in keys:
             self._plan_files.pop(key, None)
@@ -962,6 +972,10 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             return
         if user:
             self.set_following(False)  # keep this plot while the scan goes on
+        if set(ordered) != self._plotted:
+            # Curves read back for the previous plot are not needed in RAM any more.
+            self.store.trim_loaded(keep=set(ordered))
+        self._plotted = set(ordered)
         self.curve_axis.clear()
         for number, index in enumerate(ordered):
             record = self.store.records[index]
@@ -990,6 +1004,9 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         except ValueError as exc:
             self.selection_status.setText(str(exc))
             return
+        finally:
+            # The QC keeps its own stacked copy; curves read back for it go back to disk.
+            self.store.trim_loaded(keep=self._plotted)
         self.tabs.setCurrentIndex(2)
         self.selection_status.setText(f"QC calculated from {series.frame_index.size} selected curves.")
 

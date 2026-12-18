@@ -18,7 +18,10 @@ from .session import HISTORY_NAME
 from .setup_checks import (
     MASK_FILTER,
     MASK_SUFFIXES,
+    DEFAULT_MONITOR,
     MONITOR_CHOICES,
+    PAIR_MONITOR,
+    monitor_choices,
     PONI_FILTER,
     PONI_SUFFIXES,
     RAW_FILTER,
@@ -183,6 +186,16 @@ class MainWindow(QtWidgets.QMainWindow):
         # SAXS + WAXS settings
         self.pair_group = QtWidgets.QGroupBox("SAXS + WAXS detectors")
         pair_layout = QtWidgets.QVBoxLayout(self.pair_group)
+        pair_monitor_form = QtWidgets.QFormLayout()
+        self.pair_monitor = MonitorCombo("Pil300K")
+        self.pair_monitor.set_choices(monitor_choices(PAIR_MONITOR))
+        self.pair_monitor.setToolTip(
+            "Monitor that both detectors' frames are divided by. With SAXS and WAXS both in,\n"
+            "the SAXS beam-stop diode (SPDS) normalizes both. Test with Raw File... lists\n"
+            "the names found in a real frame."
+        )
+        pair_monitor_form.addRow("Monitor (both detectors)", self.pair_monitor)
+        pair_layout.addLayout(pair_monitor_form)
         saxs_box = QtWidgets.QGroupBox("SAXS (Pil300K)")
         saxs_form = QtWidgets.QFormLayout(saxs_box)
         waxs_box = QtWidgets.QGroupBox("WAXS (Eig1M)")
@@ -199,16 +212,12 @@ class MainWindow(QtWidgets.QMainWindow):
         saxs_form.addRow("Bluesky detector name", self.saxs_det_name)
         self.pil_poni = self._path_row(saxs_form, "PONI", PONI_FILTER)
         self.pil_mask = self._path_row(saxs_form, "Mask", MASK_FILTER)
-        self.pil_monitor = MonitorCombo("Pil300K")
-        saxs_form.addRow("Monitor", self.pil_monitor)
-        self.pil_test_button = self._test_button(saxs_form, lambda: self._pair_setup("Pil300K"), self.pil_monitor)
+        self.pil_test_button = self._test_button(saxs_form, lambda: self._pair_setup("Pil300K"), self.pair_monitor)
         waxs_form.addRow("ZMQ endpoint", self.waxs_endpoint)
         waxs_form.addRow("Bluesky detector name", self.waxs_det_name)
         self.eig_poni = self._path_row(waxs_form, "PONI", PONI_FILTER)
         self.eig_mask = self._path_row(waxs_form, "Mask", MASK_FILTER)
-        self.eig_monitor = MonitorCombo("Eig1M")
-        waxs_form.addRow("Monitor", self.eig_monitor)
-        self.eig_test_button = self._test_button(waxs_form, lambda: self._pair_setup("Eig1M"), self.eig_monitor)
+        self.eig_test_button = self._test_button(waxs_form, lambda: self._pair_setup("Eig1M"), self.pair_monitor)
         form_root.addWidget(self.pair_group)
 
         # Single-detector settings (kept separately from the SAXS + WAXS ones)
@@ -504,7 +513,7 @@ class MainWindow(QtWidgets.QMainWindow):
                    (self.saxs_det_name,c.saxs_detector_name),(self.waxs_det_name,c.waxs_detector_name),
                    (self.remote_path_prefix,c.remote_path_prefix),(self.local_path_prefix,c.local_path_prefix),
                    (self.pil_poni,c.pil300k_poni),(self.pil_mask,c.pil300k_mask),(self.eig_poni,c.eig1m_poni),(self.eig_mask,c.eig1m_mask),
-                   (self.pil_monitor,c.pil300k_monitor_key),(self.eig_monitor,c.eig1m_monitor_key),(self.dataset,c.dataset_path)]
+                   (self.pair_monitor,c.pair_monitor_key),(self.dataset,c.dataset_path)]
         for widget, value in mapping: widget.setText(str(value))
         for widget, value in [(self.single_endpoint, c.single_endpoint), (self.single_det_name, c.single_detector_name),
                               (self.single_poni, c.single_poni), (self.single_mask, c.single_mask),
@@ -536,7 +545,7 @@ class MainWindow(QtWidgets.QMainWindow):
             local_path_prefix=clean_path(self.local_path_prefix.text()),
             pil300k_poni=clean_path(self.pil_poni.text()), pil300k_mask=clean_path(self.pil_mask.text()),
             eig1m_poni=clean_path(self.eig_poni.text()), eig1m_mask=clean_path(self.eig_mask.text()),
-            dataset_path=self.dataset.text().strip(), pil300k_monitor_key=self.pil_monitor.text().strip(), eig1m_monitor_key=self.eig_monitor.text().strip(),
+            dataset_path=self.dataset.text().strip(), pair_monitor_key=self.pair_monitor.text().strip(),
             npt=self.npt.value(), file_ready_timeout_seconds=self.ready_timeout.value(),
             detector_mode=str(self.detector_mode.currentData()),
             single_detector=str(self.single_detector.currentData()),
@@ -579,12 +588,13 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def _pair_fields(self, detector: str) -> dict[QtWidgets.QLineEdit, str]:
         """Single-detector field -> the same setting of *detector* in SAXS + WAXS mode."""
+        # The monitor is not copied: alone, each detector is normalized by its own beam stop.
         if detector == "Pil300K":
             values = (self.saxs_endpoint.text(), self.saxs_det_name.text() or "Pil300K",
-                      self.pil_poni.text(), self.pil_mask.text(), self.pil_monitor.text())
+                      self.pil_poni.text(), self.pil_mask.text(), DEFAULT_MONITOR["Pil300K"])
         else:
             values = (self.waxs_endpoint.text(), self.waxs_det_name.text() or "Eig1M",
-                      self.eig_poni.text(), self.eig_mask.text(), self.eig_monitor.text())
+                      self.eig_poni.text(), self.eig_mask.text(), DEFAULT_MONITOR["Eig1M"])
         fields = (self.single_endpoint, self.single_det_name, self.single_poni, self.single_mask, self.single_monitor)
         return dict(zip(fields, (value.strip() for value in values)))
 

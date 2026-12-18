@@ -15,6 +15,14 @@ def safe_name(value: str) -> str:
 
 
 ANALYSIS_SUFFIX = "_analysis.h5"
+# Beam-stop diodes the frames are divided by. With SAXS in (alone or with WAXS) the SAXS
+# beam stop (SPDS) normalizes every detector; with WAXS alone, the WAXS beam stop (WPDS).
+BEAM_STOP_MONITORS = ("SPDS", "WPDS", "SPD", "WPD", "I0", "Monitor")
+
+
+def default_monitor_key(detector_mode: str) -> str:
+    """Beam-stop monitor for a detector mode ("both", "pil300k" or "eig1m")."""
+    return "WPDS" if detector_mode == "eig1m" else "SPDS"
 
 
 def task_output_dir(sample_root: Path, task_name: str) -> Path:

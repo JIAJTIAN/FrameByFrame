@@ -163,8 +163,8 @@ def test_calibration_step_auto_scans_monitor_pvs(tmp_path, monkeypatch) -> None:
         app.processEvents()
 
     assert window.builder_stack.currentIndex() == 3
-    assert window.pil_monitor_combo.findText("OLD_SPDS") >= 0
-    assert window.eig_monitor_combo.findText("OLD_WPDS") >= 0
+    assert window.monitor_combo.findText("OLD_SPDS") >= 0
+    assert window.monitor_combo.findText("OLD_WPDS") >= 0
     sequence_page = window.builder_stack.widget(1)
     calibration_page = window.builder_stack.widget(3)
     assert window.scan_monitor_button in calibration_page.findChildren(QtWidgets.QPushButton)

@@ -45,7 +45,7 @@ from aswaxs_live.paths import PROJECT_DIR, legacy_settings_file, settings_file
 from aswaxs_live.reduction.stage_markers import AnalysisFileError
 from aswaxs_live.reduction.xanos_export import _safe_output_name, _xanos_curve_filename
 from aswaxs_live.workflows.file_timing import TimingBreak, TimingSummary, file_written_times, find_timing_breaks, format_duration
-from aswaxs_live.workflows.task import task_output_dir
+from aswaxs_live.workflows.task import BEAM_STOP_MONITORS, default_monitor_key, task_output_dir
 from aswaxs_live.workflows.queue import (
     DEFAULT_QUEUE_PATH,
     AsaxsPair,
@@ -254,6 +254,14 @@ def _is_scalar_like(value: object) -> bool:
     except Exception:
         return False
     return array.size <= 16 and array.ndim <= 1 and array.dtype.kind in {"i", "u", "f", "b"}
+
+
+def _monitor_summary(task: TaskSpec) -> str:
+    detectors = task.active_detectors()
+    keys = {"Pil300K": task.pil300k_monitor_key, "Eig1M": task.eig1m_monitor_key}
+    if len(detectors) == 2 and keys["Pil300K"] == keys["Eig1M"]:
+        return f"Monitor PV: {keys['Pil300K']} (both detectors)"
+    return "Monitor PV: " + ", ".join(f"{detector}={keys[detector]}" for detector in detectors)
 
 
 def _file_basename(path: object) -> str:
@@ -2169,16 +2177,17 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.pil_mask_edit = QtWidgets.QLineEdit()
         self.eig_poni_edit = QtWidgets.QLineEdit()
         self.eig_mask_edit = QtWidgets.QLineEdit()
-        self.pil_monitor_combo = QtWidgets.QComboBox()
-        self.pil_monitor_combo.setEditable(True)
-        self.pil_monitor_combo.addItems(["SPDS", "SPD", "I0", "ion_chamber", "monitor"])
-        self.pil_monitor_combo.setCurrentText("SPDS")
-        self.pil_monitor_combo.setToolTip("HDF5 metadata/PV key used to normalize Pil300K/SAXS frames.")
-        self.eig_monitor_combo = QtWidgets.QComboBox()
-        self.eig_monitor_combo.setEditable(True)
-        self.eig_monitor_combo.addItems(["WPDS", "WPD", "I0", "ion_chamber", "monitor"])
-        self.eig_monitor_combo.setCurrentText("WPDS")
-        self.eig_monitor_combo.setToolTip("HDF5 metadata/PV key used to normalize Eig1M/WAXS frames.")
+        # One beam-stop monitor for every detector of the task (6.21.1): the SAXS beam stop
+        # when SAXS is in, alone or with WAXS; the WAXS beam stop only for WAXS alone.
+        self.monitor_combo = QtWidgets.QComboBox()
+        self.monitor_combo.setEditable(True)
+        self.monitor_combo.addItems(list(BEAM_STOP_MONITORS))
+        self.monitor_combo.setCurrentText(default_monitor_key("both"))
+        self.monitor_combo.setToolTip(
+            "HDF5 metadata/PV key every frame is divided by, for all detectors of the task.\n"
+            "SAXS + WAXS or SAXS only: the SAXS beam stop (SPDS). WAXS only: the WAXS beam stop (WPDS)."
+        )
+        self._monitor_default = default_monitor_key("both")
         self.scan_monitor_button = QtWidgets.QPushButton("Scan PVs from HDF5")
         self.scan_monitor_button.setToolTip("Read available scalar monitor/PV names from the selected raw HDF5 files.")
         self.scan_monitor_button.clicked.connect(self.scan_monitor_pvs_from_h5)
@@ -2186,10 +2195,12 @@ class DashboardWindow(QtWidgets.QMainWindow):
         monitor_group = QtWidgets.QGroupBox("Monitor Normalization")
         monitor_group.setMaximumWidth(1000)
         monitor_form = QtWidgets.QFormLayout(monitor_group)
-        self.pil_monitor_label = QtWidgets.QLabel("Pil300K / SAXS PV")
-        self.eig_monitor_label = QtWidgets.QLabel("Eig1M / WAXS PV")
-        monitor_form.addRow(self.pil_monitor_label, self.pil_monitor_combo)
-        monitor_form.addRow(self.eig_monitor_label, self.eig_monitor_combo)
+        self.monitor_note = QtWidgets.QLabel()
+        self.monitor_note.setWordWrap(True)
+        self.monitor_note.setStyleSheet("color: #536273;")
+        monitor_form.addRow("Beam-stop monitor", self.monitor_combo)
+        monitor_form.addRow("", self.monitor_note)
+        self._follow_monitor_default("both")
         monitor_scan_row = QtWidgets.QHBoxLayout()
         monitor_scan_row.addWidget(self.scan_monitor_button)
         monitor_scan_row.addStretch(1)
@@ -2722,8 +2733,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.eig_mask_edit,
         ]:
             edit.textChanged.connect(self.schedule_save_builder_settings)
-        self.pil_monitor_combo.currentTextChanged.connect(self.schedule_save_builder_settings)
-        self.eig_monitor_combo.currentTextChanged.connect(self.schedule_save_builder_settings)
+        self.monitor_combo.currentTextChanged.connect(self.schedule_save_builder_settings)
         self.monitor_offset_combo.currentIndexChanged.connect(self.schedule_save_builder_settings)
         self.monitor_reference_combo.currentTextChanged.connect(self.schedule_save_builder_settings)
         self.pil_monitor_offset_spin.valueChanged.connect(self.schedule_save_builder_settings)
@@ -2785,8 +2795,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "pil300k_mask": self.pil_mask_edit.text(),
             "eig1m_poni": self.eig_poni_edit.text(),
             "eig1m_mask": self.eig_mask_edit.text(),
-            "pil300k_monitor_key": self.pil_monitor_combo.currentText(),
-            "eig1m_monitor_key": self.eig_monitor_combo.currentText(),
+            "monitor_key": self.monitor_combo.currentText(),
             "monitor_offset_mode": str(self.monitor_offset_combo.currentData()),
             "monitor_reference_key": self.monitor_reference_combo.currentText(),
             "pil300k_monitor_offset": self.pil_monitor_offset_spin.value(),
@@ -2848,8 +2857,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.pil_mask_edit.setText(str(payload.get("pil300k_mask", self.pil_mask_edit.text())))
             self.eig_poni_edit.setText(str(payload.get("eig1m_poni", self.eig_poni_edit.text())))
             self.eig_mask_edit.setText(str(payload.get("eig1m_mask", self.eig_mask_edit.text())))
-            self._set_combo_text(self.pil_monitor_combo, str(payload.get("pil300k_monitor_key", "SPDS")))
-            self._set_combo_text(self.eig_monitor_combo, str(payload.get("eig1m_monitor_key", "WPDS")))
+            mode = str(payload.get("detector_mode", "both"))
+            # Settings saved before 6.21.1 had one key per detector: take the one of the detector in use.
+            legacy = payload.get("eig1m_monitor_key") if mode == "eig1m" else payload.get("pil300k_monitor_key")
+            self._set_combo_text(self.monitor_combo, str(payload.get("monitor_key") or legacy or default_monitor_key(mode)))
             self._set_monitor_offset_controls(
                 str(payload.get("monitor_offset_mode", "auto")),
                 str(payload.get("monitor_reference_key", "MonitorS")),
@@ -2976,19 +2987,31 @@ class DashboardWindow(QtWidgets.QMainWindow):
         for name, visible in (
             ("pil_raw_group", use_pil),
             ("pil_calibration_group", use_pil),
-            ("pil_monitor_label", use_pil),
-            ("pil_monitor_combo", use_pil),
             ("eig_raw_group", use_eig),
             ("eig_calibration_group", use_eig),
-            ("eig_monitor_label", use_eig),
-            ("eig_monitor_combo", use_eig),
         ):
             widget = getattr(self, name, None)
             if widget is not None:
                 widget.setVisible(visible)
+        self._follow_monitor_default(mode)
         self._update_sequence_summary()
         self.scan_builder_folder()
         self.schedule_save_builder_settings()
+
+    def _follow_monitor_default(self, mode: str) -> None:
+        """Switch the monitor to the new mode's beam stop unless a different one was chosen by hand."""
+        new_default = default_monitor_key(mode)
+        current = self.monitor_combo.currentText().strip()
+        if not current or current == self._monitor_default:
+            self._set_combo_text(self.monitor_combo, new_default)
+        self._monitor_default = new_default
+        self.monitor_note.setText(
+            {
+                "both": "SAXS + WAXS: both detectors are normalized by the SAXS beam stop (SPDS).",
+                "pil300k": "SAXS only: normalized by the SAXS beam stop (SPDS).",
+                "eig1m": "WAXS only: normalized by the WAXS beam stop (WPDS).",
+            }.get(mode, "")
+        )
 
     def _set_reduction_mode(self, mode: str) -> None:
         actual = mode if mode in {"asaxs", "saxs"} else "asaxs"
@@ -3388,8 +3411,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self._monitor_pv_scan_signature = signature
         pil_candidates = self._monitor_candidates_for_detector("Pil300K")
         eig_candidates = self._monitor_candidates_for_detector("Eig1M")
-        self._add_combo_candidates(self.pil_monitor_combo, pil_candidates)
-        self._add_combo_candidates(self.eig_monitor_combo, eig_candidates)
+        self._add_combo_candidates(self.monitor_combo, list(dict.fromkeys(pil_candidates + eig_candidates)))
         message_parts = []
         if pil_candidates:
             message_parts.append(f"Pil300K: {len(pil_candidates)} candidate(s)")
@@ -3496,6 +3518,9 @@ class DashboardWindow(QtWidgets.QMainWindow):
             pil, eig = len(pil_files), len(eig_files)
         else:
             pil, eig = self._folder_scan_counts
+        monitor_key = self.monitor_combo.currentText().strip() or default_monitor_key(
+            str(self.detector_mode_combo.currentData() or "both")
+        )
         return TaskSpec(
             task_name=self.task_name_edit.text().strip() or safe_name(Path(self.raw_folder_edit.text()).name),
             raw_folder=self.raw_folder_edit.text().strip(),
@@ -3507,8 +3532,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
             pil300k_mask=self.pil_mask_edit.text().strip(),
             eig1m_poni=self.eig_poni_edit.text().strip(),
             eig1m_mask=self.eig_mask_edit.text().strip(),
-            pil300k_monitor_key=self.pil_monitor_combo.currentText().strip() or "SPDS",
-            eig1m_monitor_key=self.eig_monitor_combo.currentText().strip() or "WPDS",
+            pil300k_monitor_key=monitor_key,
+            eig1m_monitor_key=monitor_key,
             monitor_offset_mode=str(self.monitor_offset_combo.currentData() or "auto"),
             monitor_reference_key=self.monitor_reference_combo.currentText().strip() or "MonitorS",
             pil300k_monitor_offset=self.pil_monitor_offset_spin.value(),
@@ -3959,7 +3984,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             f"Eig1M files: {task.eig1m_count}",
             f"Sequence: {task.sequence_label}",
             f"PONI/mask: {task.detector_label} configured",
-            f"Monitor PVs: Pil300K={task.pil300k_monitor_key}, Eig1M={task.eig1m_monitor_key}",
+            _monitor_summary(task),
             "Monitor offset: "
             + {
                 "auto": f"auto (fit vs {task.monitor_reference_key}, applied if it passes)",
@@ -4387,8 +4412,16 @@ class DashboardWindow(QtWidgets.QMainWindow):
                 if cal_path and Path(cal_path).parent.exists():
                     self._calibration_dir = str(Path(cal_path).parent)
                     break
-            self._set_combo_text(self.pil_monitor_combo, task.pil300k_monitor_key or "SPDS")
-            self._set_combo_text(self.eig_monitor_combo, task.eig1m_monitor_key or "WPDS")
+            detectors = task.active_detectors()
+            monitor = (task.pil300k_monitor_key if "Pil300K" in detectors else task.eig1m_monitor_key) or default_monitor_key(task.detector_mode)
+            self._set_combo_text(self.monitor_combo, monitor)
+            if len(detectors) == 2 and task.pil300k_monitor_key != task.eig1m_monitor_key:
+                note = (
+                    f"This task normalized Eig1M by {task.eig1m_monitor_key}; the builder uses one monitor "
+                    f"({monitor}) for both detectors, so a task built from here normalizes WAXS by {monitor}."
+                )
+                self.statusBar().showMessage(note)
+                self.log(note)
             self._set_monitor_offset_controls(
                 task.monitor_offset_mode, task.monitor_reference_key, task.pil300k_monitor_offset, task.eig1m_monitor_offset
             )

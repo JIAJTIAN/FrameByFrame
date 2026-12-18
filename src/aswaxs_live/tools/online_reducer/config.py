@@ -44,8 +44,8 @@ class OnlineConfig:
     eig1m_poni: str = ""
     eig1m_mask: str = ""
     dataset_path: str = "entry/data/data"
-    pil300k_monitor_key: str = "SPDS"
-    eig1m_monitor_key: str = "WPDS"
+    # Both detectors are normalized by the SAXS beam stop when both are in.
+    pair_monitor_key: str = "SPDS"
     # Single-detector mode keeps its own settings, so switching modes never
     # overwrites the SAXS + WAXS calibration. Empty fields are filled in the
     # window from the chosen detector's SAXS + WAXS settings.
@@ -74,9 +74,9 @@ class OnlineConfig:
             )
         return (
             DetectorSetup("Pil300K", self.saxs_endpoint, self.saxs_detector_name or "Pil300K",
-                          self.pil300k_poni, self.pil300k_mask, self.pil300k_monitor_key),
+                          self.pil300k_poni, self.pil300k_mask, self.pair_monitor_key),
             DetectorSetup("Eig1M", self.waxs_endpoint, self.waxs_detector_name or "Eig1M",
-                          self.eig1m_poni, self.eig1m_mask, self.eig1m_monitor_key),
+                          self.eig1m_poni, self.eig1m_mask, self.pair_monitor_key),
         )
 
     def detector_keys(self) -> tuple[str, ...]:
@@ -156,6 +156,9 @@ class OnlineConfig:
             values = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return cls()
+        if "pair_monitor_key" not in values and values.get("pil300k_monitor_key"):
+            # Before 6.21.1 each detector had its own monitor; SAXS + WAXS now share the SAXS one.
+            values["pair_monitor_key"] = values["pil300k_monitor_key"]
         known = cls.__dataclass_fields__
         return cls(**{key: value for key, value in values.items() if key in known})
 

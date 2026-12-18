@@ -62,6 +62,35 @@ def _event_hdf5_path(doc: dict, bluesky_name: str) -> str | None:
     return None
 
 
+def unpack_event_page(page: dict) -> list[dict]:
+    """Split a Bluesky ``event_page`` (columns of values) into single event documents.
+
+    A page holds ``data`` / ``timestamps`` / ``filled`` as {key: [value per event]} and
+    ``seq_num`` / ``time`` / ``uid`` as lists. Read as one event, its file name field is a
+    list ("['...h5']") and the frames were silently dropped.
+    """
+    columns = ("seq_num", "time", "uid")
+    lengths = [len(page[name]) for name in columns if isinstance(page.get(name), list)]
+    for name in ("data", "timestamps"):
+        lengths += [len(value) for value in dict(page.get(name) or {}).values() if isinstance(value, list)]
+    count = max(lengths, default=0)
+    events = []
+    for number in range(count):
+        event: dict = {key: value for key, value in page.items() if key not in (*columns, "data", "timestamps", "filled")}
+        for name in columns:
+            values = page.get(name)
+            if isinstance(values, list) and number < len(values):
+                event[name] = values[number]
+        for name in ("data", "timestamps", "filled"):
+            event[name] = {
+                key: values[number]
+                for key, values in dict(page.get(name) or {}).items()
+                if isinstance(values, list) and number < len(values)
+            }
+        events.append(event)
+    return events
+
+
 def _detector_matches(hdf5_path: Path, detector: str) -> bool:
     """Return True if the file path appears to belong to this detector.
 
@@ -221,11 +250,14 @@ class ZmqReceiver(QtCore.QObject):
 
                         elif doc_type in ("event", "event_page"):
                             bluesky_name = self.bluesky_names.get(detector, detector)
-                            raw_path = _event_hdf5_path(doc_body, bluesky_name)
-                            if raw_path is not None:
+                            events = unpack_event_page(doc_body) if doc_type == "event_page" else [doc_body]
+                            for event in events:
+                                raw_path = _event_hdf5_path(event, bluesky_name)
+                                if raw_path is None:
+                                    continue
                                 hdf5_path = self._apply_path_prefix(raw_path)
                                 counts[detector] += 1
-                                self.image_received.emit(detector, str(hdf5_path), doc_body)
+                                self.image_received.emit(detector, str(hdf5_path), event)
                                 self.message_stats.emit(
                                     detector, counts[detector], endpoint_for[sock]
                                 )

@@ -211,17 +211,17 @@ def test_fields_are_marked_while_unusable(window, tmp_path: Path) -> None:
 
 
 def test_monitor_is_a_drop_down_filled_from_a_raw_file(window, tmp_path: Path) -> None:
-    assert isinstance(window.pil_monitor, app_module.MonitorCombo)
-    assert window.pil_monitor.findText("SPD") >= 0 and window.eig_monitor.findText("WPD") >= 0
+    assert isinstance(window.pair_monitor, app_module.MonitorCombo)
+    assert window.pair_monitor.findText("SPD") >= 0 and window.pair_monitor.findText("WPD") >= 0
     window.pil_poni.setText(_poni(tmp_path / "saxs.poni", "Pilatus300k"))
     window.pil_mask.setText(_mask(tmp_path / "saxs.npy", PIL_SHAPE))
-    window.pil_monitor.setText("SPDS")
+    window.pair_monitor.setText("SPDS")
     raw = _raw(tmp_path / "raw" / "S_0001_0001.h5", PIL_SHAPE, {"SPD": 100.0, "Beam_Current": 101.0})
-    window.test_with_raw_file(window._pair_setup("Pil300K"), window.pil_monitor, raw)
-    assert window.last_test_result.errors and window.pil_monitor.text() == "SPDS"  # the typed value is kept
-    assert [window.pil_monitor.itemText(i) for i in range(window.pil_monitor.count())] == ["Beam_Current", "SPD"]
-    window.pil_monitor.setText("SPD")
-    window.test_with_raw_file(window._pair_setup("Pil300K"), window.pil_monitor, raw)
+    window.test_with_raw_file(window._pair_setup("Pil300K"), window.pair_monitor, raw)
+    assert window.last_test_result.errors and window.pair_monitor.text() == "SPDS"  # the typed value is kept
+    assert [window.pair_monitor.itemText(i) for i in range(window.pair_monitor.count())] == ["Beam_Current", "SPD"]
+    window.pair_monitor.setText("SPD")
+    window.test_with_raw_file(window._pair_setup("Pil300K"), window.pair_monitor, raw)
     assert window.last_test_result.errors == []
 
     window.detector_mode.setCurrentIndex(window.detector_mode.findData(MODE_SINGLE))
@@ -237,7 +237,7 @@ def test_save_is_refused_for_a_swapped_mask(window, tmp_path: Path, monkeypatch:
     for edit, value in ((window.saxs_endpoint, config.saxs_endpoint), (window.waxs_endpoint, config.waxs_endpoint),
                         (window.pil_poni, config.pil300k_poni), (window.pil_mask, config.pil300k_mask),
                         (window.eig_poni, _poni(tmp_path / "eig.poni", "Eiger1M")), (window.eig_mask, config.eig1m_mask),
-                        (window.pil_monitor, "SPD"), (window.eig_monitor, "WPD")):
+                        (window.pair_monitor, "SPD")):
         edit.setText(value)
     window.apply_setup_and_hide()
     assert messages and "other detector's mask" in messages[-1]

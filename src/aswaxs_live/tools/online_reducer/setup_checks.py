@@ -13,6 +13,8 @@ import re
 
 import numpy as np
 
+from aswaxs_live.workflows.task import BEAM_STOP_MONITORS, default_monitor_key
+
 from .config import DETECTOR_LABELS, DetectorSetup
 
 PONI_SUFFIXES = (".poni",)
@@ -21,10 +23,18 @@ PONI_FILTER = "PONI files (*.poni)"
 MASK_FILTER = "Mask files (*.msk *.edf *.npy)"
 RAW_FILTER = "Raw HDF5 files (*.h5 *.hdf5)"
 # Monitor names offered in the drop-down before a raw file has been read.
-MONITOR_CHOICES = {
-    "Pil300K": ("SPDS", "SPD", "Monitor", "I0"),
-    "Eig1M": ("WPDS", "WPD", "Monitor", "I0"),
-}
+# Beam-stop diode that normalizes the frames: the SAXS beam stop (SPDS) when SAXS is in,
+# for both detectors in SAXS + WAXS mode; the WAXS beam stop (WPDS) only for WAXS alone.
+DEFAULT_MONITOR = {"Pil300K": default_monitor_key("pil300k"), "Eig1M": default_monitor_key("eig1m")}
+PAIR_MONITOR = default_monitor_key("both")
+
+
+def monitor_choices(default: str) -> tuple[str, ...]:
+    """Every beam-stop monitor name, *default* first; not limited to one detector's diode."""
+    return (default, *(name for name in BEAM_STOP_MONITORS if name != default))
+
+
+MONITOR_CHOICES = {key: monitor_choices(value) for key, value in DEFAULT_MONITOR.items()}
 # Words expected in the PONI's detector name for each detector slot.
 DETECTOR_FAMILIES = {"Pil300K": ("pilatus",), "Eig1M": ("eiger",)}
 MONITOR_NAME_HINTS = ("pd", "monitor", "i0", "ion", "diode", "current", "counter")

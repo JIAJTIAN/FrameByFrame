@@ -99,9 +99,17 @@ The step opens with the file count the sequence needs. Browse to or paste an exp
 
 Set a **PONI file** and **Mask file** for each active detector. The PONI file encodes beam center, sample-detector distance, and detector tilt; the mask excludes dead pixels, beamstop shadow, and module gaps.
 
-**Monitor normalization PV** — choose the beamline intensity monitor channel for flux normalization. The PV names are read from the raw files when the step opens; *Scan PVs from HDF5* reads them again.
+**Beam-stop monitor (6.21.1)** — one monitor PV normalizes every detector of the task. It follows the detector mode:
 
-**Monitor offset (6.21.0)** — frames are normalized by $W - b_0$ instead of $W$ (WPDS for Eig1M, SPDS for Pil300K). If the monitor carries $b_0$ counts that are not beam, $I/W$ is too low by $(W-b_0)/W$; this is largest where $W$ is small (absorbing samples, low energies), so in an energy scan it fakes an I-vs-energy trend. Before reducing, the monitor and a reference monitor (default `MonitorS`) of every frame are read (metadata only, in parallel). In each energy/group block where the beam changed (at least 8 frames, reference max/min ≥ 1.3) the fit
+| Detectors | Beam stop in the beam | Monitor |
+|---|---|---|
+| SAXS + WAXS | SAXS beam stop, for both detectors | SPDS |
+| SAXS only | SAXS beam stop | SPDS |
+| WAXS only | WAXS beam stop | WPDS |
+
+A name chosen by hand stays when the mode changes. The list offers both diodes (and the scalars read from the raw files when the step opens; *Scan PVs from HDF5* reads them again). Tasks already in the queue keep the monitors they were built with; loading an older task that used WPDS for Eig1M in SAXS + WAXS mode into the builder switches it to the shared monitor and says so in the status bar.
+
+**Monitor offset (6.21.0)** — frames are normalized by $W - b_0$ instead of $W$ (the task's beam-stop monitor). If the monitor carries $b_0$ counts that are not beam, $I/W$ is too low by $(W-b_0)/W$; this is largest where $W$ is small (absorbing samples, low energies), so in an energy scan it fakes an I-vs-energy trend. Before reducing, the monitor and a reference monitor (default `MonitorS`) of every frame are read (metadata only, in parallel). In each energy/group block where the beam changed (at least 8 frames, reference max/min ≥ 1.3) the fit
 
 $$W = a\,M + b$$
 
@@ -280,7 +288,7 @@ A live reduction window that receives detector frames over ZMQ as the beamline a
 
 Two detector modes, chosen under **File > Acquisition Setup**: **SAXS + WAXS** listens to both detectors and plots each exposure's SAXS/WAXS pair once both are reduced; **Single detector** listens to one detector (SAXS Pil300K or WAXS Eig1M), needs only that detector's endpoint, PONI, mask and monitor, and plots each curve as soon as it is reduced. Each mode keeps its own settings.
 
-**Curve history (6.12.0).** The curve browser keeps every plan. Each Bluesky plan gets its own node (`<experiment> · S<scan>`, with the number of reduced SAXS and WAXS files), with one row per exposure under it. A new plan adds a node and collapses the older ones; nothing is cleared, and switching detector mode only changes the columns. Select files, or a whole plan node, then **Plot Selected** (more than 100 curves are thinned to an evenly spaced 100) or **QC SAXS / QC WAXS**. The live plan's curves are held in memory. Curves of finished plans are read back from their `*_frames_1d.h5` rows when plotted, so a long beamtime does not fill RAM. Plots are monitor-normalized, as in the live view.
+**Curve history (6.12.0).** The curve browser keeps every plan. Each Bluesky plan gets its own node (`<experiment> · S<scan>`, with the number of reduced SAXS and WAXS files), with one row per exposure under it. A new plan adds a node and collapses the older ones; nothing is cleared, and switching detector mode only changes the columns. Select files, or a whole plan node, then **Plot Selected** (more than 100 curves are thinned to an evenly spaced 100) or **QC SAXS / QC WAXS**. Only the newest 1000 saved curves per detector stay in memory, also during a long plan (6.21.1; an overnight 1 Hz plan held ~1.4 GB before). Older curves, of the live plan or of finished plans, are read back from their `*_frames_1d.h5` rows when plotted or used for QC and go back to disk afterwards; the window and the reducer take turns on the live file, so a read-back never costs a saved row. Batched Bluesky `event_page` messages are split into single events, so every frame in a page is reduced. Plots are monitor-normalized, as in the live view.
 
 The list of saved plan files is kept in `%APPDATA%\FrameByFrame\online_reducer_history.json`; the files themselves stay in `Extracted/<experiment>/<detector>/`. When the window opens, earlier plans are listed in the background. **History ▾** has **Add Saved Plans from Folder…** (searches subfolders for `*_frames_1d.h5`, e.g. a whole beamtime's `Extracted` folder), **Add Plan Files…**, **Collapse Older Plans**, **Remove Selected Plans from List** and **Clear History List…**. Removing only edits the list; no file is deleted. A file that cannot be found (e.g. a drive that is not mounted) stays in the list and is reported. Only 1-D curves are kept; detector images are shown live only.
 
@@ -292,7 +300,7 @@ The list of saved plan files is kept in `%APPDATA%\FrameByFrame\online_reducer_h
 
 - **PONI** and **Mask**: Browse offers only `*.poni` files and only `*.msk *.edf *.npy` masks. It opens next to the calibration file already chosen. A field with a missing file or the wrong file type is outlined red. Paths pasted from Explorer's *Copy as path* (with quotes) are accepted.
 - **ZMQ endpoint** must be `tcp://<host>:<port>`. Both detectors may share one endpoint, but then their Bluesky detector names must differ.
-- **Monitor** is a drop-down (SPDS/SPD/Monitor/I0 for SAXS, WPDS/WPD/Monitor/I0 for WAXS) that also takes any typed name.
+- **Monitor** (6.21.1): in SAXS + WAXS mode one **Monitor (both detectors)** drop-down, default SPDS: the SAXS beam stop normalizes both detectors. In single-detector mode the monitor defaults to that detector's beam stop (SPDS for SAXS, WPDS for WAXS). Every drop-down lists both diodes (SPDS, WPDS, SPD, WPD, I0, Monitor) and takes any typed name. Settings saved before 6.21.1 keep their SAXS monitor for both.
 - **Test with Raw File…** (one per detector) reads one raw frame read-only. It checks the HDF5 dataset, frame size against mask against PONI detector, and the monitor value, then fills the monitor list with the scalars found under `entry/instrument/NDAttributes` (gain settings such as `SPD_Sens` last).
 - At Save and Start, each PONI and mask is loaded, and the run is refused when:
   - a file is not a pyFAI PONI (no `Distance` entry);

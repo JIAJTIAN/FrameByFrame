@@ -9,13 +9,16 @@ import re
 import h5py
 import numpy as np
 
-from aswaxs_live.reduction.frame_curves import FRAME_CURVES_GROUP, FRAME_CURVES_SUFFIX
+from aswaxs_live.reduction.frame_curves import FRAME_CURVES_GROUP, FRAME_CURVES_SUFFIX, curve_file_lock
 from aswaxs_live.reduction.frame_qc import FrameSeries
 
 
 HISTORY_NAME = "online_reducer_history.json"
 # The history list names files only; the curves stay in the frames_1d files.
 HISTORY_LIMIT = 2000
+# Saved curves kept in RAM per detector (newest first); older ones are read back
+# from their frames_1d file when plotted. 1000 curves of npt 1000 is ~8 MB.
+LOADED_CURVE_LIMIT = 1000
 
 
 def curve_file_label(source_path: str, detector: str) -> str:
@@ -182,6 +185,30 @@ class OnlineCurveStore:
             self._q_grids = {key: value for key, value in self._q_grids.items() if key[0] != detector}
         return released
 
+    def trim_loaded(self, limit: int = LOADED_CURVE_LIMIT, keep: set[int] | frozenset[int] = frozenset()) -> int:
+        """Keep at most *limit* saved curves per detector in RAM (the newest); returns how many were freed.
+
+        Curves in *keep* (on screen) and curves not saved to a frames_1d file stay. A long
+        plan otherwise held every curve it reduced (an overnight 1 Hz plan: ~1.4 GB).
+        """
+        kept: dict[str, int] = {}
+        released = 0
+        for index in range(len(self.records) - 1, -1, -1):
+            record = self.records[index]
+            if not record.loaded:
+                continue
+            if index in keep or not record.on_disk:
+                continue
+            count = kept.get(record.detector, 0)
+            if count < limit:
+                kept[record.detector] = count + 1
+            elif record.release():
+                released += 1
+        return released
+
+    def loaded_count(self) -> int:
+        return sum(record.loaded for record in self.records)
+
     def clear_detector(self, detector: str) -> None:
         """Drop one detector's records; the other detector's curves stay."""
         self.records = [record for record in self.records if record.detector != detector]
@@ -201,7 +228,8 @@ class OnlineCurveStore:
             records.sort(key=lambda record: record.frames_1d_row)
             rows = sorted({record.frames_1d_row for record in records})
             try:
-                with h5py.File(path, "r") as handle:
+                # The live plan's file is being appended to by the engine thread.
+                with curve_file_lock(path), h5py.File(path, "r") as handle:
                     group = handle[FRAME_CURVES_GROUP]
                     intensity = np.asarray(group["I"][rows], dtype=np.float64)
                     sigma = np.asarray(group["sigma"][rows], dtype=np.float64)

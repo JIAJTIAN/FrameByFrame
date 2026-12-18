@@ -30,6 +30,7 @@ from dataclasses import dataclass
 import hashlib
 import os
 from pathlib import Path
+import threading
 from typing import Any, Mapping
 
 import h5py
@@ -38,6 +39,21 @@ import numpy as np
 
 FRAME_CURVES_SUFFIX = "_frames_1d.h5"
 FRAME_CURVES_GROUP = "entry/frames_1d"
+
+_FILE_LOCKS: dict[str, threading.Lock] = {}
+_FILE_LOCKS_GUARD = threading.Lock()
+
+
+def curve_file_lock(path: str | Path) -> threading.Lock:
+    """Lock for one frames_1d file, shared by the writer and readers in this process.
+
+    The online reducer appends from its engine thread while the window reads earlier
+    rows of the same live file back for a plot; HDF5 refuses to open a file for
+    append while this process holds it open read-only, and that row would be lost.
+    """
+    key = os.path.normcase(os.path.abspath(str(path)))
+    with _FILE_LOCKS_GUARD:
+        return _FILE_LOCKS.setdefault(key, threading.Lock())
 INTEGRATION_METHOD = "aswaxs_sequence.integrate_image_with_counting_error;pyFAI.integrate1d;poisson;v1"
 # Same as the offline reducer's default --delta-energy-percent.
 ENERGY_TOLERANCE_PERCENT = 1e-3
@@ -155,7 +171,7 @@ class FrameCurveWriter:
         npt = int(q.size)
         exact = energy_kev is not None and _float32_exact(intensity) and _float32_exact(sigma)
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        with h5py.File(self.path, "a") as handle:
+        with curve_file_lock(self.path), h5py.File(self.path, "a") as handle:
             group = handle.get(FRAME_CURVES_GROUP)
             if group is None:
                 group = self._create(handle, npt)
