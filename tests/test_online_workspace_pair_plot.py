@@ -46,19 +46,19 @@ def _pair(number: int) -> list[str]:
     return [f"Pil300K | P5W30_S_0140_{number:04d}.h5", f"Eig1M | P5W30_S_0140_{number:04d}.h5"]
 
 
-def test_pair_is_plotted_only_when_both_detectors_have_the_same_file() -> None:
+def test_each_curve_is_plotted_at_once_and_joined_by_file_name() -> None:
     _app()
     workspace = OnlineAnalysisWorkspace()
 
     workspace.add_curve(_payload("Pil300K", 1))
-    assert _plotted(workspace) == []  # WAXS 0001 not reduced yet
+    assert _plotted(workspace) == _pair(1)[:1]  # no waiting for WAXS 0001
 
     workspace.add_curve(_payload("Eig1M", 1))
-    assert _plotted(workspace) == _pair(1)
+    assert _plotted(workspace) == _pair(1)  # WAXS joins the row with the same file name
 
-    # SAXS 0002 arrives first: the 0001 pair stays on screen until WAXS 0002 is in.
+    # SAXS 0002 arrives first: it is shown at once, WAXS 0002 joins it later.
     workspace.add_curve(_payload("Pil300K", 2))
-    assert _plotted(workspace) == _pair(1)
+    assert _plotted(workspace) == _pair(2)[:1]
 
     workspace.add_curve(_payload("Eig1M", 2))
     assert _plotted(workspace) == _pair(2)
@@ -73,7 +73,7 @@ def test_out_of_order_arrival_still_pairs_by_file_number() -> None:
     workspace.add_curve(_payload("Pil300K", 1))
     workspace.add_curve(_payload("Pil300K", 2))
     workspace.add_curve(_payload("Eig1M", 1))
-    assert _plotted(workspace) == _pair(1)  # not SAXS 0002 with WAXS 0001
+    assert _plotted(workspace) == _pair(1)  # not SAXS 0002 with WAXS 0001: matched by file name
     workspace.add_curve(_payload("Eig1M", 2))
     assert _plotted(workspace) == _pair(2)
 
@@ -152,7 +152,7 @@ def _cell(workspace: OnlineAnalysisWorkspace, row: int, column: int) -> str:
     return workspace.file_rows()[row].text(column)
 
 
-def test_table_has_one_row_per_exposure_with_waiting_and_failed_cells() -> None:
+def test_table_has_one_row_per_exposure_with_empty_and_failed_cells() -> None:
     _app()
     workspace = OnlineAnalysisWorkspace()
     workspace.add_curve(_payload("Pil300K", 1))
@@ -166,7 +166,8 @@ def test_table_has_one_row_per_exposure_with_waiting_and_failed_cells() -> None:
     assert "not ready" in workspace.file_rows()[1].toolTip(2)
 
     workspace.add_curve(_payload("Pil300K", 3))
-    assert _cell(workspace, 2, 2) == "waiting"
+    assert _cell(workspace, 2, 2) == "\u2014"
+    assert _plotted(workspace) == _pair(3)[:1]  # shown without its WAXS partner
 
 
 def test_qc_buttons_use_only_their_detector_from_selected_rows() -> None:

@@ -289,12 +289,13 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             self.set_following(False)
 
     def _newest_complete_key(self) -> tuple[str, str] | None:
+        """Newest exposure of the newest plan with at least one reduced curve."""
         plan = self._plan_items.get(self._latest_plan or "")
         if plan is None:
             return None
         for number in range(plan.childCount() - 1, -1, -1):
             item = plan.child(number)
-            if all(self._item_curve_index(item, detector) is not None for detector in self._detectors):
+            if any(self._item_curve_index(item, detector) is not None for detector in self._detectors):
                 return self._item_key(item)
         return None
 
@@ -575,9 +576,9 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             item.setToolTip(0, name)
             for detector in self._detectors:
                 column = DETECTOR_COLUMNS[detector]
-                item.setText(column, "waiting")
+                item.setText(column, "\u2014")
                 item.setForeground(column, QtGui.QBrush(QtGui.QColor(WAITING_COLOR)))
-                item.setToolTip(column, f"{DETECTOR_LABELS[detector]} file not reduced yet")
+                item.setToolTip(column, f"No {DETECTOR_LABELS[detector]} file with this name reduced (yet)")
                 item.setTextAlignment(column, QtCore.Qt.AlignmentFlag.AlignCenter)
             self._plan_items[key].addChild(item)
             self._file_items[file_key] = item
@@ -670,15 +671,10 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         if not self.following:
             return  # paused: the user's plot, selection and scroll position stay
         self.curve_tree.scrollToItem(item)
-        # Live view: plot a SAXS/WAXS pair only once both files of the same
-        # exposure are reduced; until then the previous pair stays on screen.
-        # With a single detector each curve is plotted as soon as it arrives.
-        if any(self._item_curve_index(item, detector) is None for detector in self._detectors):
-            self.selection_status.setText(
-                f"{item.parent().childCount()} exposure(s) in this plan. Waiting for the other detector's "
-                f"{PureWindowsPath(record.source_path).name}."
-            )
-            return
+        # Live view (6.21.3): the newest exposure is plotted as soon as any detector's curve of it
+        # is reduced; the other detector's curve joins it when the file with the same name arrives.
+        # Neither detector waits for the other, so a partner file that never comes (or comes under
+        # another name) no longer holds the plot back.
         self._pending_key = self._item_key(item)
         self._schedule_display()
 
