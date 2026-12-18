@@ -101,8 +101,8 @@ Sketch:
 |   row  SAXS  WAXS         |            plot                                   |
 | FILES       [Open…]       |                                                   |
 |  Er_analysis.h5 (tree)    |                                                   |
-|  S0398 frames_1d          |                                                   |
 |  raw/Er_1/  SAXS WAXS     |                                                   |
+|                           |                                                   |
 | PROCESSED   [Save…]       |  cursor: q=… I=…                                  |
 |  avg(S0412 r1-r5) SAXS    +---------------------------------------------------+
 |  S0412 r3 − bkg           | Background: avg(water r1-r10) ×0.99  [Clear]      |
@@ -112,14 +112,18 @@ Sketch:
 
 ### Left side: three stacked lists
 
-- **Live**: today's plan tree (plans, rows with SAXS/WAXS cells, "—" for a missing partner, Follow Latest).
-- **Files**: anything opened with "Open…" or dropped in. Each file is shown by what it is:
+- **Live**: today's plan tree (plans, rows with SAXS/WAXS cells, "—" for a missing partner, Follow Latest),
+  including today's saved history (`HistoryIndex`, auto-reloaded at startup in both entry modes) and any
+  `frames_1d` plan file the user opens: a `frames_1d` file always lands here, never in Files. One
+  `OnlineCurveStore`, so the 6.21.1 `LOADED_CURVE_LIMIT` trimming covers it unchanged. A plan file that the live
+  reducer in this process is still writing is read under `curve_file_lock`, as today.
+- **Files**: anything else opened with "Open…" or dropped in. Each file is shown by what it is:
   - `analysis.h5` (or any layout `discover_iq_curves` understands): today's I-q viewer section tree.
-  - `frames_1d` plan file (`entry/frames_1d`): shown as a plan, rows paired by file name like Live
-    (reuse `PlanFile` loading from the workspace history loader).
   - Raw detector frames (a file or a folder): grouped by folder; SAXS/WAXS paired by name with `pair_key`.
     Each row shows whether it is already reduced (cached) or not yet.
   - A file that is none of these: listed greyed with the reason; the HDF5 Metadata tab can still show it.
+- The user's stated use (2026-12-18): mainly reduced data (`analysis.h5`) and the current live cache; old raw data
+  is rare. Raw-file support is the lowest-priority part and is built last.
 - **Processed**: curves made in this session by Average or Subtract & Keep. Each entry remembers its inputs
   (labels and source paths), the background and factor, and the detector.
 
@@ -127,15 +131,29 @@ Sketch:
 
 - One selection across all three lists (selecting in one list does not clear another; Plot plots everything selected).
 - **Plot**: plots the selection. If a background is set, each plotted curve is shown background-subtracted.
-- **Background**: sets the selected curve (from any list, one curve per detector) as the background. Factor default
-  0.99, editable. Shown in a bar under the plot with Clear. Applies to every later plot, including Follow Latest, until
-  cleared. A curve whose detector has no background is plotted unsubtracted, with a note.
+- **Background**: sets the selected curve(s) (from any list) as the background. Factor default 0.99, editable.
+  Shown in a bar under the plot with Clear. Applies to every later plot, including Follow Latest, until cleared.
+  Background slots are keyed by curve kind: SAXS, WAXS, Combined (stitched `analysis.h5` curves). Picking a SAXS and
+  a WAXS curve together fills both slots. A curve uses the slot of its own kind; if that slot is empty and exactly one
+  other slot is filled, that background is used (interpolated onto the curve's q, as the I-q viewer does today) with a
+  note. This keeps today's single-background behaviour (stitched solvent minus stitched sample, or any one
+  background for everything) working.
+- **Normalization mismatch**: every curve carries a level tag: `monitor` (Live, `frames_1d`, raw: I/monitor) or
+  `corrected`/`absolute` (`analysis.h5` processing steps, final results, CF/t-scaled). Subtracting or averaging
+  across levels is allowed (quick look) but shows a warning in the background bar / message naming both levels.
+  The "Absolute scale" option applies only to `analysis.h5` curves, as today.
+- **Follow Latest**: following replaces only the Live part of the plot; selected Files and Processed curves stay
+  overlaid (for comparison). Selecting in Files or Processed does not pause following; selecting in Live pauses it,
+  as today.
 - **Average**: averages the selection per detector into one Processed entry per detector. Curves are put on a shared
   q grid; refused (with a message naming the curves) if their integration energies differ. Error:
   $$\sigma_{\bar I}(q) = \frac{1}{N}\sqrt{\sum_{i=1}^{N} \sigma_i(q)^2}$$
 - **Subtract & Keep**: makes Processed entries of the selection minus the background
   (same rule and error propagation as the I-q viewer's `_subtract_background_curve`).
 - **Export**: same formats as today's I-q viewer export.
+- **Retired** (user decision 2026-12-18): the I-q viewer's sample–background pair table (Add Pair, Plot Pair Outputs,
+  Export Pair Outputs, per-row factor). Subtract & Keep + Processed + Export replace it. Its tests are removed or
+  rewritten against Subtract & Keep.
 - **Save Processed…**: writes the Processed list to one HDF5 file that Files can reopen.
 - Reuse from the I-q viewer: subtraction and error propagation, hollow |I| markers for I ≤ 0 on log axes with the
   count and q range (6.21.4), the "background already subtracted" note, cursor readout.
@@ -146,7 +164,13 @@ Sketch:
 - Otherwise integrate with the online setup's PONI/mask for that detector. Detector is detected from the folder name
   or the image size. If the calibration is missing or its size does not match the image, ask once (PONI + mask) and
   remember for the session.
-- The result is cached so it is not integrated twice.
+- The result is cached **on this PC only** (user decision 2026-12-18), in `frames_1d` format under
+  `%LOCALAPPDATA%/FrameByFrame/frames_1d_cache/`, keyed by raw path, size and mtime plus the
+  `CalibrationFingerprint`, so it is not integrated twice. Nothing is written near the data; the offline pipeline
+  does not reuse these.
+- Monitor for raw files: SPDS if a partner-detector file with the same name exists (SAXS+WAXS measurement),
+  otherwise the beam-stop default for that detector (`default_monitor_key`), matching the 6.21.1 rule. Shown in the
+  row tooltip.
 - Raw files are opened read-only.
 
 ### Right-side tabs
@@ -158,18 +182,19 @@ Sketch:
 
 ## My calls (not discussed; the user can overrule)
 
-1. **Where raw-integration results are cached.** Write them in `frames_1d` format at the standard location
-   (`frame_curve_dir_for_raw(raw)` = `Extracted/<experiment>/<detector>/`), so the offline queue reuses them like
-   online-reduced frames. If that folder is not writable, fall back to a local cache dir
-   (`%LOCALAPPDATA%/FrameByFrame/frames_1d_cache/...`). **This writes next to the user's data**, under `Extracted/`,
-   which the memory rule "user data is read-only" may forbid. Flagged for the user; the alternative is local cache only.
+1. Saved `frames_1d` history stays in Live (one curve store); Files is for `analysis.h5` and raw.
 2. Processed curves are kept for the session only, unless saved. Closing the window asks if unsaved Processed curves
    exist.
-3. Background is per detector: picking a SAXS and a WAXS curve together sets both.
+3. Background slots per kind (SAXS/WAXS/Combined) with the single-other-slot fallback; normalization mismatch warns,
+   never refuses; Follow Latest keeps Files/Processed curves overlaid (all described above).
 4. Average on a shared q grid = the first curve's grid; refuse when q ranges do not overlap.
 5. "Same energy" = equal within 0.5 eV.
 6. The window class lives in a new `tools/viewer/` package; `online_reducer.app.main` and
-   `iq_viewer.H5IqViewerDialog` stay as thin entry points (so imports in the Dashboard and tests keep working).
+   `iq_viewer.H5IqViewerDialog` stay as entry points. The Dashboard's calls (`open_file`, `open_metadata_tab`,
+   opening with a task's files) keep working. Existing tests may be edited to follow widgets that moved (attribute
+   names, QDialog → QMainWindow), but what they assert about behaviour stays; no compatibility facade forwarding
+   private attribute names.
+7. Raw-file monitor inferred from whether a partner file exists (above).
 
 ## Related goal (separate project, not in this build)
 
