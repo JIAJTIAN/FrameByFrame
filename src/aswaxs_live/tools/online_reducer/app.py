@@ -122,6 +122,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self._build_menus()
         self._load_config_into_ui()
         self._show_detectors(self.config.detector_keys())
+        self._apply_raw_calibrations()
         self._set_running(False)
         # Earlier plans are listed in the background; their curves are read only when plotted.
         QtCore.QTimer.singleShot(0, self.analysis_workspace.load_history)
@@ -421,6 +422,7 @@ class MainWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.warning(self, "Setup not saved", str(exc))
             return
         self.config = config
+        self._apply_raw_calibrations()
         self.setup_action.setChecked(False)
         self.status_label.setText("Setup saved. Ready to start online 1-D reduction.")
 
@@ -661,6 +663,7 @@ class MainWindow(QtWidgets.QMainWindow):
         except Exception as exc:
             QtWidgets.QMessageBox.warning(self, "Cannot start", str(exc)); return
         self.config = config
+        self._apply_raw_calibrations()
         self.setup_action.setChecked(False)
         self._show_detectors(self.config.detector_keys())
         mode = "SAXS + WAXS" if self.config.detector_mode == MODE_SAXS_WAXS else (
@@ -853,6 +856,14 @@ class MainWindow(QtWidgets.QMainWindow):
         settings.setValue("image_range", json.dumps(self.analysis_workspace.image_range_state()))
         settings.setValue("image_mask", json.dumps(self.analysis_workspace.image_mask_state()))
         settings.endGroup()
+
+    def _apply_raw_calibrations(self) -> None:
+        """Raw frames opened in the viewer are integrated with this setup's PONI/mask."""
+        c = self.config
+        calibrations = {"Pil300K": (c.pil300k_poni, c.pil300k_mask), "Eig1M": (c.eig1m_poni, c.eig1m_mask)}
+        if c.detector_mode == MODE_SINGLE and c.single_detector in calibrations:
+            calibrations[c.single_detector] = (c.single_poni, c.single_mask)
+        self.analysis_workspace.set_raw_calibrations(calibrations, npt=c.npt, dataset_path=c.dataset_path)
 
     def open_files(self, paths) -> None:
         """Add HDF5 files or folders to the Files list (frames_1d files go to Live)."""

@@ -50,9 +50,13 @@ from aswaxs_live.tools.viewer.file_kind import (
     RAW_DATASET_PATH,
 )
 from aswaxs_live.tools.viewer.processed_file import load_processed
+from aswaxs_live.tools.online_reducer.session import pair_key
+from aswaxs_live.tools.viewer.raw_frames import detector_for_raw
 
 ANALYSIS_PATTERNS = ("*_analysis.h5", "*_analysis.hdf5", "analysis.h5", "analysis.hdf5")
 DETECTOR_FOLDERS = ("Pil300K", "Eig1M")
+RAW_COLUMNS = {"Pil300K": 1, "Eig1M": 2}
+RAW_PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole + 10  # {detector: path} of a raw row
 
 
 @dataclass
@@ -183,7 +187,10 @@ class FilesPanel(QtWidgets.QWidget):
         self.background_keys: set[tuple[str, str, int | None]] = set()
         self.h5_load_worker: FilesLoadWorker | None = None
         self.last_status = ""
+        self._raw_rows: dict[tuple[str, str], QtWidgets.QTreeWidgetItem] = {}
+        self._raw_groups: dict[str, QtWidgets.QTreeWidgetItem] = {}
         self._build_ui()
+        self.raw_files_found.connect(self.add_raw_files)
 
     # ---- layout -------------------------------------------------------------
 
@@ -252,6 +259,107 @@ class FilesPanel(QtWidgets.QWidget):
         delete_shortcut.setContext(QtCore.Qt.ShortcutContext.WidgetShortcut)
         delete_shortcut.activated.connect(self.remove_selected_curves)
         layout.addWidget(self.curve_list, 1)
+
+        self.raw_tree = QtWidgets.QTreeWidget()
+        self.raw_tree.setColumnCount(3)
+        self.raw_tree.setHeaderLabels(["Raw frame", "SAXS", "WAXS"])
+        self.raw_tree.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.raw_tree.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
+        self.raw_tree.setTextElideMode(QtCore.Qt.TextElideMode.ElideLeft)
+        self.raw_tree.setIndentation(12)
+        self.raw_tree.setToolTip(
+            "Raw detector frames, SAXS and WAXS paired by file name. Plotting integrates them with the\n"
+            "online setup's PONI/mask (or uses the online reducer's frames_1d row) and caches the curve on this PC."
+        )
+        raw_header = self.raw_tree.header()
+        raw_header.setStretchLastSection(False)
+        raw_header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.Stretch)
+        for column in (1, 2):
+            raw_header.setSectionResizeMode(column, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
+        self.raw_tree.itemSelectionChanged.connect(self.selection_changed)
+        self.raw_tree.itemDoubleClicked.connect(lambda _item, _column: self.activated.emit())
+        raw_delete = QtGui.QShortcut(QtGui.QKeySequence(QtGui.QKeySequence.StandardKey.Delete), self.raw_tree)
+        raw_delete.setContext(QtCore.Qt.ShortcutContext.WidgetShortcut)
+        raw_delete.activated.connect(self.remove_selected_raw)
+        self.raw_tree.hide()
+        layout.addWidget(self.raw_tree, 1)
+
+    # ---- raw frames ---------------------------------------------------------
+
+    def add_raw_files(self, paths: list) -> None:
+        """List raw frames: one node per experiment folder, SAXS/WAXS of one exposure on one row."""
+        for text in paths:
+            path = Path(text)
+            detector = detector_for_raw(path) or "Pil300K"
+            folder = path.parent.parent if path.parent.name in DETECTOR_FOLDERS else path.parent
+            group = self._raw_groups.get(str(folder))
+            if group is None:
+                group = self._raw_groups[str(folder)] = QtWidgets.QTreeWidgetItem([folder.name, "", ""])
+                group.setToolTip(0, str(folder))
+                self.raw_tree.addTopLevelItem(group)
+                group.setExpanded(True)
+            key = (str(folder), pair_key(str(path)))
+            row = self._raw_rows.get(key)
+            if row is None:
+                row = self._raw_rows[key] = QtWidgets.QTreeWidgetItem([path.name, "", ""])
+                row.setData(0, RAW_PATH_ROLE, {})
+                group.addChild(row)
+            files = dict(row.data(0, RAW_PATH_ROLE) or {})
+            files[detector] = str(path)
+            row.setData(0, RAW_PATH_ROLE, files)
+            row.setText(RAW_COLUMNS[detector], "not reduced")
+            row.setToolTip(RAW_COLUMNS[detector], str(path))
+        for number in range(self.raw_tree.topLevelItemCount()):
+            group = self.raw_tree.topLevelItem(number)
+            group.setText(0, f"{Path(group.toolTip(0)).name}  ({group.childCount()})")
+        self.raw_tree.setVisible(bool(self._raw_rows))
+
+    def _selected_raw_rows(self) -> list[QtWidgets.QTreeWidgetItem]:
+        chosen = {id(item) for item in self.raw_tree.selectedItems()}
+        rows = []
+        for number in range(self.raw_tree.topLevelItemCount()):
+            group = self.raw_tree.topLevelItem(number)
+            whole = id(group) in chosen
+            for child in range(group.childCount()):
+                row = group.child(child)
+                if whole or id(row) in chosen:
+                    rows.append(row)
+        return rows
+
+    def selected_raw_files(self, detectors: tuple[str, ...] | None = None) -> list[tuple[str, str]]:
+        """(detector, path) of the selected raw rows, SAXS first then WAXS."""
+        found: list[tuple[str, str]] = []
+        for detector in RAW_COLUMNS:
+            if detectors is not None and detector not in detectors:
+                continue
+            for row in self._selected_raw_rows():
+                path = (row.data(0, RAW_PATH_ROLE) or {}).get(detector)
+                if path:
+                    found.append((detector, path))
+        return found
+
+    def mark_raw(self, path: str, text: str, tooltip: str = "") -> None:
+        for row in self._raw_rows.values():
+            for detector, value in (row.data(0, RAW_PATH_ROLE) or {}).items():
+                if value == path:
+                    row.setText(RAW_COLUMNS[detector], text)
+                    row.setToolTip(RAW_COLUMNS[detector], f"{path}\n{tooltip}".strip())
+
+    def remove_selected_raw(self) -> None:
+        rows = self._selected_raw_rows()
+        for row in rows:
+            parent = row.parent()
+            parent.removeChild(row)
+        self._raw_rows = {key: row for key, row in self._raw_rows.items() if row not in rows}
+        for number in reversed(range(self.raw_tree.topLevelItemCount())):
+            group = self.raw_tree.topLevelItem(number)
+            if group.childCount() == 0:
+                self.raw_tree.takeTopLevelItem(number)
+                self._raw_groups = {key: item for key, item in self._raw_groups.items() if item is not group}
+        self.raw_tree.setVisible(bool(self._raw_rows))
+        if rows:
+            self._say(f"Removed {len(rows)} raw frame row(s) from the list.")
+        self.selection_changed.emit()
 
     def _say(self, text: str) -> None:
         self.last_status = text
@@ -513,6 +621,7 @@ class FilesPanel(QtWidgets.QWidget):
 
     def clear_selection(self) -> None:
         self.curve_list.clearSelection()
+        self.raw_tree.clearSelection()
 
     def select_records(self, records: list[H5CurveRecord]) -> None:
         keys = {_record_key(record) for record in records}

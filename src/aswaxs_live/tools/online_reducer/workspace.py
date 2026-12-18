@@ -29,6 +29,14 @@ from aswaxs_live.tools.viewer.export import export_file_name, export_view_curve
 from aswaxs_live.tools.viewer.files_panel import FilesPanel
 from aswaxs_live.tools.viewer.plotting import PlotOptions, draw_curves, prepared_curves
 from aswaxs_live.tools.viewer.processed_panel import ProcessedPanel
+from aswaxs_live.tools.viewer.raw_frames import (
+    RawFrameReducer,
+    default_cache_dir,
+    raw_image_shape,
+    read_raw_image,
+)
+from aswaxs_live.reduction.frame_qc import FrameSeries
+from aswaxs_live.tools.viewer.curves import interpolate_to_q
 
 from .session import (
     HistoryIndex,
@@ -67,6 +75,34 @@ MASK_HIDE = "Hide"
 MASK_SHADE = "Shade"
 MASK_MODES = (MASK_OFF, MASK_HIDE, MASK_SHADE)
 MASK_SHADE_RGBA = (0.10, 0.75, 1.0, 0.45)  # cyan: stands out on the magma colour map
+
+
+# Raw-frame curves kept in RAM (they are also cached on disk); oldest dropped first.
+RAW_CURVE_LIMIT = 2000
+
+
+class _RawSignals(QtCore.QObject):
+    done = Signal(object, object)  # {path: (ViewCurve, source)}, {path: error}
+
+
+class _RawJob(QtCore.QRunnable):
+    """Integrate (or read back) raw frames off the GUI thread."""
+
+    def __init__(self, reducer: RawFrameReducer, files: list[tuple[str, str]]) -> None:
+        super().__init__()
+        self.reducer = reducer
+        self.files = list(files)
+        self.signals = _RawSignals()
+
+    def run(self) -> None:
+        curves: dict[str, tuple[ViewCurve, str]] = {}
+        errors: dict[str, str] = {}
+        for detector, path in self.files:
+            try:
+                curves[path] = (self.reducer.reduce(path, detector), self.reducer.last_source)
+            except Exception as exc:  # noqa: BLE001 - shown on the frame's row
+                errors[path] = str(exc)
+        self.signals.done.emit(curves, errors)
 
 
 class _LoaderSignals(QtCore.QObject):
@@ -165,6 +201,12 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self._follow_selection: set[int] = set()
         # One background per curve kind (SAXS, WAXS, Combined), used by every plot until cleared.
         self.backgrounds = BackgroundSlots()
+        # Raw detector frames: integrated with the online PONI/mask, cached on this PC.
+        self.raw_reducer = RawFrameReducer(default_cache_dir())
+        self._raw_curves: dict[str, ViewCurve] = {}
+        self._raw_job: _RawJob | None = None
+        self._raw_queue: list[tuple[str, str]] = []
+        self._raw_declined: set[str] = set()  # detectors whose calibration the user did not give
         self._build_ui()
         self.curve_tree.itemSelectionChanged.connect(self._on_selection_changed)
         self.files_panel.status.connect(self.selection_status.setText)
@@ -173,6 +215,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.files_panel.processed_opened.connect(lambda curves: self.processed_panel.add(list(curves), from_file=True))
         self.files_panel.metadata_requested.connect(self.show_metadata)
         self.processed_panel.status.connect(self.selection_status.setText)
+        self.files_panel.selection_changed.connect(self._raw_selection_changed)
         self.processed_panel.activated.connect(lambda: self.plot_selected(user=True))
         self.tabs.currentChanged.connect(lambda _index: self.flush_display())
 
@@ -1091,15 +1134,21 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         except ValueError as exc:
             self.selection_status.setText(str(exc))
             return
+        raw_ready, raw_missing = self._raw_selection()
+        if raw_missing:
+            self._start_raw(raw_missing)  # plotted again when they are ready
         try:
-            others = self.files_panel.selected_curves(PLOT_LIMIT) + self.processed_panel.selected_curves()
+            others = self.files_panel.selected_curves(PLOT_LIMIT) + raw_ready + self.processed_panel.selected_curves()
         except (OSError, KeyError, ValueError) as exc:
             self.selection_status.setText(f"Could not read the selected file curves: {exc}")
             return
         if not ordered and not others:
-            self.selection_status.setText(
-                "Select one or more completed curves or a plan, or curves under Files or Processed."
-            )
+            if self._raw_job is not None:
+                self.selection_status.setText("Integrating the selected raw frames…")
+            else:
+                self.selection_status.setText(
+                    "Select one or more completed curves or a plan, or curves under Files or Processed."
+                )
             return
         if user and ordered and {id(item) for item in self.curve_tree.selectedItems()} != self._follow_selection:
             self.set_following(False)  # the user's own Live rows: keep this plot while the scan goes on
@@ -1161,7 +1210,11 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             live = self._live_view_curves(indices)
         finally:
             self.store.trim_loaded(keep=self._plotted)
-        return live + self.files_panel.selected_curves() + self.processed_panel.selected_curves()
+        raw_ready, raw_missing = self._raw_selection()
+        if raw_missing:
+            self._start_raw(raw_missing)
+            raise ValueError(f"{len(raw_missing)} selected raw frame(s) are still being integrated; try again in a moment")
+        return live + self.files_panel.selected_curves() + raw_ready + self.processed_panel.selected_curves()
 
     def _selection_or_message(self, action: str) -> list[ViewCurve] | None:
         try:
@@ -1175,8 +1228,150 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         return curves
 
     def _replot(self) -> None:
-        if self.curve_tree.selectedItems() or self.files_panel.selected_records() or self.processed_panel.selected_indices():
+        if (self.curve_tree.selectedItems() or self.files_panel.selected_records()
+                or self.files_panel.selected_raw_files() or self.processed_panel.selected_indices()):
             self.plot_selected(switch_tab=False)
+
+    # ---- raw detector frames -------------------------------------------------
+
+    def set_raw_calibrations(self, calibrations: dict[str, tuple[str, str]], npt: int | None = None,
+                             dataset_path: str | None = None) -> None:
+        """PONI/mask per detector for raw frames (from the online setup)."""
+        for detector, (poni, mask) in calibrations.items():
+            if poni and mask:
+                self.raw_reducer.set_calibration(detector, poni, mask)
+        if npt:
+            self.raw_reducer.npt = int(npt)
+        if dataset_path:
+            self.raw_reducer.dataset_path = dataset_path
+
+    def _raw_selection(self, detectors: tuple[str, ...] | None = None) -> tuple[list[ViewCurve], list[tuple[str, str]]]:
+        ready: list[ViewCurve] = []
+        missing: list[tuple[str, str]] = []
+        for detector, path in self.files_panel.selected_raw_files(detectors):
+            curve = self._raw_curves.get(path)
+            if curve is not None:
+                ready.append(curve)
+            elif detector not in self._raw_declined:
+                missing.append((detector, path))
+        return ready, missing
+
+    def _ask_calibration(self, detector: str, problem: str) -> bool:
+        poni, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, f"PONI for {detector} raw frames ({problem})", "", "PONI files (*.poni);;All files (*)"
+        )
+        if not poni:
+            return False
+        mask, _ = QtWidgets.QFileDialog.getOpenFileName(
+            self, f"Mask for {detector} raw frames", str(Path(poni).parent),
+            "Mask files (*.npy *.edf *.tif *.tiff *.h5 *.hdf5);;All files (*)",
+        )
+        if not mask:
+            return False
+        self.raw_reducer.set_calibration(detector, poni, mask)
+        return True
+
+    def _start_raw(self, files: list[tuple[str, str]]) -> None:
+        queued = {path for _detector, path in self._raw_queue}
+        self._raw_queue.extend(item for item in files if item[1] not in queued)
+        if self._raw_job is not None or not self._raw_queue:
+            return
+        files, self._raw_queue = self._raw_queue, []
+        runnable: list[tuple[str, str]] = []
+        for detector in dict.fromkeys(detector for detector, _path in files):
+            mine = [item for item in files if item[0] == detector]
+            try:
+                shape = raw_image_shape(Path(mine[0][1]), self.raw_reducer.dataset_path)
+            except (OSError, KeyError) as exc:
+                for _detector, path in mine:
+                    self.files_panel.mark_raw(path, "failed", str(exc))
+                continue
+            problem = self.raw_reducer.calibration_problem(detector, shape)
+            if problem and self._ask_calibration(detector, problem):
+                problem = self.raw_reducer.calibration_problem(detector, shape)
+            if problem:
+                self._raw_declined.add(detector)
+                self.selection_status.setText(f"{detector} raw frames not integrated: {problem}.")
+                for _detector, path in mine:
+                    self.files_panel.mark_raw(path, "no calibration", problem)
+                continue
+            runnable.extend(mine)
+        if not runnable:
+            return
+        for _detector, path in runnable:
+            self.files_panel.mark_raw(path, "integrating…")
+        job = self._raw_job = _RawJob(self.raw_reducer, runnable)
+        job.setAutoDelete(False)
+        job.signals.done.connect(self._raw_done)
+        QtCore.QThreadPool.globalInstance().start(job)
+        self.selection_status.setText(f"Integrating {len(runnable)} raw frame(s)…")
+
+    def _raw_done(self, curves: dict, errors: dict) -> None:
+        self._raw_job = None
+        for path, (curve, source) in curves.items():
+            self._raw_curves[path] = curve
+            self.files_panel.mark_raw(path, "reduced", {"frames_1d": "from the online reducer's frames_1d file",
+                                                         "cache": "from this PC's cache",
+                                                         "integrated": "integrated now; cached on this PC"}.get(source, ""))
+        while len(self._raw_curves) > RAW_CURVE_LIMIT:
+            self._raw_curves.pop(next(iter(self._raw_curves)))
+        for path, error in errors.items():
+            self.files_panel.mark_raw(path, "failed", error)
+        if errors:
+            first = next(iter(errors.items()))
+            self.selection_status.setText(f"{len(errors)} raw frame(s) failed: {Path(first[0]).name}: {first[1]}")
+        if self._raw_queue:
+            self._start_raw([])
+            return
+        if curves:
+            self.plot_selected(switch_tab=False)
+
+    def wait_for_raw(self, timeout_ms: int = 30000) -> bool:
+        app = QtWidgets.QApplication.instance()
+        deadline = QtCore.QDeadlineTimer(timeout_ms)
+        while (self._raw_job is not None or self._raw_queue) and not deadline.hasExpired():
+            QtCore.QThreadPool.globalInstance().waitForDone(20)
+            if app is not None:
+                app.processEvents()
+        return self._raw_job is None and not self._raw_queue
+
+    def _raw_selection_changed(self) -> None:
+        """One raw row selected: show its frames under Detector Images."""
+        rows = self.files_panel._selected_raw_rows()
+        if len(rows) != 1:
+            return
+        for detector, path in self.files_panel.selected_raw_files():
+            if detector not in self._detectors:
+                continue
+            try:
+                image = read_raw_image(Path(path), self.raw_reducer.dataset_path)
+            except (OSError, KeyError):
+                continue
+            self.update_detector_image(detector, image, {"source_path": path, "mask": self.raw_reducer.mask_for(detector)})
+
+    def _raw_frame_series(self, detector: str) -> tuple[str, FrameSeries]:
+        curves, missing = self._raw_selection((detector,))
+        if missing:
+            self._start_raw(missing)
+            raise ValueError("The selected raw frames are being integrated; run QC again when they are plotted.")
+        if len(curves) < 2:
+            raise ValueError("Select at least two reduced curves for frame-stability QC.")
+        q = np.asarray(curves[0].q, dtype=float)
+        count = len(curves)
+        series = FrameSeries(
+            q=np.stack([q] * count),
+            intensity=np.stack([interpolate_to_q(curve.q, curve.intensity, q) for curve in curves]),
+            sigma=np.stack([interpolate_to_q(curve.q, curve.sigma, q) for curve in curves]),
+            frame_index=np.arange(1, count + 1, dtype=int),
+            sequence_index=np.arange(1, count + 1, dtype=int),
+            energy_index=np.ones(count, dtype=int),
+            group_index=np.arange(1, count + 1, dtype=int),
+            energy_kev=np.asarray([np.nan if curve.energy_kev is None else curve.energy_kev for curve in curves]),
+            monitor_value=np.ones(count, dtype=float),
+            source_path=[curve.source_path for curve in curves],
+            existing_status=["raw_reduced"] * count,
+        )
+        return f"{detector} | raw frames ({count})", series
 
     # ---- background, average, subtract, export -------------------------------
 
@@ -1297,7 +1492,11 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
 
     def run_qc(self, detector: str) -> None:
         try:
-            label, series = self.store.frame_series(self.selected_indices((detector,)))
+            live = self.selected_indices((detector,))
+            if live or not self.files_panel.selected_raw_files((detector,)):
+                label, series = self.store.frame_series(live)
+            else:
+                label, series = self._raw_frame_series(detector)
             self.qc_widget.set_frame_series(label, series, analyze=True)
         except ValueError as exc:
             self.selection_status.setText(str(exc))

@@ -98,3 +98,14 @@ def test_open_files_and_metadata(app, tmp_path: Path) -> None:
     assert workspace.tabs.currentWidget() is workspace.metadata_panel
     assert workspace.metadata_panel.current_path == path
     window.close()
+
+
+def test_raw_frames_use_the_online_setup_calibration(app, tmp_path: Path) -> None:
+    window = ViewerWindow()
+    poni, mask = tmp_path / "s.poni", tmp_path / "s.npy"
+    window.config.pil300k_poni, window.config.pil300k_mask = str(poni), str(mask)
+    window.config.npt = 321
+    window._apply_raw_calibrations()
+    reducer = window.analysis_workspace.raw_reducer
+    assert reducer.calibrations["Pil300K"] == (str(poni), str(mask)) and reducer.npt == 321
+    window.close()
