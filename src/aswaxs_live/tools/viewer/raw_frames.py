@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -27,6 +28,7 @@ from aswaxs_live.reduction.frame_curves import (
     FRAME_CURVES_GROUP,
     CalibrationFingerprint,
     FrameCurveWriter,
+    curve_file_lock,
     energies_match,
     frame_curve_dir_for_raw,
 )
@@ -37,7 +39,10 @@ from aswaxs_live.workflows.task import default_monitor_key
 ONLINE_UNIT = "q_A^-1"
 RAW_DATASET_PATH = "entry/data/data"
 DEFAULT_NPT = 1000
-DETECTOR_TOKENS = {"Pil300K": ("pil300k", "saxs"), "Eig1M": ("eig1m", "eiger", "waxs")}
+DETECTOR_TOKENS = {
+    "Pil300K": re.compile(r"(?<![a-z])(?:pil300k|saxs)(?![a-z])"),
+    "Eig1M": re.compile(r"(?<![a-z])(?:eig1m|eiger|waxs)(?![a-z])"),
+}
 PARTNER = {"Pil300K": "Eig1M", "Eig1M": "Pil300K"}
 
 
@@ -53,11 +58,20 @@ def default_cache_dir() -> Path:
 def detector_for_raw(
     path: Path, image_shape: tuple[int, ...] | None = None, shapes: dict[str, tuple[int, ...]] | None = None
 ) -> str | None:
-    """Pil300K / Eig1M from the folder or file name; else from the image size."""
-    parts = [part.lower() for part in Path(path).parts]
-    for detector, tokens in DETECTOR_TOKENS.items():
-        if any(token in part for part in parts[-3:] for token in tokens):
-            return detector
+    """Pil300K / Eig1M from the detector folder, then the file name (whole words); else the image size.
+
+    Folder names like ``Er_ASAXS`` or ``FC_ASWAXS`` are not detectors: only a folder named exactly
+    after a detector counts, the nearest one first.
+    """
+    path = Path(path)
+    for part in reversed(path.parent.parts[-2:]):
+        for detector in DETECTOR_TOKENS:
+            if part.lower() == detector.lower():
+                return detector
+    stem = path.stem.lower()
+    found = [detector for detector, pattern in DETECTOR_TOKENS.items() if pattern.search(stem)]
+    if len(found) == 1:
+        return found[0]
     if image_shape is not None and shapes:
         matches = [detector for detector, shape in shapes.items() if tuple(shape) == tuple(image_shape[-2:])]
         if len(matches) == 1:
@@ -101,6 +115,14 @@ class _Calibration:
     poni: str
     mask_path: str
     energy_kev: float | None = None
+    stamp: tuple | None = None  # (mtime_ns, size) of the PONI and mask when they were loaded
+
+
+def _file_stamp(*paths: str) -> tuple | None:
+    try:
+        return tuple((info.st_mtime_ns, info.st_size) for info in (Path(path).stat() for path in paths))
+    except OSError:
+        return None
 
 
 class RawFrameReducer:
@@ -141,15 +163,19 @@ class RawFrameReducer:
         self._loaded.pop(detector, None)
 
     def _calibration(self, detector: str) -> _Calibration:
+        poni, mask = self.calibrations[detector]
+        stamp = _file_stamp(poni, mask)
         loaded = self._loaded.get(detector)
+        if loaded is not None and (stamp is None or loaded.stamp != stamp):
+            loaded = None  # the PONI or mask was saved again in place: the cache key already says so
         if loaded is None:
-            poni, mask = self.calibrations[detector]
             core = self.core()
             loaded = self._loaded[detector] = _Calibration(
                 integrator=core.load_poni(str(Path(poni).expanduser().resolve())),
                 mask=core._load_mask(Path(mask).expanduser().resolve()),
                 poni=poni,
                 mask_path=mask,
+                stamp=stamp,
             )
         return loaded
 
@@ -232,7 +258,8 @@ class RawFrameReducer:
         size = path.stat().st_size
         for plan in sorted(folder.glob("*_frames_1d.h5")):
             try:
-                with h5py.File(plan, "r") as handle:
+                # The live engine may be appending to this file: same lock as its writer.
+                with curve_file_lock(plan), h5py.File(plan, "r") as handle:
                     group = handle.get(FRAME_CURVES_GROUP)
                     if group is None:
                         continue
@@ -247,7 +274,7 @@ class RawFrameReducer:
 
     def _read_row(self, plan: Path, number: int):
         try:
-            with h5py.File(plan, "r") as handle:
+            with curve_file_lock(plan), h5py.File(plan, "r") as handle:
                 group = handle.get(FRAME_CURVES_GROUP)
                 return None if group is None else self._read_group_row(group, number)
         except OSError:

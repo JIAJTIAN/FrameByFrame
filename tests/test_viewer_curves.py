@@ -126,3 +126,18 @@ def test_average_without_sigma() -> None:
 def test_level_note_mixed() -> None:
     assert level_note({LEVEL_MONITOR}) == ""
     assert "I/monitor" in level_note({LEVEL_MONITOR, LEVEL_ANALYSIS})
+
+
+def test_average_of_kept_curves_keeps_their_background() -> None:
+    bg = _curve("solvent", value=1.0)
+    kept = [subtract(_curve(f"s{n}", value=3.0), bg, 0.99) for n in range(2)]
+    (mean,) = average(kept)
+    assert mean.background_label == "solvent" and mean.background_factor == pytest.approx(0.99)
+
+
+def test_average_refuses_subtracted_with_unsubtracted() -> None:
+    bg = _curve("solvent", value=1.0)
+    with pytest.raises(AverageError, match="background"):
+        average([subtract(_curve("s1", value=3.0), bg, 0.99), _curve("s2", value=3.0)])
+    with pytest.raises(AverageError, match="background"):
+        average([subtract(_curve("s1", value=3.0), bg, 0.99), subtract(_curve("s2", value=3.0), bg, 1.0)])

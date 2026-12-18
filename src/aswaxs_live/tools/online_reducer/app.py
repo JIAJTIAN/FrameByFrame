@@ -896,7 +896,39 @@ class MainWindow(QtWidgets.QMainWindow):
             return not panel.unsaved
         return answer == QtWidgets.QMessageBox.StandardButton.Discard
 
+    def _ask_close_running(self, can_hide: bool) -> str:
+        """'stop', 'hide' or 'cancel' for closing while the live reduction runs."""
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Question)
+        box.setWindowTitle("Online reduction is running")
+        box.setText("The online 1-D reduction is still running.")
+        box.setInformativeText(
+            "Keep it running and only hide this window (open it again from the Dashboard), "
+            "or stop the reduction and close?" if can_hide else "Stop the reduction and close?"
+        )
+        hide = box.addButton("Keep Running", QtWidgets.QMessageBox.ButtonRole.AcceptRole) if can_hide else None
+        stop = box.addButton("Stop and Close", QtWidgets.QMessageBox.ButtonRole.DestructiveRole)
+        box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(hide or stop)
+        box.exec()
+        clicked = box.clickedButton()
+        if hide is not None and clicked is hide:
+            return "hide"
+        return "stop" if clicked is stop else "cancel"
+
     def closeEvent(self, event) -> None:
+        if self._running and not self._stopping:
+            # Opened from the Dashboard (Ctrl+I) the window is easy to close like the old viewer
+            # dialog: that must not end a live scan's reduction without asking.
+            others = [w for w in QtWidgets.QApplication.topLevelWidgets()
+                      if w is not self and w.isVisible() and w.isWindow() and not isinstance(w, QtWidgets.QMenu)]
+            choice = self._ask_close_running(bool(others))
+            if choice != "stop":
+                event.ignore()
+                if choice == "hide":
+                    self._save_window_layout()
+                    self.hide()
+                return
         if not self._confirm_unsaved_processed():
             event.ignore()
             return

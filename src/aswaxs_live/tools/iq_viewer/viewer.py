@@ -631,6 +631,10 @@ def _record_key(record: H5CurveRecord) -> tuple[str, str, int | None]:
     return (record.h5_path or "", record.i_path, record.row)
 
 
+_SAXS_TOKEN = re.compile(r"(?<![a-z])(?:pil300k|saxs)(?![a-z])")
+_WAXS_TOKEN = re.compile(r"(?<![a-z])(?:eig1m|eiger|waxs)(?![a-z])")
+
+
 def _curve_matches_source(record: H5CurveRecord, source: str) -> bool:
     if source == "all":
         return True
@@ -644,10 +648,15 @@ def _curve_matches_source(record: H5CurveRecord, source: str) -> bool:
             record.h5_path or "",
         )
     )
-    if source == "saxs":
-        return any(token in text for token in ("pil300k", "saxs")) and not _curve_matches_source(record, "combined")
-    if source == "waxs":
-        return any(token in text for token in ("eig1m", "eiger", "waxs")) and not _curve_matches_source(record, "combined")
+    if source in ("saxs", "waxs"):
+        # Whole words only ("saxs" sits inside "asaxs", "waxs" inside "aswaxs"), and the file's own
+        # name rather than its folders: Y:/ASWAXS/<user>_ASAXS/... says nothing about the detector.
+        detector_text = " ".join(
+            value.lower()
+            for value in (record.label, record.group_path, record.q_path, record.i_path, Path(record.h5_path or "").name)
+        )
+        pattern = _SAXS_TOKEN if source == "saxs" else _WAXS_TOKEN
+        return bool(pattern.search(detector_text)) and not _curve_matches_source(record, "combined")
     if source == "combined":
         return any(token in text for token in ("stitched", "combined", "asaxs_outputs", "/final/", "final /", "legacy final"))
     return True

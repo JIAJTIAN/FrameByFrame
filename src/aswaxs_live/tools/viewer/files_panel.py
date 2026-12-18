@@ -15,7 +15,7 @@ from pathlib import Path
 import h5py
 from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets, Signal
 
-from aswaxs_live.reduction.frame_curves import FRAME_CURVES_GROUP
+from aswaxs_live.reduction.frame_curves import FRAME_CURVES_GROUP, curve_file_lock
 from aswaxs_live.tools.iq_viewer.viewer import (
     CURVE_CATEGORIES,
     CURVE_INDEX_ROLE,
@@ -55,6 +55,7 @@ from aswaxs_live.tools.viewer.raw_frames import detector_for_raw
 
 ANALYSIS_PATTERNS = ("*_analysis.h5", "*_analysis.hdf5", "analysis.h5", "analysis.hdf5")
 DETECTOR_FOLDERS = ("Pil300K", "Eig1M")
+VIEW_CACHE_LIMIT = 400  # Files curves kept read for the live redraws
 RAW_COLUMNS = {"Pil300K": 1, "Eig1M": 2}
 RAW_PATH_ROLE = QtCore.Qt.ItemDataRole.UserRole + 10  # {detector: path} of a raw row
 
@@ -98,10 +99,18 @@ def expand_paths(path: Path) -> list[Path]:
     return _unique_paths(raw)
 
 
+def _mtime_ns(path: Path) -> int | None:
+    try:
+        return Path(path).stat().st_mtime_ns
+    except OSError:
+        return None
+
+
 def read_h5_file(path: Path, result: LoadResult) -> None:
     """Sort one file into *result* (opened read-only)."""
     try:
-        with h5py.File(path, "r") as handle:
+        # A frames_1d file may be the one the live engine appends to: take its writer's lock.
+        with curve_file_lock(path), h5py.File(path, "r") as handle:
             if FRAME_CURVES_GROUP in handle:
                 result.frames_1d.append(path)
                 return
@@ -260,6 +269,12 @@ class FilesPanel(QtWidgets.QWidget):
         delete_shortcut.activated.connect(self.remove_selected_curves)
         layout.addWidget(self.curve_list, 1)
 
+        # Which detector a raw file belongs to; the workspace swaps in its reducer's check, which
+        # also compares the image size with the calibrated masks when no name decides it.
+        self.raw_detector = detector_for_raw
+        self._view_cache: dict[tuple, tuple[int, ViewCurve]] = {}
+        self._loaded_stamps: dict[Path, int | None] = {}  # file -> mtime when its curves were read
+        self.read_note = ""
         self.raw_tree = QtWidgets.QTreeWidget()
         self.raw_tree.setColumnCount(3)
         self.raw_tree.setHeaderLabels(["Raw frame", "SAXS", "WAXS"])
@@ -290,7 +305,7 @@ class FilesPanel(QtWidgets.QWidget):
         """List raw frames: one node per experiment folder, SAXS/WAXS of one exposure on one row."""
         for text in paths:
             path = Path(text)
-            detector = detector_for_raw(path) or "Pil300K"
+            detector = self.raw_detector(path) or "Pil300K"
             folder = path.parent.parent if path.parent.name in DETECTOR_FOLDERS else path.parent
             group = self._raw_groups.get(str(folder))
             if group is None:
@@ -390,6 +405,7 @@ class FilesPanel(QtWidgets.QWidget):
         self._removed_curve_keys = set()
         self.curve_list.clear()
         self.curves, self._base_curves = [], []
+        self._view_cache.clear()
         self._start_load(self.sources, append=False)
 
     def reload(self) -> None:
@@ -402,6 +418,7 @@ class FilesPanel(QtWidgets.QWidget):
         self._removed_curve_keys = set()
         self.curve_list.clear()
         self.curves, self._base_curves = [], []
+        self._view_cache.clear()
         self._start_load(self.sources, append=False)
 
     def add_files(self, paths: list[Path]) -> None:
@@ -415,6 +432,13 @@ class FilesPanel(QtWidgets.QWidget):
             path for path in self._removed_files if not any(path == root or root in path.parents for root in added)
         }
         loaded = self._loaded_h5_files()
+        # A listed file written again since it was read (a re-run task): drop its old curves, read it again.
+        changed = {path for path in loaded if _mtime_ns(path) != self._loaded_stamps.get(path)}
+        if changed:
+            self._base_curves = [c for c in self._base_curves if Path(c.h5_path or "").resolve() not in changed]
+            self.curves = _with_file_labels(self._base_curves)
+            self._view_cache.clear()
+            loaded -= changed
         new = [path for path in paths if path.is_dir() or path.resolve() not in loaded]
         if not new:
             self._say("Those HDF5 files are already in the list.")
@@ -454,6 +478,10 @@ class FilesPanel(QtWidgets.QWidget):
     def _load_complete(self, result: LoadResult, append: bool) -> None:
         selected = self._selected_curve_indices() if append else []
         curves = [curve for curve in result.curves if self._keep_curve(curve)]
+        if not append:
+            self._loaded_stamps = {}
+        for h5 in {Path(curve.h5_path).resolve() for curve in result.curves if curve.h5_path}:
+            self._loaded_stamps[h5] = _mtime_ns(h5)
         self._base_curves = (self._base_curves + curves) if append else curves
         self.curves = _with_file_labels(self._base_curves)
         self._refill_curve_list(select_first=not append)
@@ -480,6 +508,7 @@ class FilesPanel(QtWidgets.QWidget):
         self.selection_changed.emit()
 
     def _update_files_label(self) -> None:
+        self._view_cache.clear()  # the file set changed: labels may change
         files = self._loaded_h5_files()
         if not self.curves:
             self.files_label.setText("No HDF5 loaded")
@@ -738,7 +767,20 @@ class FilesPanel(QtWidgets.QWidget):
         return label
 
     def curve_for_record(self, record: H5CurveRecord) -> ViewCurve:
+        """The record as a ViewCurve; read once and reused (live redraws) until the file changes."""
         h5_path = Path(record.h5_path or "")
+        key = _record_key(record)
+        stamp = h5_path.stat().st_mtime_ns
+        cached = self._view_cache.get(key)
+        if cached is not None and cached[0] == stamp:
+            return cached[1]
+        curve = self._read_view_curve(record, h5_path)
+        self._view_cache[key] = (stamp, curve)
+        while len(self._view_cache) > VIEW_CACHE_LIMIT:
+            self._view_cache.pop(next(iter(self._view_cache)))
+        return curve
+
+    def _read_view_curve(self, record: H5CurveRecord, h5_path: Path) -> ViewCurve:
         q, intensity, sigma = _read_curve_from_h5_path(h5_path, record)
         scale = None
         with h5py.File(h5_path, "r") as handle:
@@ -760,7 +802,20 @@ class FilesPanel(QtWidgets.QWidget):
         )
 
     def selected_curves(self, limit: int | None = None) -> list[ViewCurve]:
+        """Selected curves that can be read; the others are named in :attr:`read_note`
+        (a file locked by a running Dashboard task must not stop the live plot)."""
         records = self.selected_records()
         if limit is not None:
             records = records[:limit]
-        return [self.curve_for_record(record) for record in records]
+        curves: list[ViewCurve] = []
+        failed: dict[str, str] = {}
+        for record in records:
+            try:
+                curves.append(self.curve_for_record(record))
+            except (OSError, KeyError, ValueError) as exc:
+                failed.setdefault(Path(record.h5_path or "").name, str(exc))
+        self.read_note = (
+            " Could not read " + "; ".join(f"{name}: {error}" for name, error in failed.items()) + "."
+            if failed else ""
+        )
+        return curves

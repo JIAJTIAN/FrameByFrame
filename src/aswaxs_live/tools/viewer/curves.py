@@ -194,8 +194,19 @@ def _same_energy(curves: list[ViewCurve]) -> None:
         )
 
 
+def _same_background(curves: list[ViewCurve]) -> tuple[str, float | None]:
+    """The background all *curves* already had taken off (or none); a mix cannot be averaged."""
+    taken = {(curve.background_label, curve.background_factor if curve.background_label else None) for curve in curves}
+    if len(taken) > 1:
+        names = ", ".join(f"{curve.label} ({'minus ' + curve.background_label if curve.background_label else 'no background off'})"
+                          for curve in curves)
+        raise AverageError(f"Cannot average curves with different backgrounds subtracted: {names}.")
+    return next(iter(taken))
+
+
 def _average_one_kind(curves: list[ViewCurve]) -> ViewCurve:
     _same_energy(curves)
+    background_label, background_factor = _same_background(curves)
     lows = [float(np.nanmin(curve.q)) for curve in curves]
     highs = [float(np.nanmax(curve.q)) for curve in curves]
     low, high = max(lows), min(highs)
@@ -224,6 +235,8 @@ def _average_one_kind(curves: list[ViewCurve]) -> ViewCurve:
         energy_kev=float(np.mean(energies)) if energies else None,
         origin="processed",
         inputs=tuple(curve.label for curve in curves),
+        background_label=background_label,
+        background_factor=background_factor,
     )
 
 

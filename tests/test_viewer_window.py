@@ -109,3 +109,25 @@ def test_raw_frames_use_the_online_setup_calibration(app, tmp_path: Path) -> Non
     reducer = window.analysis_workspace.raw_reducer
     assert reducer.calibrations["Pil300K"] == (str(poni), str(mask)) and reducer.npt == 321
     window.close()
+
+
+def test_close_while_running_asks_and_can_keep_running(app, monkeypatch) -> None:
+    """Closing the viewer opened from the Dashboard must not stop a live scan without asking."""
+    dashboard_stand_in = QtWidgets.QWidget()
+    dashboard_stand_in.show()
+    window = ViewerWindow()
+    window.show()
+    window._running = True  # a live reduction is going on
+    offered: list[bool] = []
+    stopped: list[bool] = []
+    monkeypatch.setattr(window, "stop", lambda: stopped.append(True))
+    for choice, accepted, visible in (("cancel", False, True), ("hide", False, False)):
+        monkeypatch.setattr(window, "_ask_close_running", lambda can_hide, c=choice: (offered.append(can_hide), c)[1])
+        window.show()
+        event = QtGui.QCloseEvent()
+        window.closeEvent(event)
+        assert event.isAccepted() is accepted and window.isVisible() is visible
+    assert offered == [True, True] and not stopped
+    dashboard_stand_in.close()
+    window._running = False
+    window.close()

@@ -210,3 +210,108 @@ def test_single_raw_selection_shows_image(app, tmp_path: Path) -> None:
     _select_raw_rows(workspace, [1])
     image, title, mask = workspace._pending_images["Pil300K"]
     assert image.shape == SHAPE and paths[2].name in title and mask is not None
+
+
+# ---- final review fixes: calibration changes and the live redraw --------------------------------
+
+
+def test_poni_rewritten_in_place_is_reloaded(app, tmp_path: Path) -> None:
+    """The loaded geometry follows the file: a PONI saved again in place is not integrated with the old one."""
+    from pyFAI.integrator.azimuthal import AzimuthalIntegrator
+
+    reducer, config = _reducer(tmp_path)
+    first, second = _raw(tmp_path, 1, 1, "Pil300K"), _raw(tmp_path, 1, 2, "Pil300K")
+    reducer.reduce(first)
+    poni = Path(config.pil300k_poni)
+    before = poni.stat().st_mtime_ns
+    poni.unlink()
+    AzimuthalIntegrator(dist=0.4, poni1=0.0016, poni2=0.0016, pixel1=0.0001, pixel2=0.0001).save(str(poni))
+    os.utime(poni, ns=(before + 2_000_000_000, before + 2_000_000_000))
+    stale = reducer.reduce(second)
+    fresh = RawFrameReducer(tmp_path / "cache_fresh", dict(reducer.calibrations), npt=config.npt).reduce(second)
+    np.testing.assert_allclose(stale.q, fresh.q, rtol=1e-6)
+
+
+def test_calibration_change_drops_raw_curves_and_declined(app, tmp_path: Path) -> None:
+    import shutil
+
+    workspace, config, paths = _workspace_with_raw(tmp_path)
+    _select_raw_rows(workspace, [0])
+    workspace.plot_selected(user=True)
+    assert workspace.wait_for_raw()
+    assert {curve.kind for curve in workspace._raw_curves.values()} == {"SAXS", "WAXS"}
+    workspace._raw_declined.add("Eig1M")
+    other = Path(config.pil300k_poni).with_name("other.poni")
+    shutil.copy(config.pil300k_poni, other)
+    workspace.set_raw_calibrations(
+        {"Pil300K": (str(other), config.pil300k_mask), "Eig1M": (config.eig1m_poni, config.eig1m_mask)}
+    )
+    assert {curve.kind for curve in workspace._raw_curves.values()} == {"WAXS"}  # unchanged Eig1M kept
+    assert workspace.files_panel.raw_tree.topLevelItem(0).child(0).text(1) != "reduced"
+    assert not workspace._raw_declined  # Setup saved: the user gets asked again
+
+
+def test_live_redraw_never_starts_raw_work_or_asks(app, tmp_path: Path, monkeypatch) -> None:
+    workspace, _config_, _paths = _workspace_with_raw(tmp_path, frames=1, calibrated=False)
+    asked: list[str] = []
+    monkeypatch.setattr(QtWidgets.QFileDialog, "getOpenFileName", lambda *a, **k: (asked.append(a[1]), ("", ""))[1])
+    _select_raw_rows(workspace, [0])
+    workspace.plot_selected(switch_tab=False)  # what the live redraw timer calls
+    assert asked == [] and workspace._raw_job is None and not workspace._raw_queue
+
+
+def test_failed_raw_frame_is_not_retried_until_calibration_changes(app, tmp_path: Path, monkeypatch) -> None:
+    import aswaxs_live.tools.online_reducer.workspace as module
+
+    workspace, _config_, _paths = _workspace_with_raw(tmp_path, frames=1)
+    calls: list[str] = []
+    real = module.raw_image_shape
+
+    def counting(path, dataset):
+        calls.append(str(path))
+        raise OSError("unreadable")
+
+    monkeypatch.setattr(module, "raw_image_shape", counting)
+    _select_raw_rows(workspace, [0])
+    workspace.plot_selected(user=True)
+    first = len(calls)
+    assert first and workspace.files_panel.raw_tree.topLevelItem(0).child(0).text(1) == "failed"
+    workspace.plot_selected(user=True)
+    assert len(calls) == first
+    monkeypatch.setattr(module, "raw_image_shape", real)
+
+
+def test_raw_frame_already_integrating_is_not_queued_again(app, tmp_path: Path) -> None:
+    workspace, _config_, _paths = _workspace_with_raw(tmp_path, frames=1)
+    _select_raw_rows(workspace, [0])
+    files = list(workspace.files_panel.selected_raw_files())
+    workspace._start_raw(files)
+    assert workspace._raw_job is not None
+    workspace._start_raw(files)
+    assert workspace._raw_queue == []
+    assert workspace.wait_for_raw()
+
+
+def test_frames_1d_reads_wait_for_the_writer_lock(app, tmp_path: Path) -> None:
+    """The live engine appends under curve_file_lock; the viewer's reads must take the same lock."""
+    import threading
+
+    from aswaxs_live.reduction.frame_curves import curve_file_lock
+    from aswaxs_live.tools.viewer.files_panel import LoadResult, read_h5_file
+
+    workspace, _config_, paths = _workspace_with_raw(tmp_path, frames=1)
+    _select_raw_rows(workspace, [0])
+    workspace.plot_selected(user=True)
+    assert workspace.wait_for_raw()
+    reducer = workspace.raw_reducer
+    cached = next((reducer.cache_dir / "Pil300K").glob("*_frames_1d.h5"))
+    for read in (lambda: read_h5_file(cached, LoadResult()), lambda: reducer._read_row(cached, 0)):
+        lock = curve_file_lock(cached)
+        lock.acquire()
+        worker = threading.Thread(target=read)
+        worker.start()
+        worker.join(0.3)
+        blocked = worker.is_alive()
+        lock.release()
+        worker.join(5)
+        assert blocked

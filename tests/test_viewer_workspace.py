@@ -187,6 +187,7 @@ def test_export_writes_dat_for_every_list(app, tmp_path: Path) -> None:
     workspace = _workspace(tmp_path)
     workspace.add_curve(_payload("Pil300K", 1))
     _plotted(workspace)
+    workspace.select_rows([0])  # the user's own Live row (Follow Latest's own pick is not exported)
     _select_file_curve(workspace, "film")
     written = workspace.export_selection(tmp_path / "out")
     assert len(written) == 2 and all(path.suffix == ".dat" and path.exists() for path in written)
@@ -234,3 +235,41 @@ def test_qc_tab_keeps_live_qc_until_files_selection_changes(app, tmp_path: Path)
     workspace.tabs.setCurrentIndex(0)
     workspace.tabs.setCurrentWidget(workspace.qc_widget)
     assert workspace.qc_widget.path_edit.text() == str(tmp_path / "buffer_analysis.h5")
+
+
+def test_follow_selection_is_not_an_action_selection(app, tmp_path: Path) -> None:
+    """A live frame arrives first (Follow Latest selects it), then the user picks a Files background."""
+    workspace = _workspace(tmp_path)
+    workspace.add_curve(_payload("Pil300K", 1))
+    workspace.flush_display()
+    assert workspace.following and workspace.curve_tree.selectedItems()
+    _select_file_curve(workspace, "solvent")
+    workspace.set_background_from_selection()
+    assert list(workspace.backgrounds.slots) == ["Combined"]
+    assert "pil300k_solvent" in workspace.backgrounds.slots["Combined"].label
+    workspace.add_curve(_payload("Pil300K", 2))
+    workspace.flush_display()
+    _select_file_curve(workspace, "film")
+    curves = workspace.selected_view_curves()
+    assert [curve.origin for curve in curves] == ["files"]  # Average / Export see only what the user chose
+
+
+def test_follow_selection_alone_is_still_usable(app, tmp_path: Path) -> None:
+    workspace = _workspace(tmp_path)
+    workspace.add_curve(_payload("Pil300K", 1))
+    workspace.flush_display()
+    assert [curve.origin for curve in workspace.selected_view_curves()] == ["live"]
+
+
+def test_locked_files_curve_does_not_freeze_the_plot(app, tmp_path: Path, monkeypatch) -> None:
+    import aswaxs_live.tools.viewer.files_panel as module
+
+    workspace = _workspace(tmp_path)
+    workspace.add_curve(_payload("Pil300K", 1))
+    workspace.flush_display()
+    monkeypatch.setattr(module, "_read_curve_from_h5_path", lambda p, r: (_ for _ in ()).throw(OSError("unable to lock file")))
+    _select_file_curve(workspace, "film")
+    workspace.add_curve(_payload("Pil300K", 2))
+    workspace.flush_display()
+    assert _labels(workspace) == [_pair(2)[0]]  # the live frame is still drawn
+    assert "unable to lock file" in workspace.selection_status.text()
