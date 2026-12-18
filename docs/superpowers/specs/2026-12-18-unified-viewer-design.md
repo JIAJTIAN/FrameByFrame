@@ -175,8 +175,9 @@ Sketch:
 
 The user's wider goal: a smooth flow from the manual sample list in the sample-station app, into the Bluesky run
 metadata (`md`), into FrameByFrame, which fills in sample information automatically. That is designed separately
-(positions-CSV import, Online → Task Builder). This viewer must not block it: keep the plan's start-document metadata
-(`plan_started` payload) attached to each Live plan, so that once sample names and roles arrive in `md`, the Live list
+(positions-CSV import, Online → Task Builder). This viewer must not block it: the Live plan model should have a place for the
+plan's start-document metadata (today `ZmqReceiver.plan_started` forwards only detector and scan_id; widening that
+signal is part of the other project), so that once sample names and roles arrive in `md`, the Live list
 can show sample names instead of scan numbers and a curve whose role is solvent/buffer can be offered as the
 background. No `md` parsing is built here.
 
