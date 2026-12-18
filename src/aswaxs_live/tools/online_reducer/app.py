@@ -104,7 +104,7 @@ class MainWindow(QtWidgets.QMainWindow):
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("FrameByFrame Online 1-D Reducer")
+        self.setWindowTitle("FrameByFrame Viewer")
         self.config = load_online_settings()
         self.receiver_thread = None
         self.receiver = None
@@ -380,7 +380,12 @@ class MainWindow(QtWidgets.QMainWindow):
         self.setup_action.setShortcut(QtGui.QKeySequence("Ctrl+,"))
         self.setup_action.toggled.connect(self._set_setup_visible)
 
+        workspace = self.analysis_workspace
         file_menu = self.file_menu = self.menuBar().addMenu("File")
+        file_menu.addAction("Open HDF5…", workspace.files_panel.browse_add_files, QtGui.QKeySequence.StandardKey.Open)
+        file_menu.addAction("Open Folder…", workspace.files_panel.browse_add_folder)
+        file_menu.addAction("Save Processed…", workspace.processed_panel.browse_save)
+        file_menu.addSeparator()
         file_menu.addAction(self.setup_action)
         file_menu.addSeparator()
         file_menu.addAction("Close", self.close, QtGui.QKeySequence.StandardKey.Close)
@@ -813,6 +818,7 @@ class MainWindow(QtWidgets.QMainWindow):
         settings.beginGroup(WINDOW_SETTINGS_GROUP)
         geometry = settings.value("geometry")
         splitter_state = settings.value("workspace_splitter")
+        list_state = settings.value("list_splitter")
         active_tab = settings.value("active_tab", 0, type=int)
         browser_visible = settings.value("browser_visible", True, type=bool)
         image_range = settings.value("image_range", "")
@@ -831,6 +837,8 @@ class MainWindow(QtWidgets.QMainWindow):
             self.restoreGeometry(geometry)
         if splitter_state:
             self.analysis_workspace.splitter.restoreState(splitter_state)
+        if list_state:
+            self.analysis_workspace.list_splitter.restoreState(list_state)
         self.analysis_workspace.tabs.setCurrentIndex(max(0, min(active_tab, self.analysis_workspace.tabs.count() - 1)))
         self.analysis_workspace.browser_button.setChecked(browser_visible)
 
@@ -839,13 +847,48 @@ class MainWindow(QtWidgets.QMainWindow):
         settings.beginGroup(WINDOW_SETTINGS_GROUP)
         settings.setValue("geometry", self.saveGeometry())
         settings.setValue("workspace_splitter", self.analysis_workspace.splitter.saveState())
+        settings.setValue("list_splitter", self.analysis_workspace.list_splitter.saveState())
         settings.setValue("active_tab", self.analysis_workspace.tabs.currentIndex())
         settings.setValue("browser_visible", self.analysis_workspace.browser_button.isChecked())
         settings.setValue("image_range", json.dumps(self.analysis_workspace.image_range_state()))
         settings.setValue("image_mask", json.dumps(self.analysis_workspace.image_mask_state()))
         settings.endGroup()
 
+    def open_files(self, paths) -> None:
+        """Add HDF5 files or folders to the Files list (frames_1d files go to Live)."""
+        self.analysis_workspace.files_panel.add_files([Path(path) for path in paths])
+
+    def open_metadata_tab(self, path: Path | str | None = None) -> None:
+        workspace = self.analysis_workspace
+        if path is not None:
+            workspace.show_metadata(str(path))
+        else:
+            workspace.tabs.setCurrentWidget(workspace.metadata_panel)
+
+    def _confirm_unsaved_processed(self) -> bool:
+        panel = self.analysis_workspace.processed_panel
+        if not (panel.unsaved and panel.curves):
+            return True
+        buttons = (
+            QtWidgets.QMessageBox.StandardButton.Save
+            | QtWidgets.QMessageBox.StandardButton.Discard
+            | QtWidgets.QMessageBox.StandardButton.Cancel
+        )
+        answer = QtWidgets.QMessageBox.question(
+            self,
+            "Unsaved processed curves",
+            f"{len(panel.curves)} processed curve(s) are not saved. Save them before closing?",
+            buttons,
+        )
+        if answer == QtWidgets.QMessageBox.StandardButton.Save:
+            panel.browse_save()
+            return not panel.unsaved
+        return answer == QtWidgets.QMessageBox.StandardButton.Discard
+
     def closeEvent(self, event) -> None:
+        if not self._confirm_unsaved_processed():
+            event.ignore()
+            return
         self._status_refresh_timer.stop()
         self._save_window_layout()
         if self.receiver is not None:
@@ -863,7 +906,7 @@ class MainWindow(QtWidgets.QMainWindow):
 def main() -> int:
     suppress_glx_warning()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv)
-    app.setApplicationName("FrameByFrame Online 1-D Reducer")
+    app.setApplicationName("FrameByFrame Viewer")
     app.setOrganizationName("ChemMatCARS")
     window = MainWindow(); window.show()
     return app.exec()

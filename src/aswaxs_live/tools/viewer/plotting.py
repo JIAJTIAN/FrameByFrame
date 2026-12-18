@@ -79,6 +79,8 @@ def prepared_curves(
                     sigma=None if result.sigma is None else result.sigma * scale,
                 )
         shown.append(result)
+    if unscaled:
+        notes.append(f" Absolute scale: {unscaled} without a CF, shown unscaled and marked (no CF).")
     mixed = level_note(levels)
     if mixed:
         notes.append(mixed)

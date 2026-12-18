@@ -3,7 +3,7 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from aswaxs_live.tools.iq_viewer.viewer import H5CurveRecord, _curve_matches_source, _fixed_background_sample_indices, _safe_filename, _subtract_background_curve, _write_curve_export, _xanos_dat_path, discover_iq_curves
+from aswaxs_live.tools.iq_viewer.viewer import H5CurveRecord, _curve_matches_source, _safe_filename, _subtract_background_curve, _write_curve_export, _xanos_dat_path, discover_iq_curves
 
 
 def _record(label: str, group_path: str, h5_path: str = "") -> H5CurveRecord:
@@ -107,7 +107,3 @@ def test_pair_subtraction_interpolates_background_and_propagates_error() -> None
     np.testing.assert_allclose(corrected_q, q)
     np.testing.assert_allclose(corrected_i, [9.0, 18.0, 27.0])
     np.testing.assert_allclose(corrected_sigma, np.sqrt([1.0**2 + 0.25**2, 1.0**2 + 0.5**2, 1.0**2 + 0.75**2]))
-
-
-def test_fixed_background_builds_multiple_unique_sample_pairs() -> None:
-    assert _fixed_background_sample_indices([1, 2, 4, 2, 7], background_index=4) == [1, 2, 7]

@@ -7,7 +7,8 @@ import numpy as np
 import pytest
 
 from aswaxs_live.app.qt import QtWidgets
-from aswaxs_live.tools.iq_viewer.viewer import H5IqViewerDialog, curve_cf_thickness, discover_iq_curves
+from aswaxs_live.tools.iq_viewer.viewer import curve_cf_thickness, discover_iq_curves
+from aswaxs_live.tools.online_reducer.workspace import OnlineAnalysisWorkspace
 
 Q = np.linspace(0.01, 0.3, 30)
 
@@ -58,26 +59,18 @@ def test_cf_and_thickness_come_from_the_curve_row(tmp_path: Path) -> None:
 
 def test_ticking_the_box_replots_in_absolute_units(app, tmp_path: Path) -> None:
     path = _file(tmp_path)
-    dialog = H5IqViewerDialog()
-    dialog.open_file(path)
-    for _ in range(200):
-        app.processEvents()
-        if dialog.h5_load_worker is None and dialog._curve_items():
-            break
-        if dialog.h5_load_worker is not None:
-            dialog.h5_load_worker.wait(50)
-    items = dialog._curve_items()
-    rows = {dialog.curves[int(item.data(0, 256))].group_path + str(dialog.curves[int(item.data(0, 256))].row): item for item in items}
-    dialog.curve_list.clearSelection()
-    for key in ("/entry/asaxs_outputs/Au/corrected_I_q_E1", "/entry/stitched_averages/curves/curve_0001None"):
-        rows[key].setSelected(True)
-    dialog.plot_selected()
-    before = {line.get_label(): line.get_ydata()[0] for line in dialog.ax.get_lines()}
+    workspace = OnlineAnalysisWorkspace(history_path=tmp_path / "history.json")
+    panel = workspace.files_panel
+    panel.open_file(path)
+    assert panel.wait_for_loads()
+    wanted = {("/entry/asaxs_outputs/Au/corrected_I_q_E", 1), ("/entry/stitched_averages/curves/curve_0001", None)}
+    panel.select_records([record for record in panel.curves if (record.group_path, record.row) in wanted])
+    workspace.plot_selected(user=True)
+    before = {line.get_label(): line.get_ydata()[0] for line in workspace.curve_axis.get_lines()}
     assert sorted(before.values()) == [1.0, 2.0]
 
-    dialog.absolute_check.setChecked(True)  # replots by itself
-    after = {line.get_label(): line.get_ydata()[0] for line in dialog.ax.get_lines()}
+    workspace.absolute_check.setChecked(True)  # replots by itself
+    after = {line.get_label(): line.get_ydata()[0] for line in workspace.curve_axis.get_lines()}
     assert sorted(after.values()) == pytest.approx([1.0, 2.0 * 200.0 / 0.15])
     assert any(label.endswith("(no CF)") for label in after)
-    assert "1 without a CF" in dialog.status_label.text()
-    dialog.close()
+    assert "1 without a CF" in workspace.selection_status.text()

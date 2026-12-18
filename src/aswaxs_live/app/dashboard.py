@@ -32,7 +32,6 @@ def _pg_updateView_silent(self):
 
 _pg_gi.GraphicsItem._updateView = _pg_updateView_silent
 
-from aswaxs_live.tools.iq_viewer import H5IqViewerDialog
 from aswaxs_live.tools.iq_viewer.viewer import group_row_cf_thickness
 from aswaxs_live.app.cursor_readout import CursorReadout, attach_pyqtgraph
 from aswaxs_live.app.frame_outlier_dialog import open_frame_outlier_dialog
@@ -1079,9 +1078,9 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.runner: TaskRunner | None = None
         self.queue_locked = False
         self._queue_selection_mode = QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection
-        self.h5_iq_viewer: H5IqViewerDialog | None = None
         self.pyfai_setup_window: QtWidgets.QMainWindow | None = None
-        self.online_reducer_window: QtWidgets.QMainWindow | None = None
+        # One window for the Online 1-D Reducer and the I-q Viewer (6.22.0).
+        self.viewer_window: QtWidgets.QMainWindow | None = None
         self.xanos_components_window: QtWidgets.QWidget | None = None
         self.sample_position_processes: list[object] = []
         self.xmodfit_processes: list[object] = []
@@ -4939,27 +4938,31 @@ class DashboardWindow(QtWidgets.QMainWindow):
         path.mkdir(parents=True, exist_ok=True)
         QtGui.QDesktopServices.openUrl(QtCore.QUrl.fromLocalFile(str(path)))
 
+    def _show_viewer(self) -> QtWidgets.QMainWindow:
+        """The FrameByFrame Viewer (live view + HDF5 curves), created once and brought to the front."""
+        if self.viewer_window is None:
+            from aswaxs_live.tools.viewer import ViewerWindow
+
+            self.viewer_window = ViewerWindow(self)
+            self.viewer_window.destroyed.connect(lambda: setattr(self, "viewer_window", None))
+        self.viewer_window.show()
+        self.viewer_window.raise_()
+        self.viewer_window.activateWindow()
+        return self.viewer_window
+
     def open_h5_iq_viewer(self) -> None:
-        if self.h5_iq_viewer is None:
-            self.h5_iq_viewer = H5IqViewerDialog(self)
         index = self.selected_index()
         if index is not None:
             self.open_h5_iq_viewer_for_task(self.tasks[index])
         else:
-            self.h5_iq_viewer.show()
-            self.h5_iq_viewer.raise_()
-            self.h5_iq_viewer.activateWindow()
+            self._show_viewer()
 
     def open_h5_iq_viewer_for_task(self, task: TaskSpec) -> None:
-        if self.h5_iq_viewer is None:
-            self.h5_iq_viewer = H5IqViewerDialog(self)
-        self.h5_iq_viewer.open_file(task.output_path)
+        self._show_viewer().open_files([task.output_path])
 
     def open_h5_structure_viewer(self) -> None:
-        """The metadata viewer is a tab of the I-q viewer (right-click a curve there for its file)."""
-        if self.h5_iq_viewer is None:
-            self.h5_iq_viewer = H5IqViewerDialog(self)
-        self.h5_iq_viewer.open_metadata_tab(self._selected_task_analysis_h5())
+        """The metadata viewer is a tab of the viewer (right-click a curve under Files for its file)."""
+        self._show_viewer().open_metadata_tab(self._selected_task_analysis_h5())
 
     def open_pyfai_setup(self) -> None:
         try:
@@ -4981,22 +4984,13 @@ class DashboardWindow(QtWidgets.QMainWindow):
 
     def open_online_reducer(self) -> None:
         try:
-            if self.online_reducer_window is None:
-                from aswaxs_live.tools.online_reducer import MainWindow as OnlineReducerWindow
-
-                self.online_reducer_window = OnlineReducerWindow(self)
-                self.online_reducer_window.destroyed.connect(
-                    lambda: setattr(self, "online_reducer_window", None)
-                )
-            self.online_reducer_window.show()
-            self.online_reducer_window.raise_()
-            self.online_reducer_window.activateWindow()
+            self._show_viewer()
         except Exception as exc:  # noqa: BLE001 - keep the dashboard alive if the optional listener fails.
-            self.online_reducer_window = None
+            self.viewer_window = None
             QtWidgets.QMessageBox.critical(
                 self,
-                "Cannot Open Online 1-D Reducer",
-                f"The ZMQ online 1-D reduction tool could not start.\n\n{exc}",
+                "Cannot Open FrameByFrame Viewer",
+                f"The viewer (online 1-D reduction and HDF5 curves) could not start.\n\n{exc}",
             )
 
     def open_sample_position_planner(self) -> None:

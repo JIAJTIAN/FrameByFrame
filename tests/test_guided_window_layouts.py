@@ -4,7 +4,6 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from aswaxs_live.app.qt import QtWidgets
 
-from aswaxs_live.tools.iq_viewer.viewer import H5IqViewerDialog
 from aswaxs_live.tools.online_reducer.app import MainWindow as OnlineReducerWindow
 from aswaxs_live.tools.pyfai_setup.gui import PreprocessingWindow
 from aswaxs_live.tools.rack_builder.app import RackBuilderDialog
@@ -40,17 +39,16 @@ def test_pyfai_setup_steps_are_pyfai_calib2s_own() -> None:
     window.close()
 
 
-def test_iq_viewer_embeds_compact_qc_and_collapsible_curve_controls() -> None:
+def test_viewer_embeds_compact_qc() -> None:
     app = _app()
-    dialog = H5IqViewerDialog()
-    dialog.resize(1000, 700)
-    dialog.show()
+    window = OnlineReducerWindow()
+    window.resize(1000, 700)
+    window.show()
     app.processEvents()
 
-    assert dialog.minimumSizeHint().width() <= 1000
-    assert dialog.frame_stability_widget.compact
-    assert not dialog.frame_stability_widget.controls_widget.isVisible()
-    qc = dialog.frame_stability_widget
+    qc = window.analysis_workspace.qc_widget
+    assert qc.compact
+    assert not qc.controls_widget.isVisible()
     qc.group_combo.addItems(["E001 G001", "E001 G002", "E001 G003"])
     qc._update_series_navigation()
     qc.next_series_button.click()
@@ -59,12 +57,7 @@ def test_iq_viewer_embeds_compact_qc_and_collapsible_curve_controls() -> None:
     assert qc.group_combo.currentIndex() == 0
     qc.previous_series_button.click()
     assert qc.group_combo.currentIndex() == 2
-    dialog.curve_controls_action.setChecked(False)
-    app.processEvents()
-    assert not dialog.curve_controls_panel.isVisible()
-    dialog.viewer_tabs.setCurrentIndex(1)
-    assert not dialog.curve_controls_action.isEnabled()
-    dialog.close()
+    window.close()
 
 
 def test_rack_editor_uses_compact_two_column_actions() -> None:
