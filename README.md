@@ -194,6 +194,8 @@ Each command has one home (6.11.1):
 
 All shortcuts work anywhere in the window. Destructive commands (Clear Queue, Delete Task) are never on the toolbar, away from Start/Stop.
 
+**Cursor readout (6.21.2).** Every plot has a line under it that reads the cursor while the mouse is over an axes: the Dashboard's final curves, the frame-outlier and monitor-offset review windows, Frame Stability QC, the online reducer's I(q) and detector images, and the HDF5 I-q viewer. It shows the plot's title, the position in data units (log axes read as real values, e.g. `q = 0.0523, I(q) = 1.2e-3`), the nearest plotted point within 15 pixels with its curve name, and on detector images the pixel value (`masked/gap` for module gaps). The text can be selected and copied.
+
 ## Task Queue
 
 Tasks appear as rows showing name, status, detector configuration, sequence geometry, and number of pairs. They can be added, edited, reordered, and removed while the queue is running.

@@ -34,6 +34,7 @@ _pg_gi.GraphicsItem._updateView = _pg_updateView_silent
 
 from aswaxs_live.tools.iq_viewer import H5IqViewerDialog
 from aswaxs_live.tools.iq_viewer.viewer import group_row_cf_thickness
+from aswaxs_live.app.cursor_readout import CursorReadout, attach_pyqtgraph
 from aswaxs_live.app.frame_outlier_dialog import open_frame_outlier_dialog
 from aswaxs_live.app.solvent_scale_panel import SolventScalePanel
 from aswaxs_live.tools.rack_builder import RackBuilderDialog
@@ -1772,6 +1773,9 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.current_curve_plot.getPlotItem().setDownsampling(auto=True, mode="peak")
         self.current_curve_plot.getPlotItem().setClipToView(True)
         layout.addWidget(self.current_curve_plot, 1)
+        self.current_curve_cursor = CursorReadout()
+        attach_pyqtgraph(self.current_curve_plot, self.current_curve_cursor)
+        layout.addWidget(self.current_curve_cursor)
 
         self.current_curve_status = QtWidgets.QLabel("Select a task to show final reduced curves.")
         layout.addWidget(self.current_curve_status)

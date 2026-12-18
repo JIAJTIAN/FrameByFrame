@@ -6,6 +6,7 @@ from pathlib import Path
 
 import numpy as np
 from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets, Signal, Slot
+from aswaxs_live.app.cursor_readout import CursorReadout, attach_matplotlib
 from matplotlib import colormaps
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
@@ -200,9 +201,12 @@ class FrameStabilityWidget(QtWidgets.QWidget):
         plot_layout.setContentsMargins(0, 0, 0, 0)
         self.figure = Figure(figsize=(13, 8), dpi=100, facecolor="white")
         self.canvas = FigureCanvas(self.figure)
-        self.toolbar = NavigationToolbar(self.canvas, self)
+        self.toolbar = NavigationToolbar(self.canvas, self, coordinates=False)
         plot_layout.addWidget(self.toolbar)
         plot_layout.addWidget(self.canvas, 1)
+        self.cursor_readout = CursorReadout()
+        attach_matplotlib(self.canvas, self.cursor_readout)
+        plot_layout.addWidget(self.cursor_readout)
         splitter.addWidget(plot_panel)
 
         self.table = QtWidgets.QTableWidget(0, 11)

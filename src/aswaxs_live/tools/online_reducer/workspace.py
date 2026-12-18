@@ -5,6 +5,7 @@ from pathlib import Path, PureWindowsPath
 
 import numpy as np
 from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets, Signal, Slot
+from aswaxs_live.app.cursor_readout import CursorReadout, attach_matplotlib
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.colors import ListedColormap
@@ -308,11 +309,14 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         layout = QtWidgets.QVBoxLayout(page)
         self.curve_figure = Figure(figsize=(7, 6), dpi=100, facecolor="white")
         self.curve_canvas = FigureCanvas(self.curve_figure)
-        self.curve_toolbar = NavigationToolbar(self.curve_canvas, self)
+        self.curve_toolbar = NavigationToolbar(self.curve_canvas, self, coordinates=False)
         self.curve_axis = self.curve_figure.add_subplot(111)
         self._style_iq_axis()
         layout.addWidget(self.curve_toolbar)
         layout.addWidget(self.curve_canvas, 1)
+        self.curve_cursor = CursorReadout()
+        attach_matplotlib(self.curve_canvas, self.curve_cursor)
+        layout.addWidget(self.curve_cursor)
         return page
 
     def _image_page(self) -> QtWidgets.QWidget:
@@ -331,8 +335,11 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.image_canvas = FigureCanvas(self.image_figure)
         self._build_image_axes()
         layout.addWidget(self._image_range_bar())
-        layout.addWidget(NavigationToolbar(self.image_canvas, self))
+        layout.addWidget(NavigationToolbar(self.image_canvas, self, coordinates=False))
         layout.addWidget(self.image_canvas, 1)
+        self.image_cursor = CursorReadout()
+        attach_matplotlib(self.image_canvas, self.image_cursor)
+        layout.addWidget(self.image_cursor)
         return page
 
     def _image_range_bar(self) -> QtWidgets.QWidget:

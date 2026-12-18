@@ -8,6 +8,8 @@ import numpy as np
 from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets
 import pyqtgraph as pg
 
+from aswaxs_live.app.cursor_readout import CursorReadout, attach_pyqtgraph
+
 from aswaxs_live.reduction.energy_trend import CHOICE_ALL_FRAMES, excess_text
 from aswaxs_live.workflows.frame_review import (
     STATUS_TEXT,
@@ -95,6 +97,10 @@ class FrameOutlierDialog(QtWidgets.QDialog):
         lower.addWidget(self.curve_plot)
         lower.setSizes([800, 600])
         splitter.setSizes([560, 360])
+        self.cursor_readout = CursorReadout()
+        attach_pyqtgraph(self.trend_view, self.cursor_readout)
+        attach_pyqtgraph(self.curve_plot, self.cursor_readout)
+        layout.addWidget(self.cursor_readout)
 
         note = QtWidgets.QLabel(
             "Each point is one frame: ∫ I dq after monitor normalization. Blue = kept, red × = rejected, "

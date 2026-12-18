@@ -7,6 +7,7 @@ import html
 import numpy as np
 import pyqtgraph as pg
 
+from aswaxs_live.app.cursor_readout import CursorReadout, attach_pyqtgraph
 from aswaxs_live.app.qt import QtCore, QtWidgets
 from aswaxs_live.reduction.monitor_offset import StoredMonitorLinearity, read_monitor_linearity
 from aswaxs_live.workflows.task import TaskSpec
@@ -49,6 +50,9 @@ class MonitorOffsetDialog(QtWidgets.QDialog):
         plots = pg.GraphicsLayoutWidget()
         plots.setBackground("w")
         layout.addWidget(plots, 1)
+        self.cursor_readout = CursorReadout()
+        attach_pyqtgraph(plots, self.cursor_readout)
+        layout.addWidget(self.cursor_readout)
         self.line_plot = plots.addPlot(title="Monitor vs. reference (blocks with a beam change; lines drawn to zero)")
         self.offset_plot = plots.addPlot(title="Block intercept b vs. slope a")
         for plot in (self.line_plot, self.offset_plot):

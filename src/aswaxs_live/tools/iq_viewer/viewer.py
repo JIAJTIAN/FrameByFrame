@@ -414,7 +414,7 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         self.canvas = FigureCanvas(self.figure)
         self.canvas.setMinimumSize(380, 380)
         self.canvas.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
-        self.toolbar = NavigationToolbar(self.canvas, self)
+        self.toolbar = NavigationToolbar(self.canvas, self, coordinates=False)  # coordinate_label below shows them
         self.ax = self.figure.add_subplot(111)
         _apply_iq_axes_style(self.ax)
         self.coordinate_label = QtWidgets.QLabel("q: -, I: -")
