@@ -947,6 +947,8 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         background = self._background_curve_data()
         plotted = 0
         unscaled = 0
+        hidden = _HiddenPoints()
+        subtracted_twice: list[str] = []
         with_file = len({self.curves[index].h5_path for index in selected}) > 1
         try:
             for record_index in selected:
@@ -954,15 +956,11 @@ class H5IqViewerDialog(QtWidgets.QDialog):
                 label = self._legend_label(record_index, with_file, background is not None)
                 intensity, sigma, label, scaled = self._absolute_scaled(record, path, intensity, sigma, label)
                 unscaled += 0 if scaled else 1
-                mask = _plot_mask(q, intensity, self.log_q_check.isChecked(), self.log_i_check.isChecked())
-                if np.count_nonzero(mask) < 2:
-                    continue
+                if background is not None and _background_already_subtracted(record):
+                    subtracted_twice.append(label)
                 color = _publication_color(plotted, max(1, len(selected)))
-                self.ax.plot(q[mask], intensity[mask], linewidth=1.4, color=color, label=label)
-                self._plotted_points.append((q[mask], intensity[mask], label))
-                if self.error_check.isChecked() and sigma is not None:
-                    self._plot_error_bars(q, intensity, sigma, mask, color)
-                plotted += 1
+                if self._plot_curve(q, intensity, sigma, color, label, hidden if background is not None else None):
+                    plotted += 1
         except Exception as exc:  # noqa: BLE001
             self.status_label.setText(f"Could not plot selected curves: {exc}")
             return
@@ -974,7 +972,10 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             self._update_plot_legend()
         self.canvas.draw_idle()
         suffix = " with background subtraction" if background is not None else ""
-        self.status_label.setText(f"Plotted {plotted}/{len(selected)} selected curves{suffix}.{_absolute_note(self, unscaled)}")
+        self.status_label.setText(
+            f"Plotted {plotted}/{len(selected)} selected curves{suffix}.{_absolute_note(self, unscaled)}"
+            f"{hidden.note()}{_subtracted_twice_note(subtracted_twice)}"
+        )
 
     def export_selected_curves(self) -> None:
         path = Path(self.path_edit.text().strip())
@@ -1083,6 +1084,8 @@ class H5IqViewerDialog(QtWidgets.QDialog):
             return
         plotted = 0
         unscaled = 0
+        hidden = _HiddenPoints()
+        subtracted_twice: list[str] = []
         path = Path(self.path_edit.text().strip())
         for label, q, intensity, sigma, record, _background_label, _factor in payloads:
             try:
@@ -1091,15 +1094,11 @@ class H5IqViewerDialog(QtWidgets.QDialog):
                 self.status_label.setText(f"Could not read CF and thickness: {exc}")
                 return
             unscaled += 0 if scaled else 1
-            mask = _plot_mask(q, intensity, self.log_q_check.isChecked(), self.log_i_check.isChecked())
-            if np.count_nonzero(mask) < 2:
-                continue
+            if _background_already_subtracted(record):
+                subtracted_twice.append(label)
             color = _publication_color(plotted, max(1, len(payloads)))
-            self.ax.plot(q[mask], intensity[mask], linewidth=1.4, color=color, label=label)
-            self._plotted_points.append((q[mask], intensity[mask], label))
-            if self.error_check.isChecked() and sigma is not None:
-                self._plot_error_bars(q, intensity, sigma, mask, color)
-            plotted += 1
+            if self._plot_curve(q, intensity, sigma, color, label, hidden):
+                plotted += 1
         self.ax.set_xscale("log" if self.log_q_check.isChecked() else "linear")
         self.ax.set_yscale("log" if self.log_i_check.isChecked() else "linear")
         _apply_iq_axes_style(self.ax)
@@ -1107,7 +1106,50 @@ class H5IqViewerDialog(QtWidgets.QDialog):
         if plotted:
             self._update_plot_legend()
         self.canvas.draw_idle()
-        self.status_label.setText(f"Plotted {plotted}/{len(payloads)} pair-subtracted output(s).{_absolute_note(self, unscaled)}")
+        self.status_label.setText(
+            f"Plotted {plotted}/{len(payloads)} pair-subtracted output(s).{_absolute_note(self, unscaled)}"
+            f"{hidden.note()}{_subtracted_twice_note(subtracted_twice)}"
+        )
+
+    def _plot_curve(
+        self,
+        q: np.ndarray,
+        intensity: np.ndarray,
+        sigma: np.ndarray | None,
+        color: str,
+        label: str,
+        hidden: "_HiddenPoints | None",
+    ) -> bool:
+        """Draw one curve; False when fewer than two points can be shown.
+
+        With *hidden* (a background was subtracted) on a log I axis, points <= 0 are not
+        dropped silently: negative ones are drawn as hollow markers at |I| in the curve's
+        colour, and all of them are counted for the status line.
+        """
+        log_q, log_i = self.log_q_check.isChecked(), self.log_i_check.isChecked()
+        mask = _plot_mask(q, intensity, log_q, log_i)
+        negative = np.zeros_like(mask)
+        if hidden is not None and log_i:
+            shown_q = np.isfinite(q) & (q > 0 if log_q else True)
+            not_positive = shown_q & np.isfinite(intensity) & (intensity <= 0)
+            negative = not_positive & (intensity < 0)
+            hidden.add(q[not_positive])
+        if np.count_nonzero(mask) < 2 and np.count_nonzero(negative) < 2:
+            return False
+        if np.count_nonzero(mask) >= 2:
+            self.ax.plot(q[mask], intensity[mask], linewidth=1.4, color=color, label=label)
+            self._plotted_points.append((q[mask], intensity[mask], label))
+            if self.error_check.isChecked() and sigma is not None:
+                self._plot_error_bars(q, intensity, sigma, mask, color)
+        if np.any(negative):
+            magnitude = np.abs(intensity[negative])
+            self.ax.plot(
+                q[negative], magnitude, linestyle="none", marker="o", markersize=3.0,
+                markerfacecolor="none", markeredgecolor=color, markeredgewidth=0.8,
+                label=f"_{label} (I < 0)",  # leading underscore: kept out of the legend
+            )
+            self._plotted_points.append((q[negative], magnitude, f"{label} (I < 0, |I| shown)"))
+        return True
 
     def _update_plot_legend(self, _state: int | None = None) -> None:
         legend = self.ax.get_legend()
@@ -1906,6 +1948,51 @@ def _curve_matches_source(record: H5CurveRecord, source: str) -> bool:
     if source == "combined":
         return any(token in text for token in ("stitched", "combined", "asaxs_outputs", "/final/", "final /", "legacy final"))
     return True
+
+
+class _HiddenPoints:
+    """Points a log I axis cannot draw after a background subtraction (I <= 0), for the status line."""
+
+    def __init__(self) -> None:
+        self.count = 0
+        self.q_min = np.inf
+        self.q_max = -np.inf
+
+    def add(self, q: np.ndarray) -> None:
+        q = np.asarray(q, dtype=float)
+        q = q[np.isfinite(q)]
+        if q.size:
+            self.count += int(q.size)
+            self.q_min = min(self.q_min, float(q.min()))
+            self.q_max = max(self.q_max, float(q.max()))
+
+    def note(self) -> str:
+        if not self.count:
+            return ""
+        return (
+            f" {self.count} point(s) <= 0 after subtraction at q {self.q_min:.3g}-{self.q_max:.3g} cannot be drawn on"
+            " log I; negative ones are shown as hollow markers at |I|. Background larger than the sample there:"
+            " check the factor and the background curve."
+        )
+
+
+def _background_already_subtracted(record: H5CurveRecord) -> bool:
+    """Final results and the background/GC processing steps already have their background removed."""
+    path = record.group_path
+    return _is_final_record(record) or any(
+        step in path for step in ("/process_02_background_subtraction/", "/process_03_glassy_carbon_normalization/")
+    )
+
+
+def _subtracted_twice_note(labels: list[str]) -> str:
+    if not labels:
+        return ""
+    names = ", ".join(labels[:2]) + (f" and {len(labels) - 2} more" if len(labels) > 2 else "")
+    return (
+        f" Note: {names} already has its background subtracted (final result or processing step);"
+        " subtracting a background again removes it twice. Use the group averages under"
+        " 'Original data' or 'References' as sample and background."
+    )
 
 
 def _plot_mask(q: np.ndarray, intensity: np.ndarray, log_q: bool, log_i: bool) -> np.ndarray:

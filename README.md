@@ -272,6 +272,8 @@ Group names come from the task. ASAXS: GC, air, empty, the sample (output name) 
 
 The per-energy CF is stored in `corrected_I_q_E/xanos_calibration_factor` and, from 6.8.0, also in `/entry/asaxs_outputs/<name>/metadata` (with `energy`, `energy_index`, `absolute_scale_factor`). Files made before 6.8.0 have it in `corrected_I_q_E` only (the viewer and Dashboard read it from there); **Redo Analysis** adds it to metadata.
 
+**Background subtraction on a log I axis (6.21.4).** Where the background is larger than the sample (factor too high, or the wrong background), sample − factor × background is ≤ 0 and cannot be drawn on log I. Those points are no longer dropped silently, which made a SAXS+WAXS curve look as if only SAXS (or only WAXS) had been plotted: negative points are drawn as hollow markers at |I| in the curve's colour, and the status line gives how many points are ≤ 0 and over which q range. Subtracting a background from a **Final results** curve, or from a background-subtraction / GC-normalization processing step, adds a note that its background is already removed; use the group averages (Original data, References) as sample and background. Plots without a background are unchanged.
+
 ### Frame Stability QC Tab
 
 Automatically computed before each group average and loaded from the analysis HDF5 without re-opening raw data. The report includes frame overlays, I_i(q)/I_1(q) ratio heatmap, invariant-like and low-q intensity ratios, reduced chi-square, CorMap longest-run probability, optional Guinier Rg / I(0) and peak trends, and an advisory label (Good / Acceptable / Bad).
