@@ -11,6 +11,7 @@ from typing import Any
 import h5py
 import numpy as np
 from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets, Signal, Slot
+from aswaxs_live.tools.viewer.curves import interpolate_to_q, subtract_background_curve
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.figure import Figure
@@ -2128,53 +2129,8 @@ def _xanos_dat_path(path: Path) -> Path:
     return path if path.suffix.lower() == ".dat" else path.with_suffix(".dat")
 
 
-def _subtract_background_curve(
-    q: np.ndarray,
-    intensity: np.ndarray,
-    sigma: np.ndarray | None,
-    background_q: np.ndarray,
-    background_intensity: np.ndarray,
-    background_sigma: np.ndarray | None,
-    factor: float,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray | None]:
-    background_on_q = _interpolate_to_q(background_q, background_intensity, q)
-    corrected = intensity - factor * background_on_q
-    corrected_sigma: np.ndarray | None = None
-    if sigma is not None:
-        corrected_sigma = np.asarray(sigma, dtype=float).copy()
-    if background_sigma is not None:
-        background_sigma_on_q = _interpolate_to_q(background_q, background_sigma, q)
-        if corrected_sigma is None:
-            corrected_sigma = np.abs(factor) * background_sigma_on_q
-        else:
-            corrected_sigma = np.sqrt(corrected_sigma**2 + (factor * background_sigma_on_q) ** 2)
-    return q, corrected, corrected_sigma
-
-
-def _interpolate_to_q(source_q: np.ndarray, source_y: np.ndarray, target_q: np.ndarray) -> np.ndarray:
-    source_q = np.asarray(source_q, dtype=float).reshape(-1)
-    source_y = np.asarray(source_y, dtype=float).reshape(-1)
-    target_q = np.asarray(target_q, dtype=float).reshape(-1)
-    n = min(source_q.size, source_y.size)
-    source_q = source_q[:n]
-    source_y = source_y[:n]
-    if source_q.size == target_q.size and np.allclose(source_q, target_q, rtol=1e-7, atol=1e-12, equal_nan=False):
-        return source_y.copy()
-    mask = np.isfinite(source_q) & np.isfinite(source_y)
-    source_q = source_q[mask]
-    source_y = source_y[mask]
-    if source_q.size < 2:
-        return np.full_like(target_q, np.nan, dtype=float)
-    order = np.argsort(source_q)
-    source_q = source_q[order]
-    source_y = source_y[order]
-    unique_q, unique_indices = np.unique(source_q, return_index=True)
-    unique_y = source_y[unique_indices]
-    if unique_q.size < 2:
-        return np.full_like(target_q, np.nan, dtype=float)
-    interpolated = np.interp(target_q, unique_q, unique_y, left=np.nan, right=np.nan)
-    interpolated[~np.isfinite(target_q)] = np.nan
-    return interpolated
+_subtract_background_curve = subtract_background_curve
+_interpolate_to_q = interpolate_to_q
 
 
 def add_h5_children(parent: QtWidgets.QTreeWidgetItem, group: h5py.Group | h5py.File, counter: dict[str, Any]) -> None:
