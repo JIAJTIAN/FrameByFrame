@@ -127,6 +127,11 @@ gives $b_0$ (the normalization monitor's offset) and $c$ (the reference monitor'
 
 On ASWAXS_Yb_L3 (Eig1M, S_0009 + S_0010) 157 blocks give $b_0 = 394.8 \pm 6.1$ and $c = 218.3 \pm 7.6$ counts (rms 31): 1–5 % of the sample, solvent and GC monitors, a fake rise of 0.6–3.4 % from the first to the last energy.
 
+**Saturated or dead monitor (6.23.0)** — after each detector's reduction, every frame's monitor reading is checked (no extra file reads). Two warnings, shown in the reduction log and the queue warnings; frames are not rejected, which data to trust stays your call:
+- *Saturated*: blocks of two or more energies whose median sits at one ceiling (within 0.05 % of the run's highest reading, with other blocks at least 5 % lower). A real reading changes with energy, so one fixed value at several energies is a clipped diode or amplifier. The warning names the groups and energies; those frames are divided by a too-small reading, so their intensity, the transmissions and the Air/Empty subtraction from them are wrong. (Ames Mo132 WAXS, 2026-3: WPDS stuck at ~72,730 counts for Air from the second energy and the empty capillary from about the sixth.)
+- *Dead*: the monitor reads the same with GC in the beam as with Air (Air/GC within 2 % of 1), or, when the monitor offset step read a reference monitor, stays flat (< 3 %) while the reference changes by more than 10 %. Normalizing by it corrects neither flux nor transmission. (2026-3: SPDS read a constant 56–810 counts, behind GC as for Air, in the Alivisatos and Liu Eig1M scans, which were normalized by WPDS; a task that uses SPDS for such data needs WPDS instead.)
+- Stored in `/entry/process_01_reduction/monitor_health` (status, ceiling, Air/GC ratio, saturated blocks, warnings).
+
 **Common settings** — sample and glassy-carbon capillary thickness (used for transmission correction and absolute calibration), and the CPU core budget for parallel reduction.
 
 **Calibration checks (6.15.0)** — two warnings point at a PONI or mask that does not belong to the data ("maybe check the PONI or mask file"); neither blocks the task:

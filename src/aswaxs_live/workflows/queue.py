@@ -482,6 +482,7 @@ def run_task(
         raise RuntimeError("Stopped by user")
     warnings.extend(_energy_trend_warnings(task))
     warnings.extend(_monitor_offset_warnings(task))
+    warnings.extend(_monitor_health_warnings(task))
     if blocked:
         log(f"{task.task_name}: later stages skipped; a detector analysis file was written by newer FrameByFrame")
         progress(1.0, "Skipped: newer analysis file")
@@ -655,6 +656,22 @@ def _monitor_offset_warnings(task: TaskSpec) -> list[str]:
         stored = read_monitor_linearity(path)
         if stored is not None:
             lines.extend(f"{detector} monitor offset: {line}" for line in stored.warnings)
+    return lines
+
+
+def _monitor_health_warnings(task: TaskSpec) -> list[str]:
+    """Saturated / dead normalization-monitor warnings stored by each detector's reduction."""
+    from aswaxs_live.reduction.monitor_health import read_monitor_health_warnings  # pylint: disable=import-outside-toplevel
+
+    lines: list[str] = []
+    for detector in task.active_detectors():
+        path = task.detector_analysis_h5_path(detector)
+        try:
+            if analysis_file_state(path) not in (FileState.CURRENT, FileState.OLDER):
+                continue
+        except Exception:  # pylint: disable=broad-except
+            continue
+        lines.extend(f"{detector}: {line}" for line in read_monitor_health_warnings(path))
     return lines
 
 

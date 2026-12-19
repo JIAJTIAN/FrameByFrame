@@ -59,6 +59,7 @@ from aswaxs_live.reduction.energy_trend import (
 from aswaxs_live.reduction.frame_curves import FrameCurveLookup, energies_match, frame_curve_lookup_for_args
 from aswaxs_live.reduction.solvent_scale import DEFAULT_Q_RANGE as DEFAULT_SOLVENT_SCALE_Q_RANGE
 from aswaxs_live.reduction.solvent_scale import ScaleCurve, fit_solvent_scale
+from aswaxs_live.reduction import monitor_health as monitor_health_mod
 from aswaxs_live.reduction import monitor_offset as monitor_offset_mod
 from aswaxs_live.reduction.stage_markers import (
     REDUCTION_GROUP,
@@ -151,6 +152,7 @@ class GroupAverage:
     frame_population: np.ndarray | None = None  # per frame: population index, -1 = in none
     rejection_reasons: dict[int, str] | None = None
     frame_monitor_ok: np.ndarray | None = None  # per frame: monitor within MONITOR_BAND of the group median
+    frame_monitor_values: np.ndarray | None = None  # per frame (frame order): raw monitor reading (monitor_health.py)
     # Energy-trend result for this energy/group (see energy_trend.py).
     trend_status: str = STATUS_NOT_CHECKED
     trend_population_sizes: list[int] | None = None
@@ -1232,6 +1234,7 @@ def _average_selected_frames(
         frame_totals=totals,
         frame_features=band_features(normalized_stack),
         frame_norm_totals=np.asarray([_integrated_intensity(q_ref, row) for row in normalized_stack], dtype=float),
+        frame_monitor_values=np.asarray([curve.monitor_value for curve in group_curves], dtype=float),
         rejection_reasons={
             index: (reasons or {}).get(index, "total_intensity_outlier") for index in dropped
         },
@@ -2136,6 +2139,34 @@ def measure_monitor_offset_for_run(
     return result
 
 
+def check_monitor_health_for_run(
+    averages: list[GroupAverage],
+    args: argparse.Namespace,
+    monitor_key: str,
+    monitor_offset: "monitor_offset_mod.MonitorOffsetResult | None" = None,
+) -> "monitor_health_mod.MonitorHealth | None":
+    """Saturated / dead normalization monitor, from every frame's reading; prints the warnings."""
+    blocks = monitor_health_mod.blocks_from_averages(averages)
+    if not blocks:
+        return None
+    names = dict(monitor_offset_report_groups(args))
+    for attr, label in (("air_group", "Air"), ("empty_group", "Empty"), ("gc_group", "GC")):
+        value = getattr(args, attr, None)
+        if value is not None:
+            names.setdefault(int(value), label)
+    health = monitor_health_mod.check_monitor_health(
+        blocks,
+        str(monitor_key).rsplit("/", 1)[-1],
+        group_names=names,
+        air_group=getattr(args, "air_group", None),
+        gc_group=getattr(args, "gc_group", None),
+        reference=monitor_health_mod.reference_blocks(monitor_offset.table if monitor_offset is not None else None),
+    )
+    for line in health.warnings:
+        print(f"WARNING: {line}")
+    return health
+
+
 def monitor_offset_record_from_args(args: argparse.Namespace) -> dict | None:
     return monitor_offset_mod.record_settings(
         str(getattr(args, "monitor_offset_mode", monitor_offset_mod.MODE_OFF) or monitor_offset_mod.MODE_OFF),
@@ -2274,6 +2305,9 @@ def _write_sequence_analysis_h5(
     write_energy_trend_results(analysis_path, reduction_process_path, averages)
     if monitor_offset is not None:
         monitor_offset_mod.write_monitor_linearity(analysis_path, reduction_process_path, monitor_offset)
+    health = check_monitor_health_for_run(averages, args, monitor_key, monitor_offset)
+    if health is not None:
+        monitor_health_mod.write_monitor_health(analysis_path, reduction_process_path, health)
     if mark_done:
         _mark_reduction_done(Path(analysis_path), items, args, monitor_key)
 

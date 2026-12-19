@@ -1,3 +1,3 @@
 """FrameByFrame-ASWAXS v6 package for Python 3.10."""
 
-__version__ = "6.22.0"
+__version__ = "6.23.0"
