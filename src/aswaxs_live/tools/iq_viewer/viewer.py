@@ -550,8 +550,6 @@ def group_row_cf_thickness(group: h5py.Group | None, row: int) -> tuple[float, f
     (an ASAXS ``corrected_I_q_E`` or reference curve), or None when it has no usable CF."""
     if not isinstance(group, h5py.Group) or "xanos_calibration_factor" not in group:
         return None
-    if "invariant_Q" in group and np.isfinite(_row_value(group["invariant_Q"], row)):
-        return None  # I / Q*: scale-free, the CF does not apply
     cf = _row_value(group["xanos_calibration_factor"], row)
     thickness = np.nan
     if "sample_thickness" in group:

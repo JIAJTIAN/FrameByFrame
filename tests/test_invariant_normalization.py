@@ -1,4 +1,5 @@
-"""Invariant normalization of the final sample curve: I_norm = I / Q*, Q* = integral of q^2 I(q) dq."""
+"""Invariant normalization of the final sample curve: each energy scaled to the first energy's invariant,
+I_norm(E) = I(E) * (CF_1 Q*_1) / (CF_E Q*_E), Q* = integral of q^2 I(q) dq. The absolute scale is kept."""
 
 import argparse
 import os
@@ -65,11 +66,27 @@ def test_invariant_refuses_a_window_without_positive_data() -> None:
         inv.compute_invariant(q, -np.ones_like(q))
 
 
-def test_normalize_divides_and_adds_the_invariant_uncertainty() -> None:
-    result = inv.Invariant(value=2.0, sigma=0.2, q_min=0.0, q_max=1.0, points=10)
-    intensity, sigma = inv.normalize(np.array([4.0]), np.array([0.4]), result)
-    assert intensity[0] == pytest.approx(2.0)
-    assert sigma[0] == pytest.approx(np.sqrt(0.4**2 + (4.0 * 0.1) ** 2) / 2.0)
+def _inv(value: float, sigma: float) -> "inv.Invariant":
+    return inv.Invariant(value=value, sigma=sigma, q_min=0.0, q_max=1.0, points=10)
+
+
+def test_reference_factors_scale_every_curve_to_the_first_absolute_invariant() -> None:
+    invariants = [_inv(4.0, 0.4), _inv(2.0, 0.2), _inv(8.0, 0.0)]
+    factors = inv.reference_factors(invariants, [1.0, 1.0, 1.0])
+    assert [f for f, _ in factors] == pytest.approx([1.0, 2.0, 0.5])
+    assert factors[0][1] == 0.0  # the first curve is the reference: unchanged, no added error
+    assert factors[1][1] == pytest.approx(np.sqrt(0.1**2 + 0.1**2))
+    # CF / thickness per energy: the absolute invariants are matched, CF_1 Q*_1 / (CF_E Q*_E)
+    with_cf = inv.reference_factors(invariants, [20.0, 10.0, 20.0])
+    assert [f for f, _ in with_cf] == pytest.approx([1.0, 4.0, 0.5])
+    # a CF missing anywhere: unscaled curves are matched instead
+    assert [f for f, _ in inv.reference_factors(invariants, [20.0, None, 20.0])] == pytest.approx([1.0, 2.0, 0.5])
+
+
+def test_rescale_multiplies_and_adds_the_factor_uncertainty() -> None:
+    intensity, sigma = inv.rescale(np.array([4.0]), np.array([0.4]), 2.0, 0.05)
+    assert intensity[0] == pytest.approx(8.0)
+    assert sigma[0] == pytest.approx(2.0 * np.sqrt(0.4**2 + (4.0 * 0.05) ** 2))
 
 
 # ---- in the reduction ----------------------------------------------------------------
@@ -119,19 +136,26 @@ def test_off_by_default_leaves_the_outputs_as_before() -> None:
         assert not any(key.startswith("invariant_") for key in output.metadata)
 
 
-def test_every_energy_is_divided_by_its_own_invariant() -> None:
-    outputs = _outputs(_args(invariant_normalization=True))
+def test_every_energy_is_scaled_to_the_first_energy_invariant() -> None:
+    outputs = sorted(_outputs(_args(invariant_normalization=True)), key=lambda o: o.energy_index)
     assert len(outputs) == 3
+    first_before = _component(outputs[0], "I_before_invariant")
+    first = inv.compute_invariant(Q, first_before)
+    assert np.allclose(outputs[0].I, first_before)  # the first energy keeps its curve and scale
+    assert np.allclose(outputs[0].sigma_I, _component(outputs[0], "I_before_invariant_err"))
     for output in outputs:
         before = _component(output, "I_before_invariant")
         own = inv.compute_invariant(Q, before, _component(output, "I_before_invariant_err"))
-        assert np.allclose(output.I, before / own.value)
+        factor = first.value / own.value
+        assert np.allclose(output.I, before * factor)
         assert output.metadata["invariant_Q"] == pytest.approx(own.value)
+        assert output.metadata["invariant_scale"] == pytest.approx(factor)
+        assert output.metadata["invariant_reference_energy_index"] == 1  # first measured, not the lowest energy
+        assert output.metadata["invariant_reference_energy_kev"] == pytest.approx(11.90)
         assert output.metadata["invariant_status"] == "ok"
         assert output.metadata["invariant_points_skipped"] == own.skipped
-        assert "invariant_reference" not in output.metadata
         assert (output.metadata["invariant_q_min_used"], output.metadata["invariant_q_max_used"]) == pytest.approx((Q[0], Q[-1]))
-        assert inv.compute_invariant(Q, output.I).value == pytest.approx(1.0, rel=1e-9)
+        assert inv.compute_invariant(Q, output.I).value == pytest.approx(first.value, rel=1e-9)
 
 
 def test_invariant_is_taken_after_the_solvent_and_fluorescence_subtraction() -> None:
@@ -141,10 +165,11 @@ def test_invariant_is_taken_after_the_solvent_and_fluorescence_subtraction() -> 
         assert output.metadata["invariant_Q"] == pytest.approx(inv.compute_invariant(Q, particles).value, rel=1e-9)
 
 
-def test_custom_q_window_gives_every_curve_an_invariant_of_one_there() -> None:
-    outputs = _outputs(_args(invariant_normalization=True, invariant_q_range=[0.01, 0.5]))
+def test_custom_q_window_gives_every_curve_the_first_energy_invariant_there() -> None:
+    outputs = sorted(_outputs(_args(invariant_normalization=True, invariant_q_range=[0.01, 0.5])), key=lambda o: o.energy_index)
+    first = inv.compute_invariant(Q, outputs[0].I, q_range=(0.01, 0.5)).value
     for output in outputs:
-        assert inv.compute_invariant(Q, output.I, q_range=(0.01, 0.5)).value == pytest.approx(1.0, rel=1e-9)
+        assert inv.compute_invariant(Q, output.I, q_range=(0.01, 0.5)).value == pytest.approx(first, rel=1e-9)
         assert output.metadata["invariant_q_range_requested"] == [0.01, 0.5]
 
 
@@ -154,13 +179,13 @@ def test_failed_invariant_leaves_the_sample_unnormalized_and_says_why(capsys) ->
         assert np.allclose(output.I, _component(output, "I_final"))
         assert "I_before_invariant" not in output.component_names
         assert output.metadata["invariant_status"].startswith("failed")
-        assert "invariant_Q" not in output.metadata
+        assert "invariant_Q" not in output.metadata and "invariant_scale" not in output.metadata
     assert "WARNING: invariant normalization" in capsys.readouterr().out
 
 
 # ---- in the HDF5, the XAnoS export and the viewer ---------------------------------------
 
-def test_xanos_headers_drop_cf_only_for_the_normalized_sample(tmp_path) -> None:
+def test_xanos_headers_and_viewer_keep_the_cf_of_the_normalized_sample(tmp_path) -> None:
     from aswaxs_live.reduction.xanos_export import _xanos_header_rows
     from aswaxs_live.tools.iq_viewer.viewer import group_row_cf_thickness
 
@@ -171,9 +196,11 @@ def test_xanos_headers_drop_cf_only_for_the_normalized_sample(tmp_path) -> None:
     core._write_named_asaxs_outputs(path, outputs)
     with h5py.File(path, "r") as handle:
         sample = handle["/entry/asaxs_outputs/Au/corrected_I_q_E"]
-        assert np.allclose(sample["invariant_Q"][()], [o.metadata["invariant_Q"] for o in sorted(outputs, key=lambda o: o.energy_index)])
-        assert all(row["CF"] == 1.0 and row["Thickness"] == 1.0 for row in _xanos_header_rows(handle, sample, 3))
-        assert group_row_cf_thickness(sample, 0) is None
+        ordered = sorted(outputs, key=lambda o: o.energy_index)
+        assert np.allclose(sample["invariant_Q"][()], [o.metadata["invariant_Q"] for o in ordered])
+        assert np.allclose(sample["invariant_scale"][()], [o.metadata["invariant_scale"] for o in ordered])
+        assert all(row["CF"] == 50.0 and row["Thickness"] == 0.15 for row in _xanos_header_rows(handle, sample, 3))
+        assert group_row_cf_thickness(sample, 0) == (50.0, 0.15)
         solvent = handle["/entry/asaxs_outputs/Au/references/solvent"]
         assert _xanos_header_rows(handle, solvent, 3)[0]["CF"] == 50.0
         assert group_row_cf_thickness(solvent, 0) == (50.0, 0.15)
@@ -250,7 +277,8 @@ def test_builder_panel_round_trip_and_explanations(tmp_path, monkeypatch) -> Non
     assert "after" in panel.enable_check.toolTip() and "Q*" in panel.enable_check.toolTip()
     assert "q²" in panel.whole_q_check.toolTip()
     assert "negative" in panel.enable_check.toolTip() and "0.003" in panel.q_min_spin.toolTip()
-    assert "own Q*" in panel.enable_check.toolTip() and "f′" in panel.enable_check.toolTip()
+    tip = panel.enable_check.toolTip()
+    assert "first energy" in tip and "f′" in tip and "absolute" in tip and "CF = 1" not in tip
     assert panel.q_min_spin.toolTip() and panel.q_max_spin.toolTip()
     window.reduction_mode_combo.setCurrentIndex(window.reduction_mode_combo.findData("saxs"))
     assert panel.isHidden()
@@ -276,15 +304,20 @@ def test_stitched_task_exports_the_normalized_sample_and_keeps_the_stage_curves(
     with h5py.File(path, "r") as handle:
         sample = handle["/entry/asaxs_outputs/Au/corrected_I_q_E"]
         q, normalized = sample["q"][()], sample["I"][()]
+        absolute = sample["absolute_scale_factor"][()]  # CF / thickness of each energy
         stage = handle["/entry/process_02_background_subtraction/data/I_sample_corrected"][()]
         gc_stage = handle["/entry/process_03_glassy_carbon_normalization/data/I_sample_normalized"][()]
     assert np.allclose(stage, plain)  # stage records keep the curve before Q*
     assert np.allclose(gc_stage, stage)
+    assert np.all(np.isfinite(absolute)) and np.ptp(absolute) > 0  # a GC CF per energy
+    first = absolute[0] * inv.compute_invariant(q[0], plain[0]).value
     for row in range(len(plain)):
-        assert np.allclose(normalized[row], plain[row] / inv.compute_invariant(q[row], plain[row]).value)
+        own = absolute[row] * inv.compute_invariant(q[row], plain[row]).value
+        assert np.allclose(normalized[row], plain[row] * first / own)
+        assert absolute[row] * inv.compute_invariant(q[row], normalized[row]).value == pytest.approx(first, rel=1e-9)
     folder = tmp_path / "XAnos format" / "Au"
     sample_header = _header(folder / "energy_001_Au_final.dat")
-    assert (sample_header["CF"], sample_header["Thickness"]) == ("1", "1")
+    assert float(sample_header["CF"]) == pytest.approx(absolute[0] * 0.15) and float(sample_header["Thickness"]) == pytest.approx(0.15)
     solvent_header = _header(folder / "solvent" / "energy_001_Au_solvent.dat")
     assert float(solvent_header["CF"]) != 1.0 and float(solvent_header["Thickness"]) == pytest.approx(0.15)
 
@@ -300,7 +333,9 @@ def test_opening_a_task_in_the_builder_restores_its_invariant_options(tmp_path, 
     task = _task(invariant_normalization=True, invariant_whole_q=False, invariant_q_min=0.03, invariant_q_max=0.3)
     window.populate_builder_from_task(task)
     assert window.builder_task().invariant_settings() == task.invariant_settings()
-    assert dashboard._invariant_summary(task) == "Invariant normalization: I / Q* of each energy, q 0.03-0.3 \u00c5\u207b\u00b9"
+    assert dashboard._invariant_summary(task) == (
+        "Invariant normalization: each energy scaled to the first energy's Q*, q 0.03-0.3 \u00c5\u207b\u00b9"
+    )
     assert dashboard._invariant_summary(_task()) == "Invariant normalization: off"
     window.close()
 

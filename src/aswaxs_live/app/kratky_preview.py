@@ -45,7 +45,7 @@ class KratkyCurves:
 
 
 def read_kratky_curves(analysis_h5: Path) -> dict[str, KratkyCurves]:
-    """Per ASAXS output, the final curves before the invariant normalization (I/Q* multiplied back)."""
+    """Per ASAXS output, the final curves before the invariant normalization (its factor divided out)."""
     curves: dict[str, KratkyCurves] = {}
     with h5py.File(analysis_h5, "r") as handle:
         outputs = handle.get("entry/asaxs_outputs")
@@ -57,9 +57,9 @@ def read_kratky_curves(analysis_h5: Path) -> dict[str, KratkyCurves]:
                 continue
             q = np.atleast_2d(np.asarray(data["q"][()], dtype=float))
             intensity = np.atleast_2d(np.asarray(data["I"][()], dtype=float))
-            if "invariant_Q" in data:
-                scale = np.asarray(data["invariant_Q"][()], dtype=float).reshape(-1)
-                intensity = intensity * np.where(np.isfinite(scale), scale, 1.0)[:, None]
+            if "invariant_scale" in data:
+                scale = np.asarray(data["invariant_scale"][()], dtype=float).reshape(-1)
+                intensity = intensity / np.where(np.isfinite(scale) & (scale > 0), scale, 1.0)[:, None]
             energy = np.asarray(data["energy"][()], dtype=float).reshape(-1) if "energy" in data else np.arange(len(q), dtype=float)
             curves[str(name)] = KratkyCurves(q=q, intensity=intensity, energy=energy)
     return curves

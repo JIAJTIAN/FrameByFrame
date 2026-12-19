@@ -264,7 +264,7 @@ def _invariant_summary(task: TaskSpec) -> str:
     settings = task.invariant_settings()
     q_range = settings["invariant_q_range"]
     window = "whole q range" if q_range is None else f"q {q_range[0]:g}-{q_range[1]:g} \u00c5\u207b\u00b9"
-    return f"Invariant normalization: I / Q* of each energy, {window}"
+    return f"Invariant normalization: each energy scaled to the first energy's Q*, {window}"
 
 
 def _monitor_summary(task: TaskSpec) -> str:

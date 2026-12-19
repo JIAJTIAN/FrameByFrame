@@ -1946,6 +1946,18 @@ def final_outputs_for_recipe(
 
     # Invariant normalization is the last step: Q* of the curve after every subtraction.
     invariant_metadata, invariant_choice = _invariant_choice(recipe_args, recipe.output_name, finals)
+    invariant_factors: list[tuple[float, float]] = []
+    if invariant_choice is not None and invariant_choice.invariants is not None:
+        # Reference = the first energy (lowest energy index, the first measured); its absolute Q* is kept.
+        order = sorted(range(len(finals)), key=lambda index: finals[index][0].energy_index)
+        ranked = invariant_mod.reference_factors(
+            [invariant_choice.invariants[index] for index in order],
+            [finals[index][0].metadata.get("absolute_scale_factor") for index in order],
+        )
+        invariant_factors = [ranked[order.index(position)] for position in range(len(finals))]
+        reference = finals[order[0]][0]
+        invariant_metadata["invariant_reference_energy_index"] = reference.energy_index
+        invariant_metadata["invariant_reference_energy_kev"] = reference.energy_kev
     for position, (record, final_curve, fluorescence_level_one, fluorescence_reference_energy_index_one, fluorescence_reference_energy_kev_one) in enumerate(finals):
         final_error = record.final_error
         component_columns = list(record.component_columns)
@@ -1956,11 +1968,14 @@ def final_outputs_for_recipe(
         record_invariant_metadata = dict(invariant_metadata)
         if invariant_choice is not None and invariant_choice.invariants is not None:
             one = invariant_choice.invariants[position]
+            factor, factor_relative_error = invariant_factors[position]
             component_columns.extend([final_curve, final_error])
             component_names.extend(["I_before_invariant", "I_before_invariant_err"])
-            final_curve, final_error = invariant_mod.normalize(final_curve, final_error, one)
+            final_curve, final_error = invariant_mod.rescale(final_curve, final_error, factor, factor_relative_error)
             record_invariant_metadata.update(
                 {
+                    "invariant_scale": factor,
+                    "invariant_scale_relative_error": factor_relative_error,
                     "invariant_Q": one.value,
                     "invariant_Q_sigma": one.sigma,
                     "invariant_q_min_used": one.q_min,
@@ -2044,14 +2059,15 @@ def _invariant_choice(
         print(f"WARNING: invariant normalization: {output_name} not normalized ({choice.status[len('failed: '):]})")
     else:
         metadata["invariant_formula"] = (
-            "I_final = I / Q* of each energy, Q* = trapezoid integral of q^2 I dq over the points with I > 0, after the "
-            "background and fluorescence subtraction; scale-free, so XAnoS CF = 1 and Thickness = 1 (the GC CF stays in gc_calibration_factor)"
+            "I_final = I * invariant_scale, invariant_scale = (s_1 Q*_1) / (s_E Q*_E): every energy scaled to the absolute "
+            "invariant of the first energy (s = CF / thickness; s = 1 for all when a CF is missing); Q* = trapezoid integral of "
+            "q^2 I dq over the points with I > 0, after the background and fluorescence subtraction. CF and thickness still apply."
         )
     return metadata, choice
 
 
 _INVARIANT_ROW_KEYS = (
-    "invariant_Q", "invariant_Q_sigma", "invariant_q_min_used", "invariant_q_max_used", "invariant_points", "invariant_points_skipped",
+    "invariant_scale", "invariant_scale_relative_error", "invariant_Q", "invariant_Q_sigma", "invariant_q_min_used", "invariant_q_max_used", "invariant_points", "invariant_points_skipped",
 )
 
 
@@ -2685,9 +2701,13 @@ def _write_named_asaxs_outputs(analysis_path: Path, final_outputs: list[FinalOut
             data.create_dataset("sample_thickness", data=np.asarray([item.metadata.get("sample_thickness", np.nan) for item in outputs], dtype=float))
             data.create_dataset("fluorescence_background", data=np.asarray([item.metadata.get("fluorescence_background", 0.0) or 0.0 for item in outputs], dtype=float))
             if any("invariant_status" in item.metadata for item in outputs):
-                # Per row: the Q* the curve was divided by (NaN = not normalized); I / Q* is scale-free.
+                # Per row: the factor the curve was multiplied by and its own Q* (NaN = not normalized).
+                data.create_dataset("invariant_scale", data=_float_or_nan_array([item.metadata.get("invariant_scale") for item in outputs]))
+                data["invariant_scale"].attrs["description"] = (
+                    "I = I_corrected * invariant_scale: scaled to the absolute Q* of the first energy; CF and thickness still apply"
+                )
                 data.create_dataset("invariant_Q", data=_float_or_nan_array([item.metadata.get("invariant_Q") for item in outputs]))
-                data["invariant_Q"].attrs["description"] = "I = I_corrected / invariant_Q; XAnoS CF and thickness do not apply"
+                data["invariant_Q"].attrs["description"] = "Q* of the curve before the scaling (unscaled intensity units)"
             # Per-energy factors are arrays in corrected_I_q_E (one per row) and, so the CF is
             # found where people look for it, also in metadata next to the per-sample scalars.
             first = outputs[0].metadata

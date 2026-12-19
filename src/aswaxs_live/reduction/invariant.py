@@ -1,6 +1,11 @@
-"""Invariant normalization of a sample's final curve: I_norm(q) = I(q) / Q*.
+"""Invariant normalization of a sample's final curves: every energy scaled to the first energy's invariant.
 
     Q* = integral over [q_min, q_max] of q^2 I(q) dq   (trapezoid rule on the measured points)
+    I_norm(q, E) = I(q, E) * k_E,   k_E = (s_1 Q*_1) / (s_E Q*_E),   s = CF / thickness of that energy
+
+The first energy (first measured, lowest energy index) keeps its curve; every other energy gets the same
+absolute invariant s Q* as the first. The absolute scale is kept: CF and thickness still apply downstream.
+When a CF is missing for any energy, s = 1 for all (the unscaled curves are matched).
 
 Points with I <= 0 are skipped: after the subtractions they are noise or leftovers (mostly at high q),
 and with the q^2 weight they can make Q* negative. The default window is q 0.003-0.15 A^-1: below
@@ -11,11 +16,8 @@ times its contrast squared. It is therefore taken from the final curve, after th
 and fluorescence subtractions. Normalizing before subtracting would scale sample and solvent by
 different factors, and the solvent would no longer cancel.
 
-Every energy is divided by its own Q*. In ASAXS delta_rho^2 changes with f' near the edge, so this
-also removes most of the anomalous intensity change; the normalized curves compare shapes.
-
-I / Q* does not depend on the absolute scale (a CF multiplies I and Q* alike), so the XAnoS export
-writes CF = 1 and Thickness = 1 for a normalized sample; its GC CF stays in the metadata.
+Every energy gets its own factor. In ASAXS delta_rho^2 changes with f' near the edge, so this also
+removes most of the anomalous intensity change; the normalized curves compare shapes.
 """
 
 from __future__ import annotations
@@ -80,12 +82,30 @@ def compute_invariant(
     return Invariant(value=value, sigma=error, q_min=float(q[0]), q_max=float(q[-1]), points=int(q.size), skipped=skipped)
 
 
-def normalize(intensity: np.ndarray, sigma: np.ndarray, invariant: Invariant) -> tuple[np.ndarray, np.ndarray]:
-    """I / Q* and its error, the Q* uncertainty added in quadrature."""
+def reference_factors(
+    invariants: Sequence[Invariant], absolute_scales: Sequence[float | None]
+) -> list[tuple[float, float]]:
+    """(k, relative error of k) per curve: k = s_0 Q*_0 / (s_i Q*_i), curve 0 being the reference (first energy).
+
+    ``absolute_scales`` are CF / thickness per curve; if any is missing or not positive, all are taken as 1.
+    """
+    scales = np.asarray([np.nan if value is None else float(value) for value in absolute_scales], dtype=float)
+    if scales.size != len(invariants) or not np.all(np.isfinite(scales) & (scales > 0)):
+        scales = np.ones(len(invariants))
+    reference = invariants[0]
+    reference_relative = reference.sigma / reference.value
+    factors = [(1.0, 0.0)]
+    for invariant, scale in zip(invariants[1:], scales[1:]):
+        factor = scales[0] * reference.value / (scale * invariant.value)
+        factors.append((float(factor), float(np.hypot(reference_relative, invariant.sigma / invariant.value))))
+    return factors
+
+
+def rescale(intensity: np.ndarray, sigma: np.ndarray, factor: float, relative_error: float) -> tuple[np.ndarray, np.ndarray]:
+    """k I and its error, the uncertainty of k added in quadrature."""
     intensity = np.asarray(intensity, dtype=float)
     sigma = np.asarray(sigma, dtype=float)
-    relative = invariant.sigma / invariant.value
-    return intensity / invariant.value, np.sqrt(sigma**2 + (intensity * relative) ** 2) / invariant.value
+    return factor * intensity, factor * np.sqrt(sigma**2 + (intensity * relative_error) ** 2)
 
 
 @dataclass(frozen=True)
@@ -128,14 +148,3 @@ def read_invariant_warnings(analysis_h5: Path) -> list[str]:
     except OSError:
         return []
     return lines
-
-
-def normalized_rows(group: h5py.Group, rows: int) -> np.ndarray:
-    """Per row: True when that curve of the group was divided by its invariant."""
-    if not isinstance(group, h5py.Group) or "invariant_Q" not in group:
-        return np.zeros(rows, dtype=bool)
-    values = np.asarray(group["invariant_Q"][()], dtype=float).reshape(-1)
-    flags = np.isfinite(values) & (values > 0)
-    if flags.size == rows:
-        return flags
-    return np.full(rows, bool(flags[0])) if flags.size == 1 else np.resize(flags, rows)

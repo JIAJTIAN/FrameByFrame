@@ -10,7 +10,6 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from aswaxs_live.reduction.invariant import normalized_rows
 
 
 XANOS_FOLDER_NAME = "XAnos format"
@@ -536,10 +535,6 @@ def _xanos_header_rows(handle: h5py.File, group: h5py.Group, rows: int) -> list[
         thickness = np.full(rows, _metadata_scalar_float(group.parent.get("metadata"), "sample_thickness", 1.0), dtype=float)
     cf = np.where(np.isfinite(cf), cf, 1.0)
     thickness = np.where(np.isfinite(thickness), thickness, 1.0)
-    # I / Q* is scale-free: a CF would multiply I and Q* alike, so XAnoS must not apply one.
-    invariant = normalized_rows(group, rows)
-    cf = np.where(invariant, 1.0, cf)
-    thickness = np.where(invariant, 1.0, thickness)
     xrf_bkg = np.where(np.isfinite(xrf_bkg), xrf_bkg, 0.0)
     return [{"CF": float(cf[row]), "Thickness": float(thickness[row]), "xrf_bkg": float(xrf_bkg[row])} for row in range(rows)]
 

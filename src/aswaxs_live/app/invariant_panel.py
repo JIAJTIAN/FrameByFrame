@@ -8,20 +8,21 @@ from typing import Callable, Mapping
 from aswaxs_live.app.qt import QtWidgets, Signal
 
 _ENABLE_TIP = (
-    "Divide each sample's final curve by its scattering invariant\n"
-    "    Q* = ∫ q² I(q) dq   (trapezoid rule over the measured points).\n"
+    "Scale each energy of the sample's final curve to the scattering invariant of the first energy:\n"
+    "    Q* = ∫ q² I(q) dq   (trapezoid rule over the measured points),\n"
+    "    I_norm(E) = I(E) · Q*(first energy) / Q*(E)   on the absolute scale (CF / thickness of each energy).\n"
+    "The first energy keeps its curve; the absolute scale is kept, the CF and thickness still apply.\n"
     "For the particle signal Q* = 2π² φ(1−φ) Δρ²: amount of material × contrast².\n"
     "Use it to compare curve shapes of samples with different concentrations.\n"
     "Points with I \u2264 0 (negative after the subtraction) are skipped in the integral.\n\n"
-    "Every energy is divided by its own Q*. Q* \u221d contrast\u00b2, which changes with f\u2032 near the\n"
+    "Every energy gets its own factor. Q* \u221d contrast\u00b2, which changes with f\u2032 near the\n"
     "edge, so the anomalous intensity change between energies is removed as well: the normalized\n"
-    "curves all have Q* = 1 and show how the shape changes with energy.\n\n"
+    "curves all have the first energy's Q* and show how the shape changes with energy.\n\n"
     "It is the last step, after the solvent/Empty and fluorescence subtraction:\n"
     "• before subtracting, Q* would mostly measure the solvent and the cell, not the particles;\n"
-    "• sample and solvent would be divided by different Q*, so the solvent would no longer cancel;\n"
+    "• sample and solvent would be scaled by different factors, so the solvent would no longer cancel;\n"
     "• a constant fluorescence level c adds c(q_max³ − q_min³)/3 to Q*.\n\n"
-    "The exported I is I/Q*. It does not depend on the absolute scale (a CF multiplies I and Q*\n"
-    "alike), so its XAnoS files get CF = 1 and Thickness = 1; the GC CF stays in the metadata.\n"
+    "The factor of each energy is stored as invariant_scale; its XAnoS files keep the GC CF and thickness.\n"
     "The solvent, Empty and Air reference curves are not normalized.\n"
     "Changing it on a finished task needs Redo Analysis."
 )
@@ -55,7 +56,7 @@ class InvariantPanel(QtWidgets.QGroupBox):
         super().__init__("Invariant Normalization", parent)
         self.setToolTip(_ENABLE_TIP)
         form = QtWidgets.QFormLayout(self)
-        self.enable_check = QtWidgets.QCheckBox("Normalize sample by invariant Q*")
+        self.enable_check = QtWidgets.QCheckBox("Scale energies to the first energy's Q*")
         self.enable_check.setToolTip(_ENABLE_TIP)
         form.addRow(self.enable_check)
         self.whole_q_check = QtWidgets.QCheckBox("Whole q range")
