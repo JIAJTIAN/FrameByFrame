@@ -40,6 +40,7 @@ from aswaxs_live.reduction.stage_markers import (
 )
 from aswaxs_live.reduction.geometry_checks import calibration_position_problem, stitch_ratio_problems
 from aswaxs_live.reduction.sequence import collect_files
+from aswaxs_live.reduction.invariant import read_invariant_warnings
 from aswaxs_live.reduction.stitching import (
     DEFAULT_OVERLAP_Q_MAX,
     StitchedAsaxsSettings,
@@ -144,6 +145,10 @@ def task_from_json(payload: dict[str, object]) -> TaskSpec:
     clean.setdefault("solvent_scale_mode", "fixed")
     clean.setdefault("solvent_scale", 1.0)
     clean.setdefault("solvent_thickness", float(clean.get("capillary_thickness", 0.15) or 0.15))
+    # Tasks saved before 6.21.0 had the fixed GC range 0.03-0.20; they keep it (the default is now 0.04-0.07).
+    clean.setdefault("gc_q_min", 0.03)
+    clean.setdefault("gc_q_max", 0.20)
+    clean.pop("invariant_reference", None)  # option of the first, uncommitted 6.24.0 build; removed
     clean["saxs_group_names"] = [str(name) for name in clean.get("saxs_group_names") or []]
     choices = clean.get("population_choices") or {}
     clean["population_choices"] = (
@@ -600,6 +605,7 @@ def task_corrections_record(task: TaskSpec, upstream_stage: str, upstream_record
         asaxs_pairs=[pair.cli_value() for pair in task.asaxs_pairs],
         subtract_fluorescence=False,
         solvent_scale=_solvent_scale_record(task),
+        invariant=task.invariant_settings() if task.invariant_normalization else None,
     )
 
 
@@ -884,6 +890,7 @@ def _ensure_corrections(task: TaskSpec, warnings: _TaskWarnings, log: Callable[[
         log(f"{task.task_name}: corrections kept ({combined.name})")
         warnings.note_kept(combined, "combined")
         warnings.extend(stitch_warnings(task))
+        warnings.extend(read_invariant_warnings(combined))
         if stage_state(combined, ASAXS_OUTPUTS_GROUP) is StageState.DONE:
             stored = read_input_record(combined, ASAXS_OUTPUTS_GROUP)
             if stored is None:
@@ -902,6 +909,7 @@ def _ensure_corrections(task: TaskSpec, warnings: _TaskWarnings, log: Callable[[
         if not write_stitched_asaxs_outputs(combined, _stitched_asaxs_settings(task)):
             raise RuntimeError("Stitched ASAXS output was not written.")
         warnings.extend(stitch_warnings(task))
+    warnings.extend(read_invariant_warnings(combined))
     for group in groups:  # one history line for the stage, written with its last marker
         mark_stage_done(combined, group, "corrections", current, history=group == groups[-1])
     return True
@@ -931,6 +939,8 @@ def _stitched_asaxs_settings(task: TaskSpec) -> StitchedAsaxsSettings:
         solvent_scale_exponent=float(task.solvent_scale_exponent),
         solvent_thickness=float(task.solvent_thickness),
         solvent_scale_sets_thickness=bool(task.solvent_scale_sets_thickness and task.solvent_scale_mode == "fit"),
+        invariant_normalization=bool(task.invariant_normalization),
+        invariant_q_range=task.invariant_settings()["invariant_q_range"],
     )
 
 
@@ -1010,6 +1020,7 @@ def _task_summary(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> d
             "gc_q_range": list(task.gc_q_range),
         },
         "solvent_scale": task.solvent_scale_settings(),
+        "invariant_normalization": task.invariant_settings(),
         "energy": {
             "source": "Mono_Energy metadata of each raw frame",
             "energy_offset_ev": float(task.energy_offset_ev or 0.0),
@@ -1160,6 +1171,7 @@ def _write_single_detector_asaxs_outputs(task: TaskSpec, detector: str) -> None:
         asaxs_pair=[pair.cli_value() for pair in task.asaxs_pairs],
         energy_offset_ev=float(task.energy_offset_ev or 0.0),
         **task.solvent_scale_settings(),
+        **task.invariant_settings(),
         asaxs_extraction_plan=None,
         asaxs_output_name=None,
         write_text_output=False,

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path, PureWindowsPath
+from typing import Callable
 
 import numpy as np
 from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets, Signal, Slot
@@ -311,6 +312,10 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         files_section, files_layout = _section("Files")
         self.files_panel = FilesPanel()
         self.files_panel.raw_detector = self._raw_detector
+        # Where the raw-frame PONI question opens, and who hears about the folder picked
+        # (the online window sets both to its Setup's PONI / mask folder rules).
+        self.calibration_start: Callable[[], str] = lambda: ""
+        self.calibration_picked: Callable[[str], None] = lambda _folder: None
         files_layout.addWidget(self.files_panel, 1)
         self.list_splitter.addWidget(files_section)
 
@@ -1310,10 +1315,11 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
 
     def _ask_calibration(self, detector: str, problem: str) -> bool:
         poni, _ = QtWidgets.QFileDialog.getOpenFileName(
-            self, f"PONI for {detector} raw frames ({problem})", "", "PONI files (*.poni);;All files (*)"
+            self, f"PONI for {detector} raw frames ({problem})", self.calibration_start(), "PONI files (*.poni);;All files (*)"
         )
         if not poni:
             return False
+        self.calibration_picked(str(Path(poni).parent))
         mask, _ = QtWidgets.QFileDialog.getOpenFileName(
             self, f"Mask for {detector} raw frames", str(Path(poni).parent),
             "Mask files (*.npy *.edf *.tif *.tiff *.h5 *.hdf5);;All files (*)",

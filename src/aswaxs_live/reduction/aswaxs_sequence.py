@@ -60,6 +60,7 @@ from aswaxs_live.reduction.frame_curves import FrameCurveLookup, energies_match,
 from aswaxs_live.reduction.solvent_scale import DEFAULT_Q_RANGE as DEFAULT_SOLVENT_SCALE_Q_RANGE
 from aswaxs_live.reduction.solvent_scale import ScaleCurve, fit_solvent_scale
 from aswaxs_live.reduction import monitor_health as monitor_health_mod
+from aswaxs_live.reduction import invariant as invariant_mod
 from aswaxs_live.reduction import monitor_offset as monitor_offset_mod
 from aswaxs_live.reduction.stage_markers import (
     REDUCTION_GROUP,
@@ -380,7 +381,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_GC_Q_RANGE,
         metavar=("QMIN", "QMAX"),
-        help="q range used to match glassy carbon to reference. Default: 0.03 0.20",
+        help="q range used to match glassy carbon to reference. Default: 0.04 0.07",
     )
     parser.add_argument(
         "--capillary-thickness",
@@ -1920,6 +1921,7 @@ def final_outputs_for_recipe(
             f"level={fluorescence_level}"
         )
 
+    finals = []
     for record in records:
         if recipe_args.subtract_fluorescence:
             if recipe_args.fluorescence_reference == "each" and recipe_args.fluorescence_level is None:
@@ -1940,13 +1942,34 @@ def final_outputs_for_recipe(
             fluorescence_reference_energy_index_one = None
             fluorescence_reference_energy_kev_one = None
             final_curve = record.final_before_fluorescence
+        finals.append((record, final_curve, fluorescence_level_one, fluorescence_reference_energy_index_one, fluorescence_reference_energy_kev_one))
 
+    # Invariant normalization is the last step: Q* of the curve after every subtraction.
+    invariant_metadata, invariant_choice = _invariant_choice(recipe_args, recipe.output_name, finals)
+    for position, (record, final_curve, fluorescence_level_one, fluorescence_reference_energy_index_one, fluorescence_reference_energy_kev_one) in enumerate(finals):
+        final_error = record.final_error
         component_columns = list(record.component_columns)
         component_names = list(record.component_names)
         if recipe_args.subtract_fluorescence:
             component_columns.append(np.full_like(record.q, fluorescence_level_one, dtype=float))
             component_names.append("I_fluorescence_background")
-        component_columns.extend([final_curve, record.final_error])
+        record_invariant_metadata = dict(invariant_metadata)
+        if invariant_choice is not None and invariant_choice.invariants is not None:
+            one = invariant_choice.invariants[position]
+            component_columns.extend([final_curve, final_error])
+            component_names.extend(["I_before_invariant", "I_before_invariant_err"])
+            final_curve, final_error = invariant_mod.normalize(final_curve, final_error, one)
+            record_invariant_metadata.update(
+                {
+                    "invariant_Q": one.value,
+                    "invariant_Q_sigma": one.sigma,
+                    "invariant_q_min_used": one.q_min,
+                    "invariant_q_max_used": one.q_max,
+                    "invariant_points": one.points,
+                    "invariant_points_skipped": one.skipped,
+                }
+            )
+        component_columns.extend([final_curve, final_error])
         component_names.extend(["I_final", "I_final_err"])
 
         metadata = dict(record.metadata)
@@ -1958,6 +1981,7 @@ def final_outputs_for_recipe(
                 "fluorescence_reference": recipe_args.fluorescence_reference if recipe_args.subtract_fluorescence else None,
                 "fluorescence_reference_energy_index": fluorescence_reference_energy_index_one,
                 "fluorescence_reference_energy_kev": fluorescence_reference_energy_kev_one,
+                **record_invariant_metadata,
             }
         )
 
@@ -1973,7 +1997,7 @@ def final_outputs_for_recipe(
                     "columns=q I_final I_final_err",
                 ]
             )
-            np.savetxt(path, np.column_stack([record.q, final_curve, record.final_error]), header=header, comments="#")
+            np.savetxt(path, np.column_stack([record.q, final_curve, final_error]), header=header, comments="#")
             component_path.parent.mkdir(parents=True, exist_ok=True)
             component_header = "\n".join(
                 [
@@ -1993,13 +2017,57 @@ def final_outputs_for_recipe(
                 energy_kev=record.energy_kev,
                 q=record.q,
                 I=final_curve,
-                sigma_I=record.final_error,
+                sigma_I=final_error,
                 component_names=component_names,
                 component_columns=component_columns,
                 metadata=metadata,
             )
         )
     return outputs
+
+
+def _invariant_choice(
+    args: argparse.Namespace, output_name: str, finals: list[tuple]
+) -> tuple[dict[str, object], "invariant_mod.InvariantChoice | None"]:
+    """Metadata and Q* choice of one sample; ({}, None) when invariant normalization is off."""
+    if not bool(getattr(args, "invariant_normalization", False)):
+        return {}, None
+    q_range = getattr(args, "invariant_q_range", None)
+    q_range = None if q_range is None else [float(value) for value in q_range]
+    choice = invariant_mod.choose_invariants([(record.q, curve, record.final_error) for record, curve, *_ in finals], q_range)
+    metadata: dict[str, object] = {
+        "invariant_normalization": choice.invariants is not None,
+        "invariant_status": choice.status,
+        "invariant_q_range_requested": "whole" if q_range is None else q_range,
+    }
+    if choice.invariants is None:
+        print(f"WARNING: invariant normalization: {output_name} not normalized ({choice.status[len('failed: '):]})")
+    else:
+        metadata["invariant_formula"] = (
+            "I_final = I / Q* of each energy, Q* = trapezoid integral of q^2 I dq over the points with I > 0, after the "
+            "background and fluorescence subtraction; scale-free, so XAnoS CF = 1 and Thickness = 1 (the GC CF stays in gc_calibration_factor)"
+        )
+    return metadata, choice
+
+
+_INVARIANT_ROW_KEYS = (
+    "invariant_Q", "invariant_Q_sigma", "invariant_q_min_used", "invariant_q_max_used", "invariant_points", "invariant_points_skipped",
+)
+
+
+def stage_curve_rows(outputs: list[FinalOutput]) -> tuple[np.ndarray, np.ndarray]:
+    """I and sigma rows for the background-subtraction / GC stage records: the curve before the
+    invariant normalization when there was one (that step comes after these stages)."""
+    rows, errors = [], []
+    for item in outputs:
+        names = list(item.component_names)
+        if "I_before_invariant" in names:
+            rows.append(item.component_columns[names.index("I_before_invariant")])
+            errors.append(item.component_columns[names.index("I_before_invariant_err")])
+        else:
+            rows.append(item.I)
+            errors.append(item.sigma_I)
+    return stack_ragged_rows(rows), stack_ragged_rows(errors)
 
 
 def write_final_sample_outputs(
@@ -2320,8 +2388,7 @@ def _write_sequence_analysis_h5(
     primary_outputs = [item for item in final_outputs if item.output_name == primary_name]
     final_q = stack_ragged_rows([item.q for item in primary_outputs])
     energies = np.asarray([np.nan if item.energy_kev is None else item.energy_kev for item in primary_outputs], dtype=float)
-    final_i = stack_ragged_rows([item.I for item in primary_outputs])
-    final_sigma = stack_ragged_rows([item.sigma_I for item in primary_outputs])
+    final_i, final_sigma = stage_curve_rows(primary_outputs)
     component_lookup = [_component_dict(item.component_names, item.component_columns) for item in primary_outputs]
 
     corrected_data = {
@@ -2617,6 +2684,10 @@ def _write_named_asaxs_outputs(analysis_path: Path, final_outputs: list[FinalOut
             data.create_dataset("absolute_scale_factor", data=_float_or_nan_array([item.metadata.get("absolute_scale_factor") for item in outputs]))
             data.create_dataset("sample_thickness", data=np.asarray([item.metadata.get("sample_thickness", np.nan) for item in outputs], dtype=float))
             data.create_dataset("fluorescence_background", data=np.asarray([item.metadata.get("fluorescence_background", 0.0) or 0.0 for item in outputs], dtype=float))
+            if any("invariant_status" in item.metadata for item in outputs):
+                # Per row: the Q* the curve was divided by (NaN = not normalized); I / Q* is scale-free.
+                data.create_dataset("invariant_Q", data=_float_or_nan_array([item.metadata.get("invariant_Q") for item in outputs]))
+                data["invariant_Q"].attrs["description"] = "I = I_corrected / invariant_Q; XAnoS CF and thickness do not apply"
             # Per-energy factors are arrays in corrected_I_q_E (one per row) and, so the CF is
             # found where people look for it, also in metadata next to the per-sample scalars.
             first = outputs[0].metadata
@@ -2633,6 +2704,16 @@ def _write_named_asaxs_outputs(analysis_path: Path, final_outputs: list[FinalOut
                 ("xanos_scale_formula", first.get("xanos_scale_formula")),
             ):
                 _write_metadata_scalar(metadata, key, value)
+            for key, value in sorted(first.items()):  # invariant normalization settings and result
+                if not key.startswith("invariant_") or key in _INVARIANT_ROW_KEYS:
+                    continue
+                if isinstance(value, (list, tuple)):
+                    metadata.create_dataset(key, data=np.asarray(value, dtype=float))
+                else:
+                    _write_metadata_scalar(metadata, key, value)
+            if "invariant_Q" in first:
+                for key in _INVARIANT_ROW_KEYS:
+                    metadata.create_dataset(key, data=_float_or_nan_array([item.metadata.get(key) for item in outputs]))
             # The solvent scale this sample was corrected with (one value for all energies).
             for key, value in sorted(first.items()):
                 if not key.startswith("solvent_scale_") or first.get("water_group") is None:

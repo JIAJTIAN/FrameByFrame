@@ -10,7 +10,7 @@ def _task(**extra) -> TaskSpec:
     return TaskSpec("t", "raw", "out", 3, 5, 10, "a.poni", "a.npy", "b.poni", "b.npy", asaxs_pairs=[AsaxsPair("Au", 5, 4)], **extra)
 
 
-def test_default_is_the_former_fixed_range_and_old_tasks_keep_it() -> None:
+def test_old_tasks_keep_the_former_fixed_range() -> None:
     payload = queue.task_to_json(_task())
     for key in ("gc_q_min", "gc_q_max"):
         del payload[key]
@@ -36,7 +36,7 @@ def test_step_five_shows_and_edits_the_range(tmp_path, monkeypatch) -> None:
     monkeypatch.setattr(dashboard, "DEFAULT_QUEUE_PATH", tmp_path / "queue.json")
     QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
     window = dashboard.DashboardWindow()
-    assert (window.gc_q_min_spin.value(), window.gc_q_max_spin.value()) == (0.03, 0.20)
+    assert (window.gc_q_min_spin.value(), window.gc_q_max_spin.value()) == (0.04, 0.07)  # default since 6.24.0
     assert window.group_roles_box.isAncestorOf(window.gc_q_min_spin)  # in the group-roles box of "Samples & Finish"
     window.gc_q_min_spin.setValue(0.05)
     window.gc_q_max_spin.setValue(0.30)

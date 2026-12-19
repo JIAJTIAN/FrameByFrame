@@ -58,6 +58,8 @@ class OnlineConfig:
     npt: int = 1000
     # Longest wait for a raw file the detector is still writing; finished files are read at once.
     file_ready_timeout_seconds: float = 2.0
+    # Folder of the last PONI / mask picked in a Browse dialog (remembered across sessions).
+    calibration_dir: str = ""
 
     def detectors(self) -> tuple[DetectorSetup, ...]:
         """The detectors this mode reduces, SAXS first."""

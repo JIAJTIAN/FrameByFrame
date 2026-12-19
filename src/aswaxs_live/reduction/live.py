@@ -381,7 +381,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--asaxs-pair", action="append", default=[])
     parser.add_argument("--asaxs-extraction-plan", default=None)
     parser.add_argument("--gc-reference-file", default=None)
-    parser.add_argument("--gc-q-range", nargs=2, type=float, default=[0.03, 0.20])
+    parser.add_argument("--gc-q-range", nargs=2, type=float, default=[0.04, 0.07])
     parser.add_argument("--capillary-thickness", type=float, default=None)
     parser.add_argument("--gc-thickness", type=float, default=None)
     parser.add_argument("--subtract-fluorescence", action="store_true")

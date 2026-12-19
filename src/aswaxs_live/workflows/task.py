@@ -82,9 +82,10 @@ class TaskSpec:
     reduction_mode: str = "asaxs"
     capillary_thickness: float = 0.15
     gc_thickness: float = 0.1055
-    # q window (A^-1) of the glassy-carbon calibration factor fit; the default is the former fixed range.
-    gc_q_min: float = 0.03
-    gc_q_max: float = 0.20
+    # q window (A^-1) of the glassy-carbon calibration factor fit (default 0.04-0.07 since 6.24.0;
+    # tasks saved before 6.21.0 had no range and load with the former fixed 0.03-0.20).
+    gc_q_min: float = 0.04
+    gc_q_max: float = 0.07
     # Added to the Mono_Energy metadata of every frame: E = E_metadata + offset (eV).
     energy_offset_ev: float = 0.0
     # Solvent scale alpha: I_net = I_sample - alpha * I_solvent. "fit" fits one alpha per pair over
@@ -102,6 +103,13 @@ class TaskSpec:
     # uses alpha_fit x solvent_thickness as the sample thickness for XAnoS CF/thickness scaling.
     solvent_thickness: float = 0.15
     solvent_scale_sets_thickness: bool = False
+    # Invariant normalization (6.24.0): the final sample curve divided by Q* = int q^2 I dq, taken
+    # after the background and fluorescence subtraction. invariant_whole_q uses every measured point;
+    # otherwise invariant_q_min..max (A^-1). Every energy is divided by its own Q*.
+    invariant_normalization: bool = False
+    invariant_whole_q: bool = False
+    invariant_q_min: float = 0.003  # beam-stop edge below, subtraction leftovers above (Zn test 12-19)
+    invariant_q_max: float = 0.15
     gc_group: int | None = 1
     air_group: int | None = 2
     empty_group: int | None = 3
@@ -147,6 +155,14 @@ class TaskSpec:
     def gc_q_range(self) -> tuple[float, float]:
         low, high = float(self.gc_q_min), float(self.gc_q_max)
         return (min(low, high), max(low, high))
+
+    def invariant_settings(self) -> dict[str, object]:
+        """The reducer's invariant options: q range None = the whole measured range."""
+        low, high = sorted((float(self.invariant_q_min), float(self.invariant_q_max)))
+        return {
+            "invariant_normalization": bool(self.invariant_normalization),
+            "invariant_q_range": None if self.invariant_whole_q else [low, high],
+        }
 
     def solvent_scale_settings(self) -> dict[str, object]:
         mode = str(self.solvent_scale_mode)

@@ -149,6 +149,7 @@ def corrections_input_record(
     asaxs_pairs: Sequence[str],
     subtract_fluorescence: bool,
     solvent_scale: Mapping | None = None,
+    invariant: Mapping | None = None,
 ) -> dict:
     record = {
         "stage": "corrections",
@@ -167,6 +168,8 @@ def corrections_input_record(
     }
     if solvent_scale is not None:  # absent = the pre-6.13 fixed 1.0, so older records still match
         record["solvent_scale"] = dict(solvent_scale)
+    if invariant is not None:  # absent = off, so records written before 6.24.0 still match
+        record["invariant_normalization"] = dict(invariant)
     return record
 
 

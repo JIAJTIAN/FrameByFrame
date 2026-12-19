@@ -32,7 +32,7 @@ PROJECT_DIR = PACKAGE_DIR / "core"
 
 DEFAULT_DATASET_PATH = "entry/data/data"
 DEFAULT_NPT = 1000
-DEFAULT_GC_Q_RANGE = (0.03, 0.20)
+DEFAULT_GC_Q_RANGE = (0.04, 0.07)  # 6.24.0; before: 0.03-0.20
 DEFAULT_FLUORESCENCE_Q_RANGE = (0.16, 0.20)
 HC_ANGSTROM_KEV = 12.398419843320026
 NDATTR_PREFIX = "entry/instrument/NDAttributes"
@@ -543,7 +543,7 @@ def build_parser() -> argparse.ArgumentParser:
         type=float,
         default=DEFAULT_GC_Q_RANGE,
         metavar=("QMIN", "QMAX"),
-        help="q range used to match glassy carbon to the reference curve. Default: 0.03 0.20",
+        help="q range used to match glassy carbon to the reference curve. Default: 0.04 0.07",
     )
     parser.add_argument(
         "--subtract-fluorescence",

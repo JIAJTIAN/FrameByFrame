@@ -99,6 +99,8 @@ def online_task_summary(
         },
         # No solvent is subtracted online; the offline task fits or sets the scale.
         "solvent_scale": {"solvent_scale_mode": None, "solvent_scale": None, "solvent_scale_q_range": None, "solvent_scale_exponent": None, "solvent_thickness": None, "solvent_scale_sets_thickness": None},
+        # Online curves are never invariant-normalized; that is the offline task's last step.
+        "invariant_normalization": {"invariant_normalization": None, "invariant_q_range": None},
         "energy": {
             # Online curves are integrated at the metadata energy; an offset is applied offline.
             "source": "Mono_Energy metadata of each raw frame",

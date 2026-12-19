@@ -118,6 +118,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._message_counts: dict[str, int] = {}
         # Per-detector: endpoint string (set when receiver starts).
         self._endpoints: dict[str, str] = {}
+        # Folder of the PONI / mask picked in this session: the other calibration dialogs open there.
+        self._session_calibration_dir = ""
+        # Latest raw file received (local path): its sample / experiment folder is the data folder.
+        self._latest_raw_path = ""
         self._build_ui()
         self._build_menus()
         self._load_config_into_ui()
@@ -335,6 +339,8 @@ class MainWindow(QtWidgets.QMainWindow):
 
         # The list of saved plan files is per user, next to the settings file.
         self.analysis_workspace = OnlineAnalysisWorkspace(self, history_path=settings_file(HISTORY_NAME))
+        self.analysis_workspace.calibration_start = self._browse_start
+        self.analysis_workspace.calibration_picked = self._remember_calibration_dir
         self.analysis_workspace.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Expanding)
         right_layout.addWidget(self.analysis_workspace, 1)
 
@@ -438,6 +444,7 @@ class MainWindow(QtWidgets.QMainWindow):
             value, _ = QtWidgets.QFileDialog.getOpenFileName(self, f"Choose {label} file", self._browse_start(edit), file_filter)
             if value:
                 edit.setText(value)
+                self._remember_calibration_dir(str(Path(value).parent))
 
         def check(_text=""):
             text = edit.text()
@@ -451,13 +458,61 @@ class MainWindow(QtWidgets.QMainWindow):
         form.addRow(label, row)
         return edit
 
-    def _browse_start(self, edit: QtWidgets.QLineEdit) -> str:
-        """Start in this field's folder, else in the folder of any other calibration file already chosen."""
-        for candidate in [edit, self.pil_poni, self.eig_poni, self.single_poni, self.pil_mask, self.eig_mask, self.single_mask]:
+    _CALIBRATION_SUFFIXES = {".poni", ".msk", ".edf", ".npy"}
+
+    def _browse_start(self, edit: QtWidgets.QLineEdit | None = None) -> str:
+        """Where a PONI / mask dialog opens, first that exists:
+
+        1. the folder of a PONI or mask picked in this session (the other files are usually next to it);
+        2. the data folder of the latest raw file received: its sample folder, or the folder above
+           when the PONI / mask files sit there (the samples of a beamtime share them);
+        3. the folder picked last time (remembered across sessions);
+        4. the data folder on this PC ("Same folder on this PC");
+        5. the folder of the file in this field, else of any other calibration file entered.
+        """
+        for folder in (self._session_calibration_dir, self._raw_data_folder(), self.config.calibration_dir,
+                       clean_path(self.local_path_prefix.text())):
+            if folder and Path(folder).expanduser().is_dir():
+                return str(Path(folder).expanduser())
+        others = [self.pil_poni, self.eig_poni, self.single_poni, self.pil_mask, self.eig_mask, self.single_mask]
+        for candidate in ([edit] if edit is not None else []) + others:
             text = clean_path(candidate.text())
             if text and Path(text).expanduser().parent.is_dir():
-                return text if candidate is edit else str(Path(text).expanduser().parent)
+                return str(Path(text).expanduser().parent)
         return ""
+
+    def _raw_data_folder(self) -> str:
+        """Sample folder of the latest raw file, or the folder above it when that one holds PONI / mask files."""
+        if not self._latest_raw_path:
+            return ""
+        folder = Path(self._latest_raw_path).parent
+        root = folder.parent if folder.name in DETECTOR_LABELS else folder
+        if not root.is_dir():
+            return ""
+        for candidate in (root, root.parent):
+            try:
+                if any(p.is_file() and p.suffix.lower() in self._CALIBRATION_SUFFIXES for p in candidate.iterdir()):
+                    return str(candidate)
+            except OSError:
+                continue
+        return str(root)
+
+    def _note_raw_file(self, _detector: str, path_str: str, _payload: object) -> None:
+        self._latest_raw_path = str(path_str or "")
+
+    def _remember_calibration_dir(self, folder: str) -> None:
+        """The other calibration dialogs open in *folder*; it is also kept for the next session.
+
+        Only the folder is written to the settings file: the setup itself is saved by Save / Start.
+        """
+        self._session_calibration_dir = folder
+        self.config.calibration_dir = folder
+        try:
+            stored = load_online_settings()
+            stored.calibration_dir = folder
+            stored.save(SETTINGS_PATH)
+        except OSError:
+            pass
 
     def _test_button(self, form: QtWidgets.QFormLayout, setup_provider, monitor: MonitorCombo) -> QtWidgets.QPushButton:
         button = QtWidgets.QPushButton("Test with Raw File...")
@@ -554,6 +609,7 @@ class MainWindow(QtWidgets.QMainWindow):
             eig1m_poni=clean_path(self.eig_poni.text()), eig1m_mask=clean_path(self.eig_mask.text()),
             dataset_path=self.dataset.text().strip(), pair_monitor_key=self.pair_monitor.text().strip(),
             npt=self.npt.value(), file_ready_timeout_seconds=self.ready_timeout.value(),
+            calibration_dir=self.config.calibration_dir,
             detector_mode=str(self.detector_mode.currentData()),
             single_detector=str(self.single_detector.currentData()),
             single_endpoint=self.single_endpoint.text().strip(),
@@ -704,6 +760,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.receiver.plan_stopped.connect(self._forward_plan_stopped)
         self.receiver.image_received.connect(self.enqueue_file)
         self.receiver.image_received.connect(self._log_received_message)
+        self.receiver.image_received.connect(self._note_raw_file)
         self.receiver.message_stats.connect(self._on_message_stats)
         self.receiver.status.connect(self._append_log)
         self.receiver.error.connect(self._on_error)

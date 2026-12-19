@@ -64,6 +64,9 @@ class StitchedAsaxsSettings:
     solvent_scale_exponent: float = 4.0  # n of the particle term P*q^-n; 0 = fitted
     solvent_thickness: float | None = None
     solvent_scale_sets_thickness: bool = False
+    # Invariant normalization of the final sample curves (see invariant.py); q range None = whole curve.
+    invariant_normalization: bool = False
+    invariant_q_range: tuple[float, float] | None = None
 
 
 def find_analysis_h5(output_dir: Path) -> Path | None:
@@ -157,6 +160,8 @@ def write_stitched_asaxs_outputs(combined_h5_path: Path, settings: StitchedAsaxs
         solvent_scale_exponent=float(settings.solvent_scale_exponent),
         solvent_thickness=settings.solvent_thickness,
         solvent_scale_sets_thickness=bool(settings.solvent_scale_sets_thickness),
+        invariant_normalization=bool(settings.invariant_normalization),
+        invariant_q_range=None if settings.invariant_q_range is None else list(settings.invariant_q_range),
         asaxs_extraction_plan=None,
         asaxs_output_name=None,
         write_text_output=False,
@@ -288,6 +293,7 @@ def _write_stitched_process_outputs(combined_h5_path: Path, final_outputs: list[
         _write_legacy_final_group,
         _write_named_asaxs_outputs,
         stack_ragged_rows,
+        stage_curve_rows,
     )
 
     _write_named_asaxs_outputs(combined_h5_path, final_outputs)
@@ -295,8 +301,7 @@ def _write_stitched_process_outputs(combined_h5_path: Path, final_outputs: list[
     primary_outputs = [item for item in final_outputs if getattr(item, "output_name", "sample") == primary_name]
     final_q = stack_ragged_rows([item.q for item in primary_outputs])
     energies = np.asarray([np.nan if item.energy_kev is None else item.energy_kev for item in primary_outputs], dtype=float)
-    final_i = stack_ragged_rows([item.I for item in primary_outputs])
-    final_sigma = stack_ragged_rows([item.sigma_I for item in primary_outputs])
+    final_i, final_sigma = stage_curve_rows(primary_outputs)
     component_lookup = [_component_dict(item.component_names, item.component_columns) for item in primary_outputs]
     corrected_data = {
         "q": final_q,

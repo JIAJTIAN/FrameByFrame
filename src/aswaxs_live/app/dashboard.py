@@ -35,6 +35,7 @@ _pg_gi.GraphicsItem._updateView = _pg_updateView_silent
 from aswaxs_live.tools.iq_viewer.viewer import group_row_cf_thickness
 from aswaxs_live.app.cursor_readout import CursorReadout, attach_pyqtgraph
 from aswaxs_live.app.frame_outlier_dialog import open_frame_outlier_dialog
+from aswaxs_live.app.invariant_panel import InvariantPanel
 from aswaxs_live.app.solvent_scale_panel import SolventScalePanel
 from aswaxs_live.tools.rack_builder import RackBuilderDialog
 from aswaxs_live.tools.linkers.sample_position import SamplePositionBridgeError, launch_sample_position_app
@@ -254,6 +255,16 @@ def _is_scalar_like(value: object) -> bool:
     except Exception:
         return False
     return array.size <= 16 and array.ndim <= 1 and array.dtype.kind in {"i", "u", "f", "b"}
+
+
+def _invariant_summary(task: TaskSpec) -> str:
+    """Task summary line for the invariant normalization."""
+    if not task.invariant_normalization:
+        return "Invariant normalization: off"
+    settings = task.invariant_settings()
+    q_range = settings["invariant_q_range"]
+    window = "whole q range" if q_range is None else f"q {q_range[0]:g}-{q_range[1]:g} \u00c5\u207b\u00b9"
+    return f"Invariant normalization: I / Q* of each energy, {window}"
 
 
 def _monitor_summary(task: TaskSpec) -> str:
@@ -2272,15 +2283,16 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "Glassy-carbon standard thickness used when fitting the calibration factor (CF)."
         )
         self.gc_group_spin = self._spin(0, 999, 1)
-        self.gc_q_min_spin = self._double_spin(0.001, 10.0, 0.03)
-        self.gc_q_max_spin = self._double_spin(0.001, 10.0, 0.20)
+        self.gc_q_min_spin = self._double_spin(0.001, 10.0, 0.04)
+        self.gc_q_max_spin = self._double_spin(0.001, 10.0, 0.07)
         for spin in (self.gc_q_min_spin, self.gc_q_max_spin):
             spin.setDecimals(3)
             spin.setSingleStep(0.01)
             spin.setToolTip(
                 "q window (\u00c5\u207b\u00b9) where the measured glassy carbon is compared with the NIST SRM 3600\n"
-                "reference to get the calibration factor (CF). Default 0.03-0.20. Pick a range both detectors\n"
-                "cover and where the GC curve is smooth. Changing it on a finished task needs Redo Analysis."
+                "reference to get the calibration factor (CF). Default 0.04-0.07; a new task keeps the last range\n"
+                "used. Pick a range both detectors cover and where the GC curve is smooth.\n"
+                "Changing it on a finished task needs Redo Analysis."
             )
         self.air_group_spin = self._spin(0, 999, 2)
         self.empty_group_spin = self._spin(0, 999, 3)
@@ -2465,6 +2477,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
         roles_column.setSpacing(10)
         roles_column.addWidget(group_roles)
         roles_column.addWidget(self.solvent_scale_panel)
+        self.invariant_panel = InvariantPanel()
+        self.invariant_panel.setMaximumWidth(380)
+        self.invariant_panel.analysis_source = self._builder_analysis_h5
+        roles_column.addWidget(self.invariant_panel)
         roles_column.addStretch(1)
         samples_columns.addLayout(roles_column, 0)
         # SAXS only: no pairs and no role groups, just the name of the one output file.
@@ -2760,6 +2776,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         for spin in [self.capillary_spin, self.gc_thickness_spin, self.energy_offset_spin, self.gc_q_min_spin, self.gc_q_max_spin]:
             spin.valueChanged.connect(self.schedule_save_builder_settings)
         self.solvent_scale_panel.changed.connect(self.schedule_save_builder_settings)
+        self.invariant_panel.changed.connect(self.schedule_save_builder_settings)
         self.capillary_spin.valueChanged.connect(self.solvent_scale_panel.refresh_thickness_ratio)
         self.energy_spin.valueChanged.connect(self.solvent_scale_panel.set_energy_count)
         self.solvent_scale_panel.set_energy_count(self.energy_spin.value())
@@ -2814,6 +2831,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "cores": self.core_spin.value(),
             "pairs": pairs,
             **self.solvent_scale_panel.settings(),
+            **self.invariant_panel.settings(),
         }
 
     @staticmethod
@@ -2872,13 +2890,14 @@ class DashboardWindow(QtWidgets.QMainWindow):
             )
             self.capillary_spin.setValue(float(payload.get("capillary_thickness", self.capillary_spin.value())))
             self.gc_thickness_spin.setValue(float(payload.get("gc_thickness", self.gc_thickness_spin.value())))
-            self.gc_q_min_spin.setValue(float(payload.get("gc_q_min", 0.03)))
-            self.gc_q_max_spin.setValue(float(payload.get("gc_q_max", 0.20)))
+            self.gc_q_min_spin.setValue(float(payload.get("gc_q_min", 0.04)))
+            self.gc_q_max_spin.setValue(float(payload.get("gc_q_max", 0.07)))
             self.energy_offset_spin.setValue(float(payload.get("energy_offset_ev", 0.0)))
             self.gc_group_spin.setValue(int(payload.get("gc_group", self.gc_group_spin.value())))
             self.air_group_spin.setValue(int(payload.get("air_group", self.air_group_spin.value())))
             self.empty_group_spin.setValue(int(payload.get("empty_group", self.empty_group_spin.value())))
             self.solvent_scale_panel.set_settings(payload)
+            self.invariant_panel.set_settings(payload)
             saved_cores = int(payload.get("cores", self.core_spin.value()))
             if saved_cores <= 1 and self.available_cores > 1:
                 saved_cores = self.available_cores
@@ -3040,6 +3059,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.pair_panel.setVisible(is_asaxs)
         self.group_roles_box.setVisible(is_asaxs)
         self.solvent_scale_panel.setVisible(is_asaxs)
+        self.invariant_panel.setVisible(is_asaxs)
         self.saxs_name_panel.setVisible(not is_asaxs)
         self._apply_energy_rule()
         self.schedule_save_builder_settings()
@@ -3486,6 +3506,13 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.capillary_spin.setValue(self.solvent_scale_panel.solvent_thickness_spin.value() * estimate.alpha)
             self.solvent_scale_panel.use_thickness_button.setEnabled(False)
 
+    def _builder_analysis_h5(self) -> Path | None:
+        """analysis.h5 of the task in the builder (the Kratky preview reads its final curves)."""
+        try:
+            return self.builder_task().combined_h5_path()
+        except Exception:  # an unfinished form: the preview then offers Open Analysis File
+            return None
+
     def builder_task(self) -> TaskSpec:
         if not self.output_dir_edit.text().strip():
             self._update_auto_output_dir(force=True)
@@ -3557,6 +3584,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             asaxs_pairs=pairs,
             saxs_group_names=[] if is_asaxs else self.saxs_group_names(),
             **self.solvent_scale_panel.settings(),
+            **self.invariant_panel.settings(),
             pil300k_count=pil,
             eig1m_count=eig,
         )
@@ -3698,15 +3726,18 @@ class DashboardWindow(QtWidgets.QMainWindow):
 
     def clear_builder(self) -> None:
         self.editing_index = None
-        # A new task keeps the PONI and mask files (the samples of a beamtime share them)
+        # A new task keeps the PONI and mask files and the GC q range (the samples of a beamtime share them)
         # and the last sample names, ready to edit.
         calibration = self._previous_calibration_files()
         pairs, group_names = self._previous_sample_names()
+        gc_q_range = (self.gc_q_min_spin.value(), self.gc_q_max_spin.value())  # the last range used
         self.reset_builder_to_defaults()
         self._loading_builder_settings = True
         try:
             for edit, value in zip((self.pil_poni_edit, self.pil_mask_edit, self.eig_poni_edit, self.eig_mask_edit), calibration):
                 edit.setText(value)
+            self.gc_q_min_spin.setValue(gc_q_range[0])
+            self.gc_q_max_spin.setValue(gc_q_range[1])
             self._set_pair_rows(pairs)
             self.set_saxs_group_names(group_names)
         finally:
@@ -3734,13 +3765,14 @@ class DashboardWindow(QtWidgets.QMainWindow):
             self.eig_mask_edit.clear()
             self.capillary_spin.setValue(0.15)
             self.gc_thickness_spin.setValue(0.1055)
-            self.gc_q_min_spin.setValue(0.03)
-            self.gc_q_max_spin.setValue(0.20)
+            self.gc_q_min_spin.setValue(0.04)
+            self.gc_q_max_spin.setValue(0.07)
             self.energy_offset_spin.setValue(0.0)
             self.gc_group_spin.setValue(1)
             self.air_group_spin.setValue(2)
             self.empty_group_spin.setValue(3)
             self.solvent_scale_panel.set_settings({})
+            self.invariant_panel.set_settings({})
             self.solvent_scale_panel.result_label.setText("No estimate yet.")
             self.solvent_scale_panel.last_estimate = None
             self.solvent_scale_panel.use_thickness_button.setEnabled(False)
@@ -3996,6 +4028,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             f"Thickness: sample={task.capillary_thickness}, GC={task.gc_thickness}",
             f"GC calibration q range: {task.gc_q_range[0]:g}-{task.gc_q_range[1]:g} \u00c5\u207b\u00b9",
             f"Energy offset: {task.energy_offset_ev:+g} eV (added to Mono_Energy)",
+            _invariant_summary(task),
             (
                 f"Solvent scale: global fit per sample, q {task.solvent_scale_q_min:g}-{task.solvent_scale_q_max:g}, "
                 + (f"particle term q^-{task.solvent_scale_exponent:g}" if task.solvent_scale_exponent else "exponent fitted")
@@ -4445,6 +4478,14 @@ class DashboardWindow(QtWidgets.QMainWindow):
                     "solvent_scale_exponent": task.solvent_scale_exponent,
                     "solvent_thickness": task.solvent_thickness,
                     "solvent_scale_sets_thickness": task.solvent_scale_sets_thickness,
+                }
+            )
+            self.invariant_panel.set_settings(
+                {
+                    "invariant_normalization": task.invariant_normalization,
+                    "invariant_whole_q": task.invariant_whole_q,
+                    "invariant_q_min": task.invariant_q_min,
+                    "invariant_q_max": task.invariant_q_max,
                 }
             )
             self.core_spin.setValue(task.cores)
