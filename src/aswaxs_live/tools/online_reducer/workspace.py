@@ -22,11 +22,21 @@ from aswaxs_live.tools.viewer.curves import (
     BackgroundSlots,
     ViewCurve,
     average,
+    header_note,
     kind_for_detector,
     level_note,
     subtract,
 )
-from aswaxs_live.tools.viewer.export import export_file_name, export_view_curve
+from aswaxs_live.tools.viewer.export import (
+    ExportRefused,
+    curve_energy,
+    default_export_name,
+    export_aswaxs_series,
+    missing_energy_message,
+    same_energy_groups,
+    same_energy_text,
+    series_paths,
+)
 from aswaxs_live.tools.viewer.files_panel import FilesPanel
 from aswaxs_live.tools.viewer.plotting import PlotOptions, draw_curves, prepared_curves
 from aswaxs_live.tools.viewer.processed_panel import ProcessedPanel
@@ -350,8 +360,13 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
         self.subtract_button = QtWidgets.QPushButton("Subtract && Keep")
         self.subtract_button.setToolTip("Put the selected curves minus the background into the Processed list.")
         self.subtract_button.clicked.connect(self.subtract_and_keep)
-        self.export_button = QtWidgets.QPushButton("Export…")
-        self.export_button.setToolTip("Write the selected curves, as plotted, to XAnoS .dat files.")
+        self.export_button = QtWidgets.QPushButton("Export ASWAXS format…")
+        self.export_button.setToolTip(
+            "Write the selected curves as an ASWAXS-format series for XAnoS: energy_001_<name>_final.dat, ...\n"
+            "in ascending energy, plus aswaxs_file_list.txt. You choose the folder, then the name.\n"
+            "The files hold I as plotted without the absolute scale (a background subtraction stays applied);\n"
+            "each curve's CF and thickness are in its header, where XAnoS applies them."
+        )
         self.export_button.clicked.connect(lambda _checked=False: self.export_selection())
         # Two columns so every caption fits the narrow list column: background, new curves, output, QC.
         buttons.addWidget(self.background_button, 1, 0)
@@ -1500,7 +1515,7 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             self.selection_status.setText(str(exc))
             return
         self.processed_panel.add(results)
-        note = level_note({curve.level for curve in curves})
+        note = level_note({curve.level for curve in curves}) + header_note(curves)
         self.selection_status.setText(
             f"Averaged {len(curves)} curve(s) into {len(results)} processed curve(s) under Processed.{note}"
         )
@@ -1533,33 +1548,114 @@ class OnlineAnalysisWorkspace(QtWidgets.QWidget):
             f"Kept {len(kept)} background-subtracted curve(s) under Processed.{''.join(notes)}{level_note(levels)}"
         )
 
-    def export_selection(self, folder: str | Path | None = None) -> list[Path]:
-        """Write the selected curves, as plotted (background subtracted, absolute scale), to .dat files."""
+    def default_export_name(self, curves: list[ViewCurve] | None = None) -> str:
+        """The name the export suggests: the selection's sample / output name."""
+        if curves is None:
+            curves = self.selected_view_curves()
+        return default_export_name(curves)
+
+    def export_selection(
+        self,
+        folder: str | Path | None = None,
+        name: str | None = None,
+        *,
+        same_energy_ok: bool | None = None,
+        overwrite_ok: bool | None = None,
+    ) -> list[Path]:
+        """Write the selected curves as an ASWAXS-format series: energy_NNN_<name>_final.dat in
+        ascending energy, plus aswaxs_file_list.txt.
+
+        I is written as plotted but never absolute-scaled: the header carries the CF and thickness,
+        which XAnoS applies. *folder* and *name* skip their dialogs; *same_energy_ok* and
+        *overwrite_ok* answer the questions (None: ask).
+        """
         curves = self._selection_or_message("export")
         if curves is None:
             return []
-        shown, _notes, _unscaled = prepared_curves(curves, self.backgrounds, self.absolute_check.isChecked())
+        # Background subtracted as shown; never CF / thickness scaled (XAnoS applies the header's CF).
+        shown, _notes, _unscaled = prepared_curves(curves, self.backgrounds, False)
+        energies = [curve_energy(curve) for curve in shown]
+        missing = missing_energy_message(shown, energies)
+        if missing:
+            self.selection_status.setText(missing)
+            return []
+        groups = same_energy_groups(shown, energies)
+        if groups:
+            text = same_energy_text(shown, groups, energies)
+            if same_energy_ok is None:
+                same_energy_ok = self._confirm_same_energy(text)
+            if not same_energy_ok:
+                self.selection_status.setText("Export cancelled: curves with the same energy are selected.")
+                return []
         if folder is None:
-            folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Export the selected curves as XAnoS .dat files")
+            folder = QtWidgets.QFileDialog.getExistingDirectory(self, "Export ASWAXS format: choose the folder")
             if not folder:
                 return []
+        if name is None:
+            name = self._ask_export_name(default_export_name(shown))
+            if not name:
+                return []
         folder = Path(folder)
-        folder.mkdir(parents=True, exist_ok=True)
-        written: list[Path] = []
-        used: set[str] = set()
+        targets = series_paths(folder, name, len(shown))
+        existing = [path for path in targets if path.exists()]
+        if existing:
+            if overwrite_ok is None:
+                stem = targets[0].name[len("energy_001_"):]
+                others = sorted(
+                    path.name for path in folder.glob(f"energy_*_{stem}") if path not in targets
+                ) if folder.is_dir() else []
+                extra = (f"\n{len(others)} more file(s) of an earlier export ({others[0]} …) are not replaced "
+                         "and are not in the new file list.") if others else ""
+                overwrite_ok = self._confirm_overwrite(
+                    f"{len(existing)} file(s) of this name already exist in\n{folder}\n"
+                    f"(e.g. {existing[0].name}). Overwrite them?{extra}"
+                )
+            if not overwrite_ok:
+                self.selection_status.setText("Export cancelled: the files already exist.")
+                return []
         try:
-            for curve in shown:
-                name = export_file_name(curve)
-                stem, number = name[:-4], 2
-                while name.lower() in used:
-                    name, number = f"{stem}_{number}.dat", number + 1
-                used.add(name.lower())
-                written.append(export_view_curve(folder / name, curve))
-        except (OSError, ValueError) as exc:
+            written = export_aswaxs_series(folder, name, shown, energies)
+        except ExportRefused as exc:
+            self.selection_status.setText(str(exc))
+            return []
+        except (OSError, ValueError, RuntimeError) as exc:
             self.selection_status.setText(f"Could not export: {exc}")
-            return written
-        self.selection_status.setText(f"Exported {len(written)} curve(s) to {folder}.")
+            return []
+        message = f"Exported {len(written) - 1} curve(s) in ASWAXS format to {folder} (energy_001 … in ascending energy)."
+        if self.absolute_check.isChecked():
+            message += " Absolute scale is ticked: the files hold the unscaled I, with CF and thickness in the header."
+        if groups:
+            message += f" {sum(len(group) for group in groups)} curve(s) share an energy."
+        self.selection_status.setText(message)
         return written
+
+    def _confirm_same_energy(self, text: str) -> bool:
+        box = QtWidgets.QMessageBox(self)
+        box.setIcon(QtWidgets.QMessageBox.Icon.Warning)
+        box.setWindowTitle("Curves with the same energy")
+        box.setText("Some selected curves have the same energy (within 0.5 eV):")
+        box.setInformativeText(
+            text + "\n\nContinue writes them all in energy order (equal energies in list order), each with its own number."
+        )
+        proceed = box.addButton("Continue", QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+        box.addButton(QtWidgets.QMessageBox.StandardButton.Cancel)
+        box.setDefaultButton(proceed)
+        box.exec()
+        return box.clickedButton() is proceed
+
+    def _confirm_overwrite(self, text: str) -> bool:
+        answer = QtWidgets.QMessageBox.question(
+            self, "Overwrite ASWAXS-format files", text,
+            QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
+            QtWidgets.QMessageBox.StandardButton.Cancel,
+        )
+        return answer == QtWidgets.QMessageBox.StandardButton.Yes
+
+    def _ask_export_name(self, default: str) -> str:
+        text, ok = QtWidgets.QInputDialog.getText(
+            self, "Export ASWAXS format", "Name (files energy_001_<name>_final.dat, ...):", text=default
+        )
+        return text.strip() if ok else ""
 
     def show_metadata(self, path: str, group: str = "") -> None:
         self.metadata_panel.load(path, select=group or None)

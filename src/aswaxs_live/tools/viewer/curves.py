@@ -43,6 +43,11 @@ class ViewCurve:
     background_factor: float | None = None
     absolute_scale: float | None = None  # CF / thickness, applied when the plot asks for absolute scale
     record: object | None = None  # the H5CurveRecord of a Files curve
+    # The ASWAXS-format header values (CF, thickness, xrf_bkg) the curve carries when it is no
+    # longer tied to its analysis.h5 row (averages, saved Processed curves); None = unknown.
+    cf: float | None = None
+    thickness: float | None = None
+    xrf_bkg: float | None = None
 
     def __eq__(self, other: object) -> bool:  # arrays make the generated __eq__ ambiguous
         return self is other
@@ -204,6 +209,35 @@ def _same_background(curves: list[ViewCurve]) -> tuple[str, float | None]:
     return next(iter(taken))
 
 
+def _shared(values: list[float | None]) -> float | None:
+    """The one value every input has (to 1e-9 relative), else None."""
+    if not values or any(value is None or not np.isfinite(value) for value in values):
+        return None
+    first = float(values[0])
+    return first if all(np.isclose(float(value), first, rtol=1e-9, atol=0.0) for value in values) else None
+
+
+def _shared_header(curves: list[ViewCurve]) -> tuple[float | None, float | None, float | None]:
+    """CF, thickness and xrf_bkg shared by all *curves*; CF and thickness only together."""
+    cf = _shared([curve.cf for curve in curves])
+    thickness = _shared([curve.thickness for curve in curves])
+    if cf is None or thickness is None or cf <= 0 or thickness <= 0:
+        cf = thickness = None
+    return cf, thickness, _shared([curve.xrf_bkg for curve in curves])
+
+
+def header_note(curves: list[ViewCurve]) -> str:
+    """Why an average of *curves* has no CF, or "" when it keeps one (or none of them had one)."""
+    by_kind: dict[str, list[ViewCurve]] = {}
+    for curve in curves:
+        by_kind.setdefault(curve.kind, []).append(curve)
+    for group in by_kind.values():
+        if any(curve.cf is not None for curve in group) and _shared_header(group)[0] is None:
+            return (" The averaged curves do not share one CF and thickness, so the average has none"
+                    " (its ASWAXS-format export is written with CF = 1).")
+    return ""
+
+
 def _average_one_kind(curves: list[ViewCurve]) -> ViewCurve:
     _same_energy(curves)
     background_label, background_factor = _same_background(curves)
@@ -223,6 +257,7 @@ def _average_one_kind(curves: list[ViewCurve]) -> ViewCurve:
         errors = np.vstack([interpolate_to_q(curve.q, curve.sigma, q) for curve in curves])
         sigma = np.sqrt(np.sum(errors**2, axis=0)) / len(curves)
     energies = [curve.energy_kev for curve in curves if curve.energy_kev is not None and np.isfinite(curve.energy_kev)]
+    cf, thickness, xrf_bkg = _shared_header(curves)
     first, last = curves[0], curves[-1]
     label = f"avg of {len(curves)}: {first.label}" + (f" … {last.label}" if len(curves) > 1 else "")
     return ViewCurve(
@@ -237,6 +272,10 @@ def _average_one_kind(curves: list[ViewCurve]) -> ViewCurve:
         inputs=tuple(curve.label for curve in curves),
         background_label=background_label,
         background_factor=background_factor,
+        absolute_scale=None if cf is None else cf / thickness,
+        cf=cf,
+        thickness=thickness,
+        xrf_bkg=xrf_bkg,
     )
 
 

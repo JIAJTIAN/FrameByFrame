@@ -49,7 +49,7 @@ def test_group_names_survive_the_queue_file_and_old_queues_load(tmp_path):
 
 def test_renamed_groups_are_exported_again_and_old_files_removed(tmp_path):
     task = _task(tmp_path, ["", "water", ""])
-    folder = tmp_path / "out" / "XAnos format" / "AuNP_series"
+    folder = tmp_path / "out" / "ASWAXS format" / "AuNP_series"
     _dat(folder, "AuNP_series_001_final.dat")
     _dat(folder, "AuNP_series_002_water_final.dat")
     _dat(folder, "AuNP_series_003_final.dat")

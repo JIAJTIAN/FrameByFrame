@@ -16,6 +16,7 @@ import h5py
 from aswaxs_live.app.qt import QtCore, QtGui, QtWidgets, Signal
 
 from aswaxs_live.reduction.frame_curves import FRAME_CURVES_GROUP, curve_file_lock
+from aswaxs_live.reduction.xanos_export import xanos_curve_header_info
 from aswaxs_live.tools.iq_viewer.viewer import (
     CURVE_CATEGORIES,
     CURVE_INDEX_ROLE,
@@ -783,10 +784,16 @@ class FilesPanel(QtWidgets.QWidget):
     def _read_view_curve(self, record: H5CurveRecord, h5_path: Path) -> ViewCurve:
         q, intensity, sigma = _read_curve_from_h5_path(h5_path, record)
         scale = None
+        cf = thickness = xrf_bkg = None
         with h5py.File(h5_path, "r") as handle:
             factors = curve_cf_thickness(handle, record)
+            if factors is not None:
+                group = handle.get(record.group_path)
+                header = xanos_curve_header_info(handle, group, record.row)[1] if isinstance(group, h5py.Group) else {}
+                xrf_bkg = header.get("xrf_bkg")
         if factors is not None:
             scale = factors[0] / factors[1]
+            cf, thickness = factors
         return ViewCurve(
             label=self.plot_label(record),
             q=q,
@@ -799,6 +806,9 @@ class FilesPanel(QtWidgets.QWidget):
             source_path=str(h5_path),
             absolute_scale=scale,
             record=record,
+            cf=cf,
+            thickness=thickness,
+            xrf_bkg=None if xrf_bkg is None else float(xrf_bkg),
         )
 
     def selected_curves(self, limit: int | None = None) -> list[ViewCurve]:

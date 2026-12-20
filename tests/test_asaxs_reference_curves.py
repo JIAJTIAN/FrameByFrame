@@ -98,7 +98,7 @@ def test_solvent_empty_and_air_are_saved_with_the_sample_calibration(tmp_path: P
         records = discover_iq_curves(handle)
     assert any(record.i_path == "/entry/asaxs_outputs/Au/references/solvent/I" for record in records)
 
-    folder = tmp_path / "XAnos format" / "Au"
+    folder = tmp_path / "ASWAXS format" / "Au"
     sample_header = _header(folder / "energy_002_Au_final.dat")
     for name in ("solvent", "empty", "air"):
         files = sorted(path.name for path in (folder / name).glob("*.dat"))
@@ -107,10 +107,10 @@ def test_solvent_empty_and_air_are_saved_with_the_sample_calibration(tmp_path: P
         for key in ("Energy", "CF", "Thickness"):
             assert header[key] == sample_header[key]
         assert header["xrf_bkg"] == "0"
-        listed = (folder / name / "xanos_file_list.txt").read_text(encoding="utf-8").splitlines()
+        listed = (folder / name / "aswaxs_file_list.txt").read_text(encoding="utf-8").splitlines()
         assert [Path(item).name for item in listed] == files
     # The sample's own file list still names only the sample curves.
-    listed = (folder / "xanos_file_list.txt").read_text(encoding="utf-8").splitlines()
+    listed = (folder / "aswaxs_file_list.txt").read_text(encoding="utf-8").splitlines()
     assert [Path(item).name for item in listed] == ["energy_001_Au_final.dat", "energy_002_Au_final.dat"]
     data = np.loadtxt(folder / "solvent" / "energy_001_Au_solvent.dat")
     assert np.allclose(data[:, 1], _curve(SOLVENT, 1) - _curve(EMPTY, 1))
@@ -121,7 +121,7 @@ def test_no_solvent_curve_when_the_solvent_is_the_empty_group(tmp_path: Path) ->
     assert write_stitched_asaxs_outputs(path, _settings((f"film:{SAMPLE}:{EMPTY}",)))
     with h5py.File(path, "r") as handle:
         assert sorted(handle["/entry/asaxs_outputs/film/references"]) == ["air", "empty"]
-    folder = tmp_path / "XAnos format" / "film"
+    folder = tmp_path / "ASWAXS format" / "film"
     assert not (folder / "solvent").exists()
     assert (folder / "empty" / "energy_001_film_empty.dat").is_file()
 
@@ -134,7 +134,7 @@ def test_no_solvent_curve_when_the_solvent_is_the_air_group(tmp_path: Path) -> N
         assert sorted(handle["/entry/asaxs_outputs/foil/references"]) == ["air", "empty"]
         sample = handle["/entry/asaxs_outputs/foil/corrected_I_q_E/I"][0]
     assert np.allclose(sample, _curve(SAMPLE, 1) - _curve(AIR, 1))
-    assert not (tmp_path / "XAnos format" / "foil" / "solvent").exists()
+    assert not (tmp_path / "ASWAXS format" / "foil" / "solvent").exists()
 
 
 def test_without_an_empty_group_the_solvent_curve_is_the_solvent_alone(tmp_path: Path) -> None:
@@ -163,4 +163,4 @@ def test_each_pair_gets_its_own_references(tmp_path: Path) -> None:
             second["references/solvent/xanos_calibration_factor"][()],
             second["corrected_I_q_E/xanos_calibration_factor"][()],
         )
-    assert (tmp_path / "XAnos format" / "Au_offset" / "air" / "energy_001_Au_offset_air.dat").is_file()
+    assert (tmp_path / "ASWAXS format" / "Au_offset" / "air" / "energy_001_Au_offset_air.dat").is_file()

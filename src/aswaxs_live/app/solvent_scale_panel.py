@@ -183,13 +183,13 @@ class SolventScalePanel(QtWidgets.QGroupBox):
         self.use_thickness_button = QtWidgets.QPushButton("Use alpha \u00d7 solvent thickness as Sample thickness")
         self.use_thickness_button.setToolTip(
             "Sets Sample thickness to the estimated alpha x Solvent thickness: the sample path equivalent\n"
-            "to the solvent's, if both transmit and are monitored alike. Used for XAnoS CF/thickness scaling."
+            "to the solvent's, if both transmit and are monitored alike. Used for the CF/thickness scaling of the ASWAXS-format files."
         )
         self.use_thickness_button.setEnabled(False)
         form.addRow(self.use_thickness_button)
         self.sets_thickness_check = QtWidgets.QCheckBox("Run: Sample thickness = fitted alpha \u00d7 solvent thickness")
         self.sets_thickness_check.setToolTip(
-            "Global fit only. When the task runs, each sample's XAnoS thickness becomes its fitted alpha x\n"
+            "Global fit only. When the task runs, each sample's thickness (ASWAXS-format header) becomes its fitted alpha x\n"
             "Solvent thickness instead of the Sample thickness entered (the entered value is kept in the metadata)."
         )
         form.addRow(self.sets_thickness_check)

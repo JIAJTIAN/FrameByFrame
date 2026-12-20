@@ -44,7 +44,7 @@ flowchart TD
     R --> mode{Reduction Mode}
 
     mode -- "SAXS only" --> H5S["Analysis HDF5\nI(q) curves + QC"]
-    mode -- "ASAXS" --> H5A["Analysis HDF5\n+ XAnoS .dat exports"]
+    mode -- "ASAXS" --> H5A["Analysis HDF5\n+ ASWAXS-format .dat exports"]
 
     H5A --> XA["XAnoS Components\nAnomalous decomposition"]
     XA --> XM["XModFit\nModel fitting"]
@@ -67,8 +67,8 @@ Select the card that matches your experiment:
 
 | Mode | When to use |
 |------|-------------|
-| **ASAXS / XAnoS** | Anomalous SAXS: data collected at 3+ energies near an element's absorption edge. FrameByFrame reduces all energies and exports XAnoS-format `.dat` files for component extraction. Next to each sample, the solvent − empty, empty and air curves are saved in `XAnos format/<name>/solvent`, `/empty` and `/air` (`energy_001_<name>_solvent.dat`, ...), with the sample's CF, thickness and energy in their headers, so they are calibrated exactly like the sample. No solvent curve is written when a pair's solvent group is the Empty or Air group (a solid sample's background). |
-| **SAXS Only** | Single-energy SAXS or WAXS. Standard azimuthal integration with background subtraction and optional absolute scaling. Each group can be named with its sample on the Samples page; the name is added to that group's XAnoS file (`<name>_005_<sample>_final.dat`). |
+| **ASAXS / ASWAXS format** | Anomalous SAXS: data collected at 3+ energies near an element's absorption edge. FrameByFrame reduces all energies and exports ASWAXS-format `.dat` files (read by XAnoS) for component extraction. Next to each sample, the solvent − empty, empty and air curves are saved in `ASWAXS format/<name>/solvent`, `/empty` and `/air` (`energy_001_<name>_solvent.dat`, ...), with the sample's CF, thickness and energy in their headers, so they are calibrated exactly like the sample. No solvent curve is written when a pair's solvent group is the Empty or Air group (a solid sample's background). |
+| **SAXS Only** | Single-energy SAXS or WAXS. Standard azimuthal integration with background subtraction and optional absolute scaling. Each group can be named with its sample on the Samples page; the name is added to that group's ASWAXS-format file (`<name>_005_<sample>_final.dat`). |
 
 **Detector Mode** controls which detector pipelines run: Pil300K only (SAXS), Eig1M only (WAXS), or both simultaneously.
 
@@ -88,7 +88,7 @@ The step opens with the file count the sequence needs. Browse to or paste an exp
 
 **Output folder** is derived automatically from the raw data location. Override it only when saving results elsewhere.
 
-**One folder per task (6.18.0).** Tasks in one folder share files that are not named after the task: the `XAnos format/<pair>` folders, `<detector>/groups/*.dat` and `group_summary.csv`. Whichever task ran last overwrote them (only the `*_analysis.h5` files carry the task name). So:
+**One folder per task (6.18.0).** Tasks in one folder share files that are not named after the task: the `ASWAXS format/<pair>` folders, `<detector>/groups/*.dat` and `group_summary.csv`. Whichever task ran last overwrote them (only the `*_analysis.h5` files carry the task name). So:
 - The default folder is `Extracted/<raw folder>` for a task named after its raw folder, as before, and `Extracted/<raw folder>/<task name>` for any other name. Renaming a task in the Task Builder moves the default folder along; a folder you chose yourself stays.
 - **Duplicate** and **Paste** give the new task its own folder when its folder is used by another task.
 - **Add to Queue / Update Task** asks when another queued task, or an earlier run found in the folder (`<name>_analysis.h5`), uses the same folder: **Use Own Folder** (default), **Keep Shared Folder** or **Cancel**.
@@ -200,7 +200,7 @@ $Q^*$ is a trapezoid sum over the measured points with $I > 0$: NaN points and p
 - **q range.** Default: **0.003–0.15 Å⁻¹**, clipped to the data. Below 0.003 sit the beam-stop-edge points; above 0.15 the subtraction leftovers. On FC_ASWAXS_Zn_1wtNP_100Pep_500Tb_500Zn (particles settling during the scan, sample amount 0.68–1.23 of its median) this window leaves 0.6–0.8 % spread between the 30 energies at q < 0.05, against 18 % unnormalized and 3.8 % with the QC low-q mean intensity. The whole range failed there ($Q^* < 0$ from the negative WAXS tail; still 18 % with the negatives skipped). **Whole q range** uses every point with $I > 0$.
 - **Kratky Preview…** plots $q^2 I$ of the task's final sample curves (one per energy, before the normalization, read from the task's analysis.h5; **Open Analysis File…** for another run) with the $Q^*$ window shaded. Drag the window or type it; the line under the plot gives the points used and skipped and $q^2 I$ at the window end in % of its peak (keep it below a few %), and warns when more than 5 % of the points are $\le 0$. **Use This q Range** copies the window to the task.
 - **Every energy gets its own factor**, so every normalized curve has the first energy's absolute $Q^*$. Since $Q^* \propto \Delta\rho^2$ changes with $f'$ near the edge, this also removes most of the anomalous intensity change between energies; the curves show how the shape changes. On FC_AuSiO2 the whole-range $Q^*$ before normalization falls to 0.58 of its 10.92 keV value at 11.92 keV.
-- **Outputs.** `I_final` and the `asaxs_outputs/<pair>/corrected_I_q_E/I` are $k_E I$; the components file keeps `I_before_invariant`, and `process_02`/`process_03` keep the curve before normalization. $k_E$ is in `corrected_I_q_E/invariant_scale` and $Q^*$ of each energy (before scaling, unscaled units) in `corrected_I_q_E/invariant_Q`; $\sigma_{Q^*}$, the reference energy, the q range used and the settings are in `metadata/invariant_*`. The CF and thickness still apply: the sample's XAnoS files keep the GC CF and thickness, and the I-q viewer shows the absolute scale. The solvent, Empty and Air reference curves are not normalized.
+- **Outputs.** `I_final` and the `asaxs_outputs/<pair>/corrected_I_q_E/I` are $k_E I$; the components file keeps `I_before_invariant`, and `process_02`/`process_03` keep the curve before normalization. $k_E$ is in `corrected_I_q_E/invariant_scale` and $Q^*$ of each energy (before scaling, unscaled units) in `corrected_I_q_E/invariant_Q`; $\sigma_{Q^*}$, the reference energy, the q range used and the settings are in `metadata/invariant_*`. The CF and thickness still apply: the sample's ASWAXS-format files keep the GC CF and thickness, and the I-q viewer shows the absolute scale. The solvent, Empty and Air reference curves are not normalized.
 - If the window holds fewer than 2 points or $Q^* \le 0$, the sample is left unnormalized and the task shows a warning. Changing these settings on a finished task needs Redo Analysis.
 
 ---
@@ -305,7 +305,22 @@ Live, raw and frames_1d curves are I/monitor, while analysis.h5 curves are corre
 
 **Average** puts the mean of the selection into Processed, one curve per detector: $\bar I=\frac{1}{N}\sum I_i$, $\sigma_{\bar I}=\frac{1}{N}\sqrt{\sum\sigma_i^2}$, on the first curve's q grid within the common q range. Curves of different energies (more than 0.5 eV apart), or whose q ranges do not overlap, are not averaged.
 
-**Subtract & Keep** puts the selection minus the background into Processed. **Export…** writes the selected curves, as plotted, to XAnoS .dat files. The I-q viewer's sample–background pair table is gone: Subtract & Keep, Processed and Export do its job.
+**Subtract & Keep** puts the selection minus the background into Processed. **Export ASWAXS format…** writes the selected curves as an ASWAXS-format series for XAnoS (see *ASWAXS format (6.27.0)* below). The I-q viewer's sample–background pair table is gone: Subtract & Keep, Processed and Export do its job.
+
+#### ASWAXS format (6.27.0)
+
+The exported text files are now named after their format: the pipeline writes `ASWAXS format/<name>/energy_001_<name>_final.dat`, … and `aswaxs_file_list.txt` (until 6.26: `XAnos format/` and `xanos_file_list.txt`). The files are the same, with the header XAnoS reads (`Energy=`, `CF=`, `Thickness=`, `xrf_bkg=`, `metadata_json=`, `col_names=`, `columns=`); only the `format` text in `metadata_json` now says "ASWAXS format reduced I-q curve (XAnoS-readable)". The program XAnoS Components keeps its name, and so do the HDF5 datasets (`xanos_calibration_factor`).
+
+Results written before 6.27.0 still open: **Send to XAnoS Components** takes each output from `ASWAXS format/<name>`, else from `XAnos format/<name>` (never both); Continue treats an old `XAnos format` folder as present and does not export again; a SAXS group rename seen in the old folder writes the new folder. Redo / restart only writes, and checks, `ASWAXS format`; an old `XAnos format` folder is left as it is.
+
+**Export ASWAXS format…** in the FrameByFrame Viewer (Live, Files, Processed; a selected heading counts as all its curves):
+
+1. Choose a folder, then a name (suggested: the selection's ASAXS output name, or the common start of its file names without `_analysis` / `_S_NNNN_…`).
+2. The curves are written as `energy_001_<name>_final.dat`, `energy_002_…` in **ascending energy**, and `aswaxs_file_list.txt` lists them in that order: the pipeline's layout, ready for XAnoS.
+3. **Unscaled I.** The files hold I as plotted (a background subtraction stays applied) but never × CF / thickness: each curve's CF and thickness are in its header and XAnoS applies them. With *Absolute scale* ticked, the files are identical to unticked ones and the status line says so. (Before, a ticked export wrote I × CF / t *and* the CF / thickness header, so XAnoS scaled twice.) Analysis.h5 curves get the CF and thickness of their row. An **average** keeps the CF, thickness and xrf_bkg when all its curves share them (e.g. repeats at one energy of one task); if they differ, the average has none and the Average status line says so. Subtract & Keep curves keep theirs, and saved Processed files store them. Live and raw curves have none (CF = 1, thickness = 1).
+4. **Every curve has its energy.** A curve's energy comes with it (analysis.h5 row, raw `Mono_Energy`, frames_1d, Processed; Subtract & Keep keeps it, Average takes the mean). If it is missing, it is read again from the source file: the analysis.h5 group of the curve, or the raw file's `Mono_Energy` (read-only). Still none: nothing is written and the status line names the curves. `Energy=nan` is never written.
+5. **Same energy.** Curves within 0.5 eV of each other (a SAXS and a WAXS curve, two samples) are listed in a warning; Continue writes them all, equal energies in list order, each with its own number; Cancel writes nothing.
+6. Files of that name already in the folder are only replaced after a question (it also names files of an earlier, longer export that would stay behind).
 
 **Follow Latest.** Following replaces only the Live curves in the plot; curves selected under Files or Processed stay overlaid for comparison. Selecting in Files or Processed does not pause following. Selecting or double-clicking Live rows pauses it, as before.
 
@@ -338,7 +353,7 @@ Select a heading to plot every curve in it (up to Max). Filter matches names in 
 
 Group names come from the task. ASAXS: GC, air, empty, the sample (output name) and its solvent. SAXS only has no GC, air or empty group, so its groups are named with the sample names from the Samples page (6.10.0). Files made earlier by a SAXS-only task listed the hidden GC/air/empty defaults (groups 1–3); the viewer now ignores them. They show "Group N" until the task is run again, which stores the names.
 
-**Absolute scale: I × CF / thickness** (option above the plot) plots each curve with the XAnoS calibration factor and sample thickness stored for it in the HDF5 (cm⁻¹), as XAnoS does with the exported files. Final ASAXS curves and their solvent / empty / air references carry a CF; other curves are plotted unscaled and marked *(no CF)*. The status line shows the CF and thickness used. Exported .dat files are not changed.
+**Absolute scale: I × CF / thickness** (option above the plot) plots each curve with the GC calibration factor (CF) and sample thickness stored for it in the HDF5 (cm⁻¹), as XAnoS does with the exported files. Final ASAXS curves and their solvent / empty / air references carry a CF; other curves are plotted unscaled and marked *(no CF)*. The status line shows the CF and thickness used. It changes the plot only: exported .dat files always hold the unscaled I, with the CF and thickness in the header (6.27.0).
 
 The per-energy CF is stored in `corrected_I_q_E/xanos_calibration_factor` and, from 6.8.0, also in `/entry/asaxs_outputs/<name>/metadata` (with `energy`, `energy_index`, `absolute_scale_factor`). Files made before 6.8.0 have it in `corrected_I_q_E` only (the viewer and Dashboard read it from there); **Redo Analysis** adds it to metadata.
 
@@ -416,5 +431,5 @@ From within XAnoS Components, saving the decomposed results forwards them to XMo
 | File | Contents |
 |------|----------|
 | `<sample>_analysis.h5` | Reduced I(q) curves, propagated uncertainty, frame-stability QC, reduction timing, full provenance |
-| `<sample>_<energy>.dat` | XAnoS-compatible text export for ASAXS decomposition |
+| `ASWAXS format/<name>/energy_NNN_<name>_final.dat` + `aswaxs_file_list.txt` | ASWAXS-format text export (read by XAnoS) for ASAXS decomposition; `XAnos format/…` before 6.27.0 |
 | `settings.json` | Wizard state — reloaded automatically on next launch |

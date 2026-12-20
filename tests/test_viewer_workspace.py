@@ -185,12 +185,16 @@ def test_processed_curves_plot_with_live(app, tmp_path: Path) -> None:
 
 def test_export_writes_dat_for_every_list(app, tmp_path: Path) -> None:
     workspace = _workspace(tmp_path)
-    workspace.add_curve(_payload("Pil300K", 1))
+    with h5py.File(tmp_path / "buffer_analysis.h5", "a") as handle:  # the export needs every curve's energy
+        handle["/entry/stitched_averages/curves/pil300k_film"].attrs["energy_kev"] = 9.7
+    workspace.add_curve({**_payload("Pil300K", 1), "energy_kev": 9.6})
     _plotted(workspace)
     workspace.select_rows([0])  # the user's own Live row (Follow Latest's own pick is not exported)
     _select_file_curve(workspace, "film")
-    written = workspace.export_selection(tmp_path / "out")
-    assert len(written) == 2 and all(path.suffix == ".dat" and path.exists() for path in written)
+    written = workspace.export_selection(tmp_path / "out", "mixed")
+    assert [path.name for path in written] == [
+        "energy_001_mixed_final.dat", "energy_002_mixed_final.dat", "aswaxs_file_list.txt"]
+    assert all(path.exists() for path in written)
 
 
 def test_trim_still_runs_with_files_curves(app, tmp_path: Path, monkeypatch) -> None:

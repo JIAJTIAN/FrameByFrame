@@ -19,7 +19,7 @@ def test_saxs_xanos_export_uses_requested_output_name(tmp_path: Path):
 
     dat_files = [path for path in written if path.suffix == ".dat"]
     assert len(dat_files) == 1
-    assert dat_files[0].parent == tmp_path / "XAnos format" / "SAXS_sample_A"
+    assert dat_files[0].parent == tmp_path / "ASWAXS format" / "SAXS_sample_A"
     assert dat_files[0].name == "SAXS_sample_A_final.dat"
     assert "output_name\": \"SAXS_sample_A" in dat_files[0].read_text(encoding="utf-8")
 
@@ -44,7 +44,7 @@ def test_force_saxs_ignores_stale_final_branch(tmp_path: Path):
 
     dat_files = [path for path in written if path.suffix == ".dat"]
     assert len(dat_files) == 1
-    assert dat_files[0].parent == tmp_path / "XAnos format" / "SAXS_real_name"
+    assert dat_files[0].parent == tmp_path / "ASWAXS format" / "SAXS_real_name"
     assert dat_files[0].name == "SAXS_real_name_final.dat"
     data = np.loadtxt(dat_files[0])
     assert np.allclose(data[:, 1], [10.0, 20.0, 30.0, 40.0, 50.0])
@@ -64,7 +64,7 @@ def test_asaxs_xanos_export_keeps_energy_prefix(tmp_path: Path):
 
     dat_files = [path for path in written if path.suffix == ".dat"]
     assert len(dat_files) == 1
-    assert dat_files[0].parent == tmp_path / "XAnos format" / "Sample_A"
+    assert dat_files[0].parent == tmp_path / "ASWAXS format" / "Sample_A"
     assert dat_files[0].name == "energy_001_Sample_A_final.dat"
 
 
@@ -99,9 +99,9 @@ def test_saxs_group_names_go_into_file_names_and_headers(tmp_path: Path):
         "AuNP_series_003_AuNP_10nm_final.dat",
         "AuNP_series_004_AuNP_10nm_final.dat",  # same sample twice: two files
     ]
-    text = (tmp_path / "XAnos format" / "AuNP_series" / "AuNP_series_002_water_final.dat").read_text(encoding="utf-8")
+    text = (tmp_path / "ASWAXS format" / "AuNP_series" / "AuNP_series_002_water_final.dat").read_text(encoding="utf-8")
     assert '"group_name": "water"' in text and '"group_index": 2' in text
-    data = np.loadtxt(tmp_path / "XAnos format" / "AuNP_series" / "AuNP_series_003_AuNP_10nm_final.dat")
+    data = np.loadtxt(tmp_path / "ASWAXS format" / "AuNP_series" / "AuNP_series_003_AuNP_10nm_final.dat")
     assert np.allclose(data[:, 1], 3.0)
 
 

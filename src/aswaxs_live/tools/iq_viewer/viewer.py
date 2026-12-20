@@ -754,8 +754,17 @@ def _write_curve_export(
     record: H5CurveRecord,
     background_label: str | None,
     background_factor: float | None,
+    energy_kev: float | None = None,
+    energy_index: int | None = None,
+    output_name: str | None = None,
 ) -> None:
+    """One curve of an analysis.h5 as an ASWAXS-format .dat, with the CF / thickness of its row.
+
+    *energy_kev*, *energy_index* and *output_name* replace the values read from the file
+    (the viewer's series export numbers the curves by energy and names them itself).
+    """
     source_h5 = Path(record.h5_path) if record.h5_path else Path("unknown_analysis.h5")
+    override_energy = energy_kev
     energy_kev = np.nan
     header_info: dict[str, float | str | None] = {}
     if record.h5_path and source_h5.exists():
@@ -780,9 +789,9 @@ def _write_curve_export(
         sigma,
         analysis_h5=source_h5,
         h5_data_path=record.group_path,
-        output_name=label,
-        energy_index=(record.row or 0) + 1,
-        energy_kev=energy_kev,
+        output_name=output_name or label,
+        energy_index=int(energy_index) if energy_index is not None else (record.row or 0) + 1,
+        energy_kev=energy_kev if override_energy is None else float(override_energy),
         cf=header_info.get("CF", 1.0),
         thickness=header_info.get("Thickness", 1.0),
         xrf_bkg=header_info.get("xrf_bkg", 0.0),

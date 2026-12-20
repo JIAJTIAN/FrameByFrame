@@ -128,7 +128,7 @@ def test_adding_a_task_into_a_used_folder_asks_first(tmp_path: Path, monkeypatch
     monkeypatch.setattr(QtWidgets.QMessageBox, "exec", choose("Use Own Folder"))
     assert window._settle_output_folder(renamed, window.tasks)
     assert renamed.output_path == (shared / "Er_2026_Jun").resolve()
-    assert "Er_ASWAXS_1" in asked[0] and "XAnos format" in asked[0]
+    assert "Er_ASWAXS_1" in asked[0] and "ASWAXS format" in asked[0]
 
     kept = _task(tmp_path, "Er_2026_Jun", output=shared)
     monkeypatch.setattr(QtWidgets.QMessageBox, "exec", choose("Keep Shared Folder"))

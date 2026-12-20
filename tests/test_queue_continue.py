@@ -122,7 +122,7 @@ def _write_detector_file(task: TaskSpec, detector: str) -> None:
 
 
 def _write_dat(output_dir: Path, name: str) -> Path:
-    folder = output_dir / "XAnos format" / name
+    folder = output_dir / "ASWAXS format" / name
     folder.mkdir(parents=True, exist_ok=True)
     path = folder / "energy_001.dat"
     path.write_text("q I sigma\n", encoding="utf-8")
@@ -565,7 +565,7 @@ def test_saxs_only_single_detector_second_run_writes_nothing(tmp_path, calls):
 def test_saxs_only_missing_dat_is_exported_again(tmp_path, calls):
     task = _make_task(tmp_path, detector_mode="pil300k", reduction_mode="saxs")
     _first_run(task, calls)
-    for path in (task.output_path / "XAnos format").rglob("*.dat"):
+    for path in (task.output_path / "ASWAXS format").rglob("*.dat"):
         path.unlink()
 
     assert run_task(task, lambda _m: None) == []

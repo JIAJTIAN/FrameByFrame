@@ -1,4 +1,4 @@
-"""Export final ASAXS curves from analysis HDF5 to XAnoS-style text files."""
+"""Export final ASAXS curves from analysis HDF5 to ASWAXS-format text files (read by XAnoS)."""
 
 from __future__ import annotations
 
@@ -12,8 +12,31 @@ import numpy as np
 
 
 
-XANOS_FOLDER_NAME = "XAnos format"
-XANOS_FILE_LIST_NAME = "xanos_file_list.txt"
+# 6.27.0: the folder and file list are named after the format, "ASWAXS format". The files
+# keep the header XAnoS reads (Energy=, CF=, Thickness=, xrf_bkg=, metadata_json=, col_names=).
+ASWAXS_FOLDER_NAME = "ASWAXS format"
+ASWAXS_FILE_LIST_NAME = "aswaxs_file_list.txt"
+ASWAXS_FORMAT_TEXT = "ASWAXS format reduced I-q curve (XAnoS-readable)"
+# Names written before 6.27.0: still found, never written.
+LEGACY_FOLDER_NAMES = ("XAnos format",)
+LEGACY_FILE_LIST_NAMES = ("xanos_file_list.txt",)
+FORMAT_FOLDER_NAMES = (ASWAXS_FOLDER_NAME, *LEGACY_FOLDER_NAMES)
+# Old identifiers, kept for callers: they now name the new folder and list.
+XANOS_FOLDER_NAME = ASWAXS_FOLDER_NAME
+XANOS_FILE_LIST_NAME = ASWAXS_FILE_LIST_NAME
+
+
+def format_output_folder(output_dir: str | Path, output_name: str) -> Path | None:
+    """The folder holding *output_name*'s .dat files: ``ASWAXS format/<name>``, else the
+    ``XAnos format/<name>`` of results written before 6.27.0; None when neither has a .dat file."""
+    for base in FORMAT_FOLDER_NAMES:
+        folder = Path(output_dir) / base / output_name
+        try:
+            if folder.is_dir() and any(path.is_file() for path in folder.rglob("*.dat")):
+                return folder
+        except OSError:
+            continue
+    return None
 
 
 def export_analysis_h5_to_xanos_format(
@@ -22,15 +45,15 @@ def export_analysis_h5_to_xanos_format(
     force_saxs: bool = False,
     saxs_group_names: dict[int, str] | None = None,
 ) -> list[Path]:
-    """Write one XAnoS-compatible final sample curve per energy.
+    """Write one ASWAXS-format (XAnoS-readable) final sample curve per energy.
 
     The analysis HDF5 remains the authoritative processing record. This helper
     creates the compatibility text files expected by the older XAnoS component
     workflow:
 
-    ``XAnos format/energy_001_sample_final.dat``
-    ``XAnos format/energy_002_sample_final.dat``
-    ``XAnos format/xanos_file_list.txt``
+    ``ASWAXS format/<name>/energy_001_<name>_final.dat``
+    ``ASWAXS format/<name>/energy_002_<name>_final.dat``
+    ``ASWAXS format/<name>/aswaxs_file_list.txt``
 
     SAXS only: ``saxs_group_names`` maps a 1-based group number to a sample
     name, which is added to that group's file name and header.
@@ -200,7 +223,7 @@ def _write_xanos_payload(
         raise RuntimeError(_sigma_failure_message(analysis_h5))
     header_rows = header_rows or [{} for _row in range(intensity.shape[0])]
 
-    output_dir = analysis_h5.parent / XANOS_FOLDER_NAME / output_name
+    output_dir = analysis_h5.parent / ASWAXS_FOLDER_NAME / output_name
     if reference:
         output_dir = output_dir / reference
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -246,7 +269,7 @@ def _write_xanos_payload(
         )
         written.append(out_path)
 
-    list_path = output_dir / XANOS_FILE_LIST_NAME
+    list_path = output_dir / ASWAXS_FILE_LIST_NAME
     with list_path.open("w", encoding="utf-8") as handle:
         for out_path in written:
             handle.write(str(out_path) + "\n")
@@ -284,14 +307,14 @@ def write_xanos_curve_file(
     xrf_bkg: float = 0.0,
     metadata_extra: dict[str, object] | None = None,
 ) -> Path:
-    """Write one curve using the exact header and columns used by XAnoS export."""
+    """Write one curve with the ASWAXS-format header and columns (the ones XAnoS reads)."""
     destination = Path(path)
     sigma_values = np.full_like(np.asarray(intensity, dtype=float), np.nan) if sigma is None else sigma
     q_values, intensity_values, sigma_values = _finite_curve_rows(q, intensity, sigma_values)
     if q_values.size == 0:
-        raise RuntimeError("Cannot export XAnoS .dat: the curve has no finite q and intensity values.")
+        raise RuntimeError("Cannot export ASWAXS-format .dat: the curve has no finite q and intensity values.")
     if not np.any(np.isfinite(sigma_values)):
-        raise RuntimeError("Cannot export XAnoS .dat: sigma_I contains no finite error values.")
+        raise RuntimeError("Cannot export ASWAXS-format .dat: sigma_I contains no finite error values.")
 
     energy_value = _header_float(energy_kev, np.nan)
     cf_value = _header_float(cf, 1.0)
@@ -303,7 +326,7 @@ def write_xanos_curve_file(
         "output_name": _safe_output_name(output_name),
         "energy_index": int(energy_index),
         "energy_kev": energy_value if np.isfinite(energy_value) else None,
-        "format": "XAnoS-compatible reduced I-q curve",
+        "format": ASWAXS_FORMAT_TEXT,
         "CF": cf_value,
         "Thickness": thickness_value,
         "xrf_bkg": xrf_value,
@@ -337,7 +360,7 @@ def xanos_curve_header_info(
     group: h5py.Group,
     row: int | None,
 ) -> tuple[float, dict[str, float | str | None]]:
-    """Return the energy and XAnoS header values for one HDF5 curve row."""
+    """Return the energy and ASWAXS-format header values (CF, Thickness, xrf_bkg) for one HDF5 curve row."""
     requested_row = max(0, int(row or 0))
     rows = int(group["I"].shape[0]) if "I" in group and group["I"].ndim > 1 else requested_row + 1
     row_index = min(requested_row, rows - 1)
@@ -360,8 +383,8 @@ def xanos_curve_header_info(
 def _sigma_failure_message(analysis_h5: Path) -> str:
     details = _group_summary_sigma_details(analysis_h5.parent)
     message = (
-        f"Cannot export XAnos files for {analysis_h5}: sigma_I contains no finite error values. "
-        "No XAnos .dat files were written. The reducer should propagate raw counting uncertainty "
+        f"Cannot export ASWAXS-format files for {analysis_h5}: sigma_I contains no finite error values. "
+        "No ASWAXS-format .dat files were written. The reducer should propagate raw counting uncertainty "
         "for each integrated frame, so this usually means the input/output HDF5 is from an older run "
         "or the raw uncertainty propagation failed."
     )

@@ -22,7 +22,7 @@ _ENABLE_TIP = (
     "• before subtracting, Q* would mostly measure the solvent and the cell, not the particles;\n"
     "• sample and solvent would be scaled by different factors, so the solvent would no longer cancel;\n"
     "• a constant fluorescence level c adds c(q_max³ − q_min³)/3 to Q*.\n\n"
-    "The factor of each energy is stored as invariant_scale; its XAnoS files keep the GC CF and thickness.\n"
+    "The factor of each energy is stored as invariant_scale; its ASWAXS-format files keep the GC CF and thickness.\n"
     "The solvent, Empty and Air reference curves are not normalized.\n"
     "Changing it on a finished task needs Redo Analysis."
 )

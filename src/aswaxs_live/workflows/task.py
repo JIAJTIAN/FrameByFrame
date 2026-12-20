@@ -28,7 +28,7 @@ def default_monitor_key(detector_mode: str) -> str:
 def task_output_dir(sample_root: Path, task_name: str) -> Path:
     """Default output folder: Extracted/<raw folder>, or Extracted/<raw folder>/<task> for a task named otherwise.
 
-    Tasks in one folder share files that are not named after the task (the XAnos format
+    Tasks in one folder share files that are not named after the task (the ASWAXS format
     folders, <detector>/groups, group_summary.csv), so a copied or renamed task gets its own.
     """
     sample_root = Path(sample_root)

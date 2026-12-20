@@ -37,11 +37,20 @@ def save_processed(path: str | Path, curves: list[ViewCurve]) -> None:
                 np.nan if curve.background_factor is None else float(curve.background_factor)
             )
             group.attrs["source_path"] = curve.source_path
+            for key in ("cf", "thickness", "xrf_bkg"):
+                value = getattr(curve, key)
+                group.attrs[key] = np.nan if value is None else float(value)
 
 
 def _optional_float(value: object) -> float | None:
     number = float(value)
     return None if not np.isfinite(number) else number
+
+
+def _absolute_scale(attrs) -> float | None:
+    cf = _optional_float(attrs.get("cf", np.nan))
+    thickness = _optional_float(attrs.get("thickness", np.nan))
+    return cf / thickness if cf is not None and thickness is not None and cf > 0 and thickness > 0 else None
 
 
 def load_processed(path: str | Path) -> list[ViewCurve]:
@@ -67,6 +76,10 @@ def load_processed(path: str | Path) -> list[ViewCurve]:
                     inputs=tuple(json.loads(str(attrs.get("inputs", "[]")))),
                     background_label=str(attrs.get("background_label", "")),
                     background_factor=_optional_float(attrs.get("background_factor", np.nan)),
+                    absolute_scale=_absolute_scale(attrs),
+                    cf=_optional_float(attrs.get("cf", np.nan)),
+                    thickness=_optional_float(attrs.get("thickness", np.nan)),
+                    xrf_bkg=_optional_float(attrs.get("xrf_bkg", np.nan)),
                 )
             )
     return curves

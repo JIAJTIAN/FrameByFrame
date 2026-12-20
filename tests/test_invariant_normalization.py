@@ -315,7 +315,7 @@ def test_stitched_task_exports_the_normalized_sample_and_keeps_the_stage_curves(
         own = absolute[row] * inv.compute_invariant(q[row], plain[row]).value
         assert np.allclose(normalized[row], plain[row] * first / own)
         assert absolute[row] * inv.compute_invariant(q[row], normalized[row]).value == pytest.approx(first, rel=1e-9)
-    folder = tmp_path / "XAnos format" / "Au"
+    folder = tmp_path / "ASWAXS format" / "Au"
     sample_header = _header(folder / "energy_001_Au_final.dat")
     assert float(sample_header["CF"]) == pytest.approx(absolute[0] * 0.15) and float(sample_header["Thickness"]) == pytest.approx(0.15)
     solvent_header = _header(folder / "solvent" / "energy_001_Au_solvent.dat")

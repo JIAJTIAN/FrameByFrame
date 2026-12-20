@@ -44,7 +44,12 @@ from aswaxs_live.tools.linkers.xmodfit import XModFitLinkerError, launch_xmodfit
 from aswaxs_live.app.setup_dialog import ExternalToolsSetupDialog, load_external_tool_paths
 from aswaxs_live.paths import PROJECT_DIR, legacy_settings_file, settings_file
 from aswaxs_live.reduction.stage_markers import AnalysisFileError
-from aswaxs_live.reduction.xanos_export import _safe_output_name, _xanos_curve_filename
+from aswaxs_live.reduction.xanos_export import (
+    ASWAXS_FOLDER_NAME,
+    LEGACY_FOLDER_NAMES,
+    _safe_output_name,
+    _xanos_curve_filename,
+)
 from aswaxs_live.workflows.file_timing import TimingBreak, TimingSummary, file_written_times, find_timing_breaks, format_duration
 from aswaxs_live.workflows.task import BEAM_STOP_MONITORS, default_monitor_key, task_output_dir
 from aswaxs_live.workflows.plan_task import (
@@ -72,6 +77,7 @@ from aswaxs_live.workflows.queue import (
     save_queue,
     scan_detector_files,
     sort_h5_files,
+    task_format_dat_files,
     task_from_json,
     task_to_json,
 )
@@ -867,7 +873,7 @@ _ASAXS_SVG = """
   <path d="M227,77 Q261,110 337,141" stroke="#7c3aed" stroke-width="2" fill="none" stroke-dasharray="6,3"/>
   <text x="180" y="168" text-anchor="middle" font-size="9" fill="#1e293b">Scan energies near the absorption edge of the target element</text>
   <text x="180" y="182" text-anchor="middle" font-size="9" fill="#2563eb">→ Scattering curves shift with energy near the resonant element</text>
-  <text x="180" y="197" text-anchor="middle" font-size="7.5" fill="#94a3b8">Requires 3+ energies · processed by XAnoS</text>
+  <text x="180" y="197" text-anchor="middle" font-size="7.5" fill="#94a3b8">Requires 3+ energies · written in ASWAXS format</text>
 </svg>
 """
 
@@ -1781,7 +1787,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
 
         self.curve_absolute_check = QtWidgets.QCheckBox("× CF / thickness")
         self.curve_absolute_check.setToolTip(
-            "Plot the final ASAXS curves as I × CF / thickness (cm⁻¹), with the XAnoS calibration\n"
+            "Plot the final ASAXS curves as I × CF / thickness (cm⁻¹), with the GC calibration\n"
             "factor (CF) and sample thickness stored for each curve and energy in the analysis HDF5.\n"
             "Curves without a CF (SAXS-only tasks, tasks with no GC group) stay unscaled, marked (no CF)."
         )
@@ -1907,7 +1913,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.detector_mode_combo.addItem("Pil300K only", "pil300k")
         self.detector_mode_combo.addItem("Eig1M only", "eig1m")
         self.reduction_mode_combo = QtWidgets.QComboBox()
-        self.reduction_mode_combo.addItem("ASAXS / XAnos", "asaxs")
+        self.reduction_mode_combo.addItem("ASAXS / ASWAXS format", "asaxs")
         self.reduction_mode_combo.addItem("SAXS only", "saxs")
 
         _type_page, type_layout = step_page("Choose the reduction task")
@@ -1932,7 +1938,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         type_panel_layout.addWidget(mode_header)
 
         self._asaxs_card = _ModeCard(
-            "asaxs", "Anomalous SAXS", "ASAXS / XAnoS",
+            "asaxs", "Anomalous SAXS", "ASAXS / ASWAXS format",
             "Multi-energy scan near the absorption edge\n"
             "Resolves element-specific scattering contrast",
             "#2563eb",
@@ -2287,13 +2293,13 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self.energy_offset_spin.setToolTip(
             "Correction to the energy in the raw-file metadata (Mono_Energy), the same for every frame:\n"
             "E used = E metadata + offset. Positive if the metadata reads too low.\n"
-            "It sets the wavelength used to compute q and the energy written to the outputs (XAnoS).\n"
+            "It sets the wavelength used to compute q and the energy written to the outputs (ASWAXS format).\n"
             "A sample with its own offset: fill the 'Offset (eV)' column of its pair row;\n"
             "that value replaces this one for the sample and its solvent, Air, GC and Empty.\n"
             "Changing it on a finished task needs Redo Analysis."
         )
         self.capillary_spin.setToolTip(
-            "Sample/tube path thickness stored in XAnoS output for downstream CF/thickness scaling.\n"
+            "Sample/tube path thickness stored in the ASWAXS-format output for downstream CF/thickness scaling.\n"
             "Solution in a capillary: the capillary's inner diameter. Solid sample: the solid's own thickness."
         )
         self.gc_thickness_spin.setToolTip(
@@ -2322,11 +2328,11 @@ class DashboardWindow(QtWidgets.QMainWindow):
         _calibration_page, calibration_layout = step_page("Set detector calibration and reduction parameters")
         calibration_help = QtWidgets.QLabel(
             "PONI defines detector geometry; masks exclude invalid pixels. Sample thickness is the sample/tube "
-            "path length stored for downstream XAnoS CF/thickness scaling; it is not applied to the exported "
+            "path length stored in the ASWAXS-format files for downstream CF/thickness scaling; it is not applied to the exported "
             "intensity here. For a solid sample, enter the solid's own thickness, not a capillary's. "
             "GC thickness is used when fitting the glassy-carbon calibration factor. "
             "Energy offset corrects the energy in the raw-file metadata (Mono_Energy): E = E metadata + offset, "
-            "for every frame; it changes q and the energy written to XAnoS. A sample whose energy is off by a "
+            "for every frame; it changes q and the energy written to the ASWAXS-format files. A sample whose energy is off by a "
             "different amount gets its own value in the pair table's 'Offset (eV)' column; that value is "
             "also used for the Air, GC, Empty and solvent curves it is corrected with."
         )
@@ -2505,10 +2511,10 @@ class DashboardWindow(QtWidgets.QMainWindow):
         saxs_name_form = QtWidgets.QFormLayout(self.saxs_name_panel)
         self.saxs_name_edit = QtWidgets.QLineEdit()
         self.saxs_name_edit.setPlaceholderText("e.g. AuNP_film")
-        self.saxs_name_edit.setToolTip("Name of the SAXS XAnoS output file.")
+        self.saxs_name_edit.setToolTip("Name of the SAXS ASWAXS-format output files.")
         saxs_name_form.addRow("Sample name", self.saxs_name_edit)
         saxs_name_note = QtWidgets.QLabel(
-            "SAXS only: the averaged curve of every group is written to its own XAnoS file in a folder with "
+            "SAXS only: the averaged curve of every group is written to its own ASWAXS-format file in a folder with "
             "this name. Name each group's sample below; unnamed groups keep the group number only. There are "
             "no sample/solvent pairs, and no background subtraction or GC scaling."
         )
@@ -3070,7 +3076,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         is_asaxs = self.reduction_mode_combo.currentData() == "asaxs"
         self.pair_table.setEnabled(True)
         self.pair_table_label.setText(
-            "ASAXS sample/solvent pairs" if is_asaxs else "SAXS XAnos output name (first row used; groups ignored)"
+            "ASAXS sample/solvent pairs" if is_asaxs else "SAXS ASWAXS-format output name (first row used; groups ignored)"
         )
         self.solid_sample_hint.setVisible(is_asaxs)
         self.pair_panel.setVisible(is_asaxs)
@@ -3681,7 +3687,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         box.setWindowTitle("Output folder already used")
         box.setText(
             f"{task.output_dir}\nis also the output folder of: {', '.join(users)}.\n\n"
-            "Files not named after the task (the XAnos format folders, <detector>/groups and "
+            "Files not named after the task (the ASWAXS format folders, <detector>/groups and "
             "group_summary.csv) would be overwritten by whichever task runs last."
         )
         box.setInformativeText(f"Write {task.task_name} to its own folder?\n{own}")
@@ -4026,7 +4032,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
             "",
             "Task information:",
             f"Detector mode: {task.detector_label}",
-            f"Reduction mode: {'ASAXS / XAnos' if task.is_asaxs_mode() else 'SAXS only'}",
+            f"Reduction mode: {'ASAXS / ASWAXS format' if task.is_asaxs_mode() else 'SAXS only'}",
             f"Source: {task.source_label}",
             f"Raw folder fallback: {task.raw_folder}",
             f"Selected Pil300K files: {len(task.pil300k_files)}",
@@ -4171,7 +4177,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         if include_saxs_final:
             curves = self._read_stitched_curve_payloads(handle)
             curves = curves if curves else self._read_detector_reduction_payloads(handle)
-            if self._curve_absolute():  # SAXS-only results carry no XAnoS CF
+            if self._curve_absolute():  # SAXS-only results carry no GC CF
                 curves = [(f"{label} (no CF)", q, intensity) for label, q, intensity in curves]
             return curves
 
@@ -4430,7 +4436,7 @@ class DashboardWindow(QtWidgets.QMainWindow):
         elif not task.is_asaxs_mode():
             self.send_to_xanos_action.setToolTip("SAXS-only tasks do not need XAnoS component extraction.")
         else:
-            self.send_to_xanos_action.setToolTip("Open the task's XAnoS-format .dat files in XAnoS Components.")
+            self.send_to_xanos_action.setToolTip("Open the task's ASWAXS-format .dat files in XAnoS Components.")
 
     def edit_selected_task(self) -> None:
         index = self.selected_index()
@@ -5175,16 +5181,17 @@ class DashboardWindow(QtWidgets.QMainWindow):
             QtWidgets.QMessageBox.information(
                 self,
                 "SAXS-only Task",
-                "SAXS-only tasks already finish at I(q)/XAnoS-format output and do not need XAnoS component extraction.",
+                "SAXS-only tasks already finish at I(q)/ASWAXS-format output and do not need XAnoS component extraction.",
             )
             return
         data_files = self._xanos_dat_files_for_task(task)
         if not data_files:
             QtWidgets.QMessageBox.warning(
                 self,
-                "No XAnoS Data Found",
-                "No XAnoS-format .dat files were found for this task.\n\n"
-                f"Expected them under:\n{task.output_path / 'XAnos format'}",
+                "No ASWAXS-format Data Found",
+                "No ASWAXS-format .dat files were found for this task.\n\n"
+                f"Expected them under:\n{task.output_path / ASWAXS_FOLDER_NAME}\n"
+                f"(or {task.output_path / LEGACY_FOLDER_NAMES[0]} for results written before 6.27.0)",
             )
             return
         self.statusBar().showMessage(f"Sending {task.task_name} to XAnoS Components ({len(data_files)} files).")
@@ -5212,26 +5219,8 @@ class DashboardWindow(QtWidgets.QMainWindow):
             )
 
     def _xanos_dat_files_for_task(self, task: TaskSpec) -> list[Path]:
-        xanos_dir = task.output_path / "XAnos format"
-        if not xanos_dir.exists():
-            return []
-        candidate_dirs: list[Path] = []
-        if task.is_asaxs_mode() and task.asaxs_pairs:
-            for pair in task.asaxs_pairs:
-                candidate_dirs.extend([xanos_dir / safe_name(pair.output_name), xanos_dir / pair.output_name])
-        else:
-            name = task.xanos_output_name() or task.task_name
-            candidate_dirs.extend([xanos_dir / safe_name(name), xanos_dir / name])
-        seen_dirs: set[Path] = set()
-        files: list[Path] = []
-        for folder in candidate_dirs:
-            if folder in seen_dirs or not folder.exists():
-                continue
-            seen_dirs.add(folder)
-            files.extend(path for path in sorted(folder.glob("*.dat")) if path.is_file())
-        if not files:
-            files.extend(path for path in sorted(xanos_dir.rglob("*.dat")) if path.is_file())
-        return files
+        """ASWAXS format/<output>, or XAnos format/<output> for results written before 6.27.0."""
+        return task_format_dat_files(task)
 
     def _selected_task_analysis_h5(self) -> Path | None:
         index = self.selected_index()

@@ -30,7 +30,7 @@ def _task(output_dir: Path, task_name: str = "demo_task") -> TaskSpec:
 
 def test_restart_cleanup_keeps_dat_files_and_analysis_results(tmp_path: Path):
     task = _task(tmp_path)
-    xanos_sample = tmp_path / "XAnos format" / "sample_A"
+    xanos_sample = tmp_path / "ASWAXS format" / "sample_A"
     nested = xanos_sample / "manual_analysis"
     nested.mkdir(parents=True)
     dat_file = xanos_sample / "energy_001_sample_A_final.dat"
@@ -55,7 +55,7 @@ def test_restart_cleanup_keeps_dat_files_and_analysis_results(tmp_path: Path):
 def test_detector_restart_cleanup_keeps_xanos_dat_files(tmp_path: Path):
     task = _task(tmp_path)
     detector_dir = task.detector_output_dir("Pil300K")
-    xanos_dir = detector_dir / "XAnos format" / "detector_output"
+    xanos_dir = detector_dir / "ASWAXS format" / "detector_output"
     xanos_dir.mkdir(parents=True)
     dat_file = xanos_dir / "old_curve.dat"
     keep_file = xanos_dir / "manual_fit.csv"
@@ -71,13 +71,13 @@ def test_detector_restart_cleanup_keeps_xanos_dat_files(tmp_path: Path):
 
 
 def test_xanos_permission_check_reports_non_writable_dat(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    folder = tmp_path / "XAnos format" / "sample_A"
+    folder = tmp_path / "ASWAXS format" / "sample_A"
     folder.mkdir(parents=True)
     dat_file = folder / "energy_001_sample_A_final.dat"
     dat_file.write_text("old generated dat", encoding="utf-8")
     monkeypatch.setattr("aswaxs_live.workflows.queue.os.access", lambda path, mode: False)
 
-    with pytest.raises(PermissionError, match="Cannot overwrite existing XAnos .dat"):
+    with pytest.raises(PermissionError, match="Cannot overwrite existing ASWAXS-format .dat"):
         _check_dat_files_writable(folder)
 
 

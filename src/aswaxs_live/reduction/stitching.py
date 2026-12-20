@@ -383,7 +383,7 @@ def _write_stitched_process_outputs(combined_h5_path: Path, final_outputs: list[
     written = export_analysis_h5_to_xanos_format(combined_h5_path)
     dat_files = [path for path in written if path.suffix.lower() == ".dat"]
     if not dat_files:
-        raise RuntimeError(f"XAnos export wrote no .dat files for {combined_h5_path}")
+        raise RuntimeError(f"ASWAXS-format export wrote no .dat files for {combined_h5_path}")
 
 
 def _component_dict(names: list[str], columns: list[np.ndarray]) -> dict[str, np.ndarray]:

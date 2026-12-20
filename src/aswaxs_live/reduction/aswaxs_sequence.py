@@ -386,12 +386,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--capillary-thickness",
         type=float,
-        help="XAnoS sample/tube thickness. Stored in headers; downstream XAnoS applies CF/thickness.",
+        help="Sample/tube thickness. Stored in the ASWAXS-format headers; downstream XAnoS applies CF/thickness.",
     )
     parser.add_argument(
         "--gc-thickness",
         type=float,
-        help="XAnoS glassy-carbon standard thickness. CF is fitted as reference = CF * measured_GC / gc_thickness.",
+        help="Glassy-carbon standard thickness. CF is fitted as reference = CF * measured_GC / gc_thickness.",
     )
     parser.add_argument(
         "--solvent-scale-mode",
@@ -411,7 +411,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--solvent-scale-sets-thickness",
         action="store_true",
-        help="Mode fit: use alpha x --solvent-thickness as the sample thickness for XAnoS CF/thickness scaling.",
+        help="Mode fit: use alpha x --solvent-thickness as the sample thickness for the CF/thickness scaling of the ASWAXS-format files.",
     )
     parser.add_argument(
         "--solvent-scale-q-range",
@@ -535,7 +535,7 @@ def extraction_recipes(args: argparse.Namespace) -> list[ExtractionRecipe]:
 
     GC, air, and empty groups are shared run-level settings. Each recipe chooses
     one sample group and one solvent/water group and gives the result a stable
-    output name for analysis HDF5 and XAnos export.
+    output name for analysis HDF5 and ASWAXS-format export.
     """
     recipes: list[ExtractionRecipe] = []
     plan_path = getattr(args, "asaxs_extraction_plan", None)

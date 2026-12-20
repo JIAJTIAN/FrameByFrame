@@ -85,7 +85,7 @@ def test_saxs_export_keeps_long_curves_and_numbers_files_by_curve(tmp_path: Path
     written = export_analysis_h5_to_xanos_format(path, saxs_output_name="film", force_saxs=True)
     names = sorted(p.name for p in written if p.suffix == ".dat")
     assert names == ["film_001_final.dat", "film_003_final.dat"]
-    first = (path.parent / "XAnos format" / "film" / "film_001_final.dat").read_text().splitlines()
+    first = (path.parent / "ASWAXS format" / "film" / "film_001_final.dat").read_text().splitlines()
     assert sum(1 for line in first if line and not line.startswith("#")) == 50
 
 

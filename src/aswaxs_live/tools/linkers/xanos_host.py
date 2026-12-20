@@ -60,7 +60,7 @@ def open_xanos_components_window(
     script_path: str | Path | None = None,
     send_saved_components_to_xmodfit: bool = True,
 ) -> QtWidgets.QWidget:
-    """Open original XAnoS_Components and optionally preload XAnoS-format files."""
+    """Open original XAnoS_Components and optionally preload ASWAXS-format .dat files."""
     module = _load_xanos_module(resolve_xanos_components_path(script_path))
     widget_class = getattr(module, "XAnoS_Components", None)
     if widget_class is None:

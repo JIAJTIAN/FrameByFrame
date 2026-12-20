@@ -50,7 +50,12 @@ from aswaxs_live.reduction.stitching import (
     write_stitched_asaxs_outputs,
 )
 from aswaxs_live.reduction.analysis_h5 import create_empty_analysis_h5, write_task_record
-from aswaxs_live.reduction.xanos_export import XANOS_FOLDER_NAME, export_analysis_h5_to_xanos_format
+from aswaxs_live.reduction.xanos_export import (
+    ASWAXS_FOLDER_NAME,
+    FORMAT_FOLDER_NAMES,
+    export_analysis_h5_to_xanos_format,
+    format_output_folder,
+)
 
 
 DEFAULT_QUEUE_PATH = PROJECT_DIR / "aswaxs_v6_queue.json"
@@ -301,7 +306,7 @@ def _file_count_problem(detector: str, count: int, task: TaskSpec, *, selected: 
 def output_folder_users(task: TaskSpec, others: Sequence[TaskSpec]) -> list[str]:
     """Other task names writing to *task*'s output folder: queued tasks, and earlier runs found on disk.
 
-    Files not named after the task (XAnos format/<pair>, <detector>/groups, group_summary.csv)
+    Files not named after the task (ASWAXS format/<pair>, <detector>/groups, group_summary.csv)
     would be overwritten by whichever task runs last.
     """
     own = safe_name(task.task_name)
@@ -471,7 +476,7 @@ def run_task(
         warnings.extend(layout_differences)
         log(
             f"{task.task_name}: {combined.name} kept as it is; detector reductions, "
-            "combined stages and the XAnoS export skipped"
+            "combined stages and the ASWAXS-format export skipped"
         )
         progress(1.0, "Skipped: combined file made with other settings")
         return warnings.items
@@ -517,13 +522,13 @@ def run_task(
                 saxs_group_names=task.saxs_group_name_map(),
             )
             if not written:
-                raise RuntimeError("No SAXS XAnos files were written.")
+                raise RuntimeError("No SAXS ASWAXS-format files were written.")
             removed = _remove_stale_saxs_dat(task, written)
-            log(f"{task.task_name}: SAXS XAnos files written -> {_xanos_written_dir(written)}")
+            log(f"{task.task_name}: SAXS ASWAXS-format files written -> {_xanos_written_dir(written)}")
             if removed:
                 log(f"{task.task_name}: removed {removed} SAXS file(s) left under old group names")
         else:
-            log(f"{task.task_name}: SAXS XAnos files kept")
+            log(f"{task.task_name}: SAXS ASWAXS-format files kept")
         progress(1.0, "Complete")
         log(f"{task.task_name}: SAXS-only reduction complete -> {combined}")
         return warnings.items
@@ -533,8 +538,8 @@ def run_task(
     if not corrections_written and _xanos_dat_missing(task):
         written = export_analysis_h5_to_xanos_format(combined)
         if not written:
-            raise RuntimeError("No XAnos files were written.")
-        log(f"{task.task_name}: XAnos files written -> {_xanos_written_dir(written)}")
+            raise RuntimeError("No ASWAXS-format files were written.")
+        log(f"{task.task_name}: ASWAXS-format files written -> {_xanos_written_dir(written)}")
     progress(1.0, "Complete")
     log(f"{task.task_name}: complete -> {combined}")
     return warnings.items
@@ -877,7 +882,7 @@ def _corrections_groups(task: TaskSpec) -> list[str]:
 
 
 def _ensure_corrections(task: TaskSpec, warnings: _TaskWarnings, log: Callable[[str], None]) -> bool:
-    """Keep finished corrections or write them (with their XAnoS export); return True when written."""
+    """Keep finished corrections or write them (with their ASWAXS-format export); return True when written."""
     combined = task.combined_h5_path()
     active = task.active_detectors()
     if len(active) == 1:
@@ -902,10 +907,10 @@ def _ensure_corrections(task: TaskSpec, warnings: _TaskWarnings, log: Callable[[
         return False
 
     if len(active) == 1:
-        log(f"{task.task_name}: writing final ASAXS and XAnos outputs from {active[0]}")
+        log(f"{task.task_name}: writing final ASAXS and ASWAXS-format outputs from {active[0]}")
         _write_single_detector_asaxs_outputs(task, active[0])
     else:
-        log(f"{task.task_name}: writing final ASAXS and XAnos outputs")
+        log(f"{task.task_name}: writing final ASAXS and ASWAXS-format outputs")
         if not write_stitched_asaxs_outputs(combined, _stitched_asaxs_settings(task)):
             raise RuntimeError("Stitched ASAXS output was not written.")
         warnings.extend(stitch_warnings(task))
@@ -945,13 +950,14 @@ def _stitched_asaxs_settings(task: TaskSpec) -> StitchedAsaxsSettings:
 
 
 def _saxs_folder(task: TaskSpec) -> Path:
-    return task.output_path / XANOS_FOLDER_NAME / _xanos_output_folder_name(task.xanos_output_name() or task.task_name)
+    """Where this SAXS output is written (``ASWAXS format/<name>``)."""
+    return task.output_path / ASWAXS_FOLDER_NAME / _xanos_output_folder_name(task.xanos_output_name() or task.task_name)
 
 
 def _saxs_dat_names_changed(task: TaskSpec) -> bool:
-    """SAXS: a group was named, renamed or unnamed since its file was written."""
-    folder = _saxs_folder(task)
-    if not folder.is_dir():
+    """SAXS: a group was named, renamed or unnamed since its file was written (new or pre-6.27 folder)."""
+    folder = format_output_folder(task.output_path, _xanos_output_folder_name(task.xanos_output_name() or task.task_name))
+    if folder is None:
         return False
     present = {path.name for path in folder.glob("*_final.dat")}
     prefix = _xanos_output_folder_name(task.xanos_output_name() or task.task_name)
@@ -982,13 +988,40 @@ def _remove_stale_saxs_dat(task: TaskSpec, written: list[Path]) -> int:
 
 
 def _xanos_dat_missing(task: TaskSpec) -> bool:
-    """True when any of this task's XAnoS output folders has no .dat file."""
-    xanos_dir = task.output_path / XANOS_FOLDER_NAME
-    for name in _task_xanos_folder_names(task):
-        folder = xanos_dir / name
-        if not folder.is_dir() or not any(path.is_file() for path in folder.rglob("*.dat")):
-            return True
-    return False
+    """True when one of this task's outputs has no .dat file, in ``ASWAXS format`` nor in the
+    ``XAnos format`` folder of results written before 6.27.0 (those are kept, not re-exported)."""
+    return any(format_output_folder(task.output_path, name) is None for name in _task_xanos_folder_names(task))
+
+
+def task_format_dat_files(task: TaskSpec) -> list[Path]:
+    """The task's final .dat files (one folder per output, not the solvent/empty/air subfolders).
+
+    Each output is taken from ``ASWAXS format/<name>``, else from the pre-6.27 ``XAnos format/<name>``,
+    never from both. When no output folder is found, every .dat file under those folders is returned.
+    """
+    if task.is_asaxs_mode() and task.asaxs_pairs:
+        names = [pair.output_name for pair in task.asaxs_pairs]
+    else:
+        names = [task.xanos_output_name() or task.task_name]
+    files: list[Path] = []
+    seen: set[Path] = set()
+    for name in names:
+        for candidate in dict.fromkeys((_xanos_output_folder_name(name), str(name))):
+            folder = format_output_folder(task.output_path, candidate)
+            if folder is None:
+                continue
+            if folder not in seen:
+                seen.add(folder)
+                files.extend(path for path in sorted(folder.glob("*.dat")) if path.is_file())
+            break
+    if not files:
+        for base in FORMAT_FOLDER_NAMES:
+            root = task.output_path / base
+            if root.is_dir():
+                files.extend(path for path in sorted(root.rglob("*.dat")) if path.is_file())
+            if files:
+                break
+    return files
 
 
 def record_task_run_timing(task: TaskSpec, elapsed_seconds: float, finished_at: str) -> None:
@@ -1142,7 +1175,7 @@ def _copy_detector_to_combined(task: TaskSpec, detector: str) -> None:
 
 
 def _write_single_detector_asaxs_outputs(task: TaskSpec, detector: str) -> None:
-    """Write corrections and the XAnoS export into the combined copy of a one-detector task."""
+    """Write corrections and the ASWAXS-format export into the combined copy of a one-detector task."""
     combined_h5 = task.combined_h5_path()
     averages = read_detector_group_averages(combined_h5, detector)
     if not averages:
@@ -1183,7 +1216,7 @@ def _write_single_detector_asaxs_outputs(task: TaskSpec, detector: str) -> None:
     _write_legacy_final_group(combined_h5, outputs)
     written = export_analysis_h5_to_xanos_format(combined_h5)
     if not written:
-        raise RuntimeError("No XAnos files were written.")
+        raise RuntimeError("No ASWAXS-format files were written.")
 
 
 def _clear_task_output_records(task: TaskSpec) -> int:
@@ -1201,8 +1234,11 @@ def _clear_task_output_records(task: TaskSpec) -> int:
 
 
 def _ensure_current_pair_xanos_outputs_writable(output_dir: Path, task: TaskSpec) -> None:
-    """Verify existing XAnos .dat exports can be overwritten on restart."""
-    xanos_dir = output_dir / XANOS_FOLDER_NAME
+    """Verify existing ASWAXS-format .dat exports can be overwritten on restart.
+
+    Only ``ASWAXS format`` is written; files in a pre-6.27 ``XAnos format`` folder are left as they are.
+    """
+    xanos_dir = output_dir / ASWAXS_FOLDER_NAME
     if not xanos_dir.exists() or not xanos_dir.is_dir():
         return
     for output_name in _task_xanos_folder_names(task):
@@ -1212,7 +1248,7 @@ def _ensure_current_pair_xanos_outputs_writable(output_dir: Path, task: TaskSpec
 
 
 def _task_xanos_folder_names(task: TaskSpec) -> list[str]:
-    """This task's folders under ``XAnos format`` (sibling tasks may share the output folder)."""
+    """This task's folders under ``ASWAXS format`` (sibling tasks may share the output folder)."""
     if task.is_asaxs_mode():
         names = {_xanos_output_folder_name(pair.output_name) for pair in task.asaxs_pairs}
     else:
@@ -1225,7 +1261,7 @@ def _check_dat_files_writable(folder: Path) -> None:
     if locked:
         examples = ", ".join(str(path) for path in locked[:3])
         suffix = "" if len(locked) <= 3 else f", and {len(locked) - 3} more"
-        raise PermissionError(f"Cannot overwrite existing XAnos .dat file(s): {examples}{suffix}")
+        raise PermissionError(f"Cannot overwrite existing ASWAXS-format .dat file(s): {examples}{suffix}")
 
 
 def _xanos_output_folder_name(name: str) -> str:
