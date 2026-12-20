@@ -226,6 +226,16 @@ Progress shows per-detector frame counts (Pil300K and Eig1M independently) and a
 
 When a task completes, a **Reduction Complete** dialog offers to open the result directly in **XAnoS Components** (ASAXS tasks only).
 
+### Finished plans become tasks (6.26.0)
+
+With the FrameByFrame Viewer opened from the Dashboard and **Add finished plans to the reduction queue** ticked (next to Start/Stop; on by default, remembered; not offered in the standalone reducer), every plan the online reducer sees finish with detector files adds one task, `<sample_name>_S<scan, 4 digits>`, to the queue. Its status is always **Needs Attention**, also when everything is filled, so nothing runs until you have checked it (Edit Task → Update, or Set Status).
+
+- **Where the facts come from.** Raw folder, sample name and scan number from the raw file names (`<sample>/<Pil300K|Eig1M>/<sample>_S_NNNN_*.h5`). Positions, frames (`num_frame`) and exit status from the plan's line in EasyBluesky's `plans_log.jsonl` in the experiment folder (the parent of the sample folder); that line is written when the plan ends, so the Dashboard looks for it for up to 60 s and then adds the task anyway with "plan log entry not found".
+- **Sequence.** groups = number of logged positions (none: 1), frames = `num_frame`, energies = files ÷ (groups × frames) only when that divides exactly (this scan's files on disk, else the files the reducer received); otherwise no file lists are filled and the counts found are listed. One energy → SAXS (the plan's sample name is the SAXS name), more → ASAXS. Detector mode from the detector folders holding this scan's files. PONI, mask and monitor from the online setup.
+- **Names and roles** only from a positions CSV (sample folder first, then experiment folder) in which every logged position matches exactly one row on the logged motor columns within 0.001 mm. Roles are taken as written (a row with role Sample is a sample, even if it is called Water); samples are paired with their `solvent_group`, else the nearest Solvent. Several matching CSVs that agree: one is used and the others named; CSVs that disagree: no roles. No role is guessed from a name.
+- **Attention lines** say what is missing or unchecked: failed / aborted plans first (with file counts), no Solvent / Empty / GC / Air position, counts that do not divide, the queue's own preflight problems.
+- The same scan (raw folder + scan number) is never added twice.
+
 ---
 
 ## Frame Outlier Filtering

@@ -47,6 +47,16 @@ from aswaxs_live.reduction.stage_markers import AnalysisFileError
 from aswaxs_live.reduction.xanos_export import _safe_output_name, _xanos_curve_filename
 from aswaxs_live.workflows.file_timing import TimingBreak, TimingSummary, file_written_times, find_timing_breaks, format_duration
 from aswaxs_live.workflows.task import BEAM_STOP_MONITORS, default_monitor_key, task_output_dir
+from aswaxs_live.workflows.plan_task import (
+    FinishedPlan,
+    PlanScan,
+    attention_message,
+    build_plan_task,
+    find_plan_log_entry,
+    plan_scan,
+    queued_scan_keys,
+    read_plans_log,
+)
 from aswaxs_live.workflows.queue import (
     DEFAULT_QUEUE_PATH,
     AsaxsPair,
@@ -1113,6 +1123,13 @@ class DashboardWindow(QtWidgets.QMainWindow):
         self._builder_save_timer.setSingleShot(True)
         self._builder_save_timer.setInterval(250)
         self._builder_save_timer.timeout.connect(self.save_builder_settings)
+        # Finished online plans waiting for their plans_log.jsonl line (6.26.0).
+        self._pending_plans: list[tuple[FinishedPlan, PlanScan, float]] = []
+        self.plan_log_poll_ms = 2000
+        self.plan_log_wait_seconds = 60.0
+        self._plan_log_timer = QtCore.QTimer(self)
+        self._plan_log_timer.setSingleShot(True)
+        self._plan_log_timer.timeout.connect(self._check_pending_plans)
         self._build_ui()
         self.load_builder_settings()
         self._load_default_queue()
@@ -4986,10 +5003,70 @@ class DashboardWindow(QtWidgets.QMainWindow):
 
             self.viewer_window = ViewerWindow(self)
             self.viewer_window.destroyed.connect(lambda: setattr(self, "viewer_window", None))
+            self.viewer_window.enable_queue_handoff()
+            self.viewer_window.plan_finished.connect(self.add_finished_plan)
         self.viewer_window.show()
         self.viewer_window.raise_()
         self.viewer_window.activateWindow()
         return self.viewer_window
+
+    # ---------------------------------------------------------------- finished online plan -> queue
+
+    def add_finished_plan(self, plan: FinishedPlan) -> None:
+        """A plan the online reducer saw finish: queue a Needs Attention task once its log line is found."""
+        scan = plan_scan(plan)
+        if scan is None:
+            self.log("Finished plan wrote no detector files: no task added")
+            return
+        pending = {item[1].key for item in self._pending_plans}
+        if scan.key in queued_scan_keys(self.tasks) or scan.key in pending:
+            self.log(f"{scan.task_name}: scan {scan.scan_number} of {scan.sample_root} is already in the queue; not added again")
+            return
+        self._pending_plans.append((plan, scan, time.monotonic() + float(self.plan_log_wait_seconds)))
+        self._check_pending_plans()
+
+    def _check_pending_plans(self) -> None:
+        """Look for each waiting plan's plans_log.jsonl line; add the task when found or when the wait is over."""
+        waiting: list[tuple[FinishedPlan, PlanScan, float]] = []
+        now = time.monotonic()
+        for plan, scan, deadline in self._pending_plans:
+            expired = now >= deadline
+            entries = read_plans_log(scan.plans_log_path)
+            # With the run uid known, a line of an earlier run with the same scan number is not taken
+            # until the wait is over (EasyBluesky writes the line when the plan ends).
+            entry, notes = find_plan_log_entry(entries, scan, plan.run_uid, scan_fallback=expired or not plan.run_uid)
+            if entry is None and not expired:
+                waiting.append((plan, scan, deadline))
+                continue
+            try:
+                self._add_plan_task(plan, scan, entry, notes)
+            except Exception as exc:  # noqa: BLE001 - a bad plan must not stop the dashboard
+                self.log(f"{scan.task_name}: could not add the finished plan to the queue: {exc}")
+        self._pending_plans = waiting
+        if waiting:
+            self._plan_log_timer.start(int(self.plan_log_poll_ms))
+
+    def _add_plan_task(self, plan: FinishedPlan, scan: PlanScan, entry: dict | None, notes: list[str]) -> None:
+        if scan.key in queued_scan_keys(self.tasks):
+            self.log(f"{scan.task_name}: scan {scan.scan_number} of {scan.sample_root} is already in the queue; not added again")
+            return
+        task, lines = build_plan_task(plan, scan, entry, notes)
+        users = output_folder_users(task, self.tasks)
+        if users:  # the Task Builder's rule, without the question: a folder of its own
+            shared = task.output_dir
+            task.output_dir = str(separate_output_dir(task))
+            lines.append(f"output folder {shared} is also used by {', '.join(users)}: writing to {task.output_dir}")
+        ok, message = preflight_task(task)
+        task.status = "Needs Attention"
+        task.message = attention_message(lines, ok, message)
+        self.tasks.append(task)
+        self.refresh_queue()
+        try:
+            save_queue(self.queue_path, self.tasks)
+        except OSError as exc:
+            self.log(f"Queue not saved after adding {task.task_name}: {exc}")
+        first = self._task_attention_lines(task)[0]
+        self.log(f"Added {task.task_name} from the finished plan (Needs Attention: {first})")
 
     def open_h5_iq_viewer(self) -> None:
         index = self.selected_index()

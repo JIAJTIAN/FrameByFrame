@@ -127,6 +127,16 @@ def translate_server_path(path_str: str, remote_prefix: str, local_prefix: str) 
     return Path(path_str)
 
 
+def stop_document_info(doc: dict) -> dict:
+    """What a Bluesky stop document says about how the run ended (for the plan -> queue handoff)."""
+    return {
+        "exit_status": str(doc.get("exit_status", "") or ""),
+        "run_uid": str(doc.get("run_start", "") or ""),
+        "reason": str(doc.get("reason", "") or ""),
+        "num_events": dict(doc.get("num_events") or {}),
+    }
+
+
 def parse_zmq_message(raw: bytes | str) -> tuple[str, dict] | None:
     """
     Parse a ZMQ message from either Bluesky or legacy format.
@@ -166,6 +176,9 @@ class ZmqReceiver(QtCore.QObject):
     message_stats = Signal(str, int, str)
     plan_started = Signal(str, str)  # detector key, scan_id
     plan_stopped = Signal(str, str)  # detector key, scan_id
+    # The same moments with the run uid / the stop document's status (6.26.0, plan -> queue).
+    run_started = Signal(str, str, str)  # detector key, scan_id, run uid
+    run_stopped = Signal(str, str, object)  # detector key, scan_id, stop_document_info()
     status = Signal(str)
     error = Signal(str)
     stopped = Signal()
@@ -188,6 +201,7 @@ class ZmqReceiver(QtCore.QObject):
         self.local_path_prefix = local_path_prefix.rstrip("/\\")
         self._running = False
         self._current_scan_id: dict[str, str] = {}
+        self._current_run_uid: dict[str, str] = {}
 
     def _apply_path_prefix(self, path_str: str) -> Path:
         """Replace a server-side posix prefix with the local mount path."""
@@ -238,6 +252,9 @@ class ZmqReceiver(QtCore.QObject):
                                 f"Scan {scan_id} started — plan={plan}, detectors={dets}"
                             )
                             self.plan_started.emit(detector, scan_id)
+                            run_uid = str(doc_body.get("uid", "") or "")
+                            self._current_run_uid[detector] = run_uid
+                            self.run_started.emit(detector, scan_id, run_uid)
 
                         elif doc_type == "stop":
                             exit_status = doc_body.get("exit_status", "?")
@@ -247,6 +264,10 @@ class ZmqReceiver(QtCore.QObject):
                             )
                             scan_id = self._current_scan_id.pop(detector, "")
                             self.plan_stopped.emit(detector, scan_id)
+                            info = stop_document_info(doc_body)
+                            info["run_uid"] = info["run_uid"] or self._current_run_uid.get(detector, "")
+                            self._current_run_uid.pop(detector, None)
+                            self.run_stopped.emit(detector, scan_id, info)
 
                         elif doc_type in ("event", "event_page"):
                             bluesky_name = self.bluesky_names.get(detector, detector)

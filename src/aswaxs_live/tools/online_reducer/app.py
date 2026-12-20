@@ -12,6 +12,8 @@ from aswaxs_live.app.theme import apply_tool_theme, fit_window_to_available_scre
 
 from aswaxs_live.paths import legacy_settings_file, settings_file
 
+from aswaxs_live.workflows.plan_task import PlanCollector
+
 from .config import DETECTOR_LABELS, MODE_SAXS_WAXS, MODE_SINGLE, OnlineConfig
 from .engine import OnlineReductionEngine, ensure_v6_importable
 from .session import HISTORY_NAME
@@ -41,6 +43,8 @@ SETTINGS_NAME = "online_reducer_settings.json"
 # Per-user, so it works from a pip install (site-packages is not a settings folder).
 SETTINGS_PATH = settings_file(SETTINGS_NAME)
 WINDOW_SETTINGS_GROUP = "online_reducer_window"
+# After one detector's stop document, how long to wait for the other's before handing the plan on.
+PARTNER_STOP_WAIT_MS = 10000
 
 
 def load_online_settings(path: Path | None = None, legacy: Path | None = None) -> OnlineConfig:
@@ -101,6 +105,8 @@ class MainWindow(QtWidgets.QMainWindow):
     # engine_thread in FIFO order relative to enqueue_file events.
     _forward_plan_started = Signal(str, str)  # detector, scan_id
     _forward_plan_stopped = Signal(str, str)  # detector, scan_id
+    # A finished plan for the Dashboard queue (FinishedPlan); only with enable_queue_handoff().
+    plan_finished = Signal(object)
 
     def __init__(self, parent: QtWidgets.QWidget | None = None) -> None:
         super().__init__(parent)
@@ -122,6 +128,10 @@ class MainWindow(QtWidgets.QMainWindow):
         self._session_calibration_dir = ""
         # Latest raw file received (local path): its sample / experiment folder is the data folder.
         self._latest_raw_path = ""
+        # Files received per plan, for the Dashboard's "finished plan -> task" (6.26.0).
+        self._plan_collector = PlanCollector()
+        self._queue_handoff = False
+        self.partner_stop_wait_ms = PARTNER_STOP_WAIT_MS
         self._build_ui()
         self._build_menus()
         self._load_config_into_ui()
@@ -334,6 +344,15 @@ class MainWindow(QtWidgets.QMainWindow):
         self.start_button.setMinimumHeight(38)
         self.stop_button = QtWidgets.QPushButton("Stop")
         action_row.addWidget(self.start_button); action_row.addWidget(self.stop_button)
+        self.add_to_queue_check = QtWidgets.QCheckBox("Add finished plans to the reduction queue")
+        self.add_to_queue_check.setToolTip(
+            "When a plan that wrote detector files finishes, add a task for that scan to the Dashboard "
+            "queue as Needs Attention: raw files, groups, frames, energies, PONI/mask/monitor and, when a "
+            "positions CSV matches the logged positions, names and roles. Nothing runs until you check it."
+        )
+        self.add_to_queue_check.hide()  # only when opened from the Dashboard
+        action_row.addSpacing(12)
+        action_row.addWidget(self.add_to_queue_check)
         action_row.addStretch(1)
         right_layout.addLayout(action_row)
 
@@ -615,7 +634,8 @@ class MainWindow(QtWidgets.QMainWindow):
             single_endpoint=self.single_endpoint.text().strip(),
             single_detector_name=self.single_det_name.text().strip() or str(self.single_detector.currentData()),
             single_poni=clean_path(self.single_poni.text()), single_mask=clean_path(self.single_mask.text()),
-            single_monitor_key=self.single_monitor.text().strip())
+            single_monitor_key=self.single_monitor.text().strip(),
+            add_finished_plans_to_queue=self.config.add_finished_plans_to_queue)
 
     def _check_before_use(self, c: OnlineConfig, action: str) -> bool:
         """Validate, load each PONI and mask, and confirm probable mistakes. False = do not go on."""
@@ -761,6 +781,7 @@ class MainWindow(QtWidgets.QMainWindow):
         self.receiver.image_received.connect(self.enqueue_file)
         self.receiver.image_received.connect(self._log_received_message)
         self.receiver.image_received.connect(self._note_raw_file)
+        self._connect_plan_handoff(self.receiver)
         self.receiver.message_stats.connect(self._on_message_stats)
         self.receiver.status.connect(self._append_log)
         self.receiver.error.connect(self._on_error)
@@ -775,6 +796,71 @@ class MainWindow(QtWidgets.QMainWindow):
                 label.setToolTip(endpoint)
         self._status_refresh_timer.start()
         self.status_label.setText("Listening and reducing")
+
+    # ---------------------------------------------------------------- finished plan -> Dashboard queue
+
+    def _connect_plan_handoff(self, receiver: ZmqReceiver) -> None:
+        receiver.run_started.connect(self._plan_run_started)
+        receiver.image_received.connect(self._plan_file_received)
+        receiver.run_stopped.connect(self._plan_run_stopped)
+
+    def enable_queue_handoff(self) -> None:
+        """Opened from the Dashboard: offer the check box (state remembered between sessions)."""
+        self._queue_handoff = True
+        self.add_to_queue_check.blockSignals(True)
+        self.add_to_queue_check.setChecked(bool(self.config.add_finished_plans_to_queue))
+        self.add_to_queue_check.blockSignals(False)
+        self.add_to_queue_check.toggled.connect(self._remember_add_to_queue)
+        self.add_to_queue_check.show()
+
+    def _remember_add_to_queue(self, checked: bool) -> None:
+        self.config.add_finished_plans_to_queue = bool(checked)
+        saved = load_online_settings(SETTINGS_PATH)  # the saved setup, not unsaved edits in the form
+        saved.add_finished_plans_to_queue = bool(checked)
+        try:
+            saved.save(SETTINGS_PATH)
+        except OSError as exc:
+            self._append_log(f"Could not remember the queue check box: {exc}")
+
+    def _plan_run_started(self, detector: str, scan_id: str, run_uid: str = "") -> None:
+        key = self._plan_collector.start(detector, scan_id, run_uid)
+        if key is not None:  # the previous plan's stop document never came
+            self._hand_on_plan(key)
+
+    def _plan_file_received(self, detector: str, path_str: str, _payload: object = None) -> None:
+        self._plan_collector.add_file(detector, path_str)
+
+    def _plan_run_stopped(self, detector: str, scan_id: str, info: object = None) -> None:
+        key = self._plan_collector.stop(detector, scan_id, info if isinstance(info, dict) else {})
+        if self._plan_collector.complete(key, self.config.detector_keys()):
+            self._hand_on_plan(key)
+        else:  # the other detector's stop may still come; hand on what there is after a while
+            timer = QtCore.QTimer(self)  # a child: it goes with the window
+            timer.setSingleShot(True)
+            timer.timeout.connect(lambda key=key: self._hand_on_plan(key))
+            timer.timeout.connect(timer.deleteLater)
+            timer.start(self.partner_stop_wait_ms)
+
+    def _hand_on_plan(self, key: str) -> None:
+        plan = self._plan_collector.pop(key)
+        if plan is None or not self._queue_handoff or not self.add_to_queue_check.isChecked():
+            return
+        if not any(plan.files.values()):
+            return  # nothing saved (alignment scan)
+        plan.setup = self._queue_setup()
+        self._append_log(f"Plan S{plan.scan_id or '?'} finished: handed to the Dashboard queue")
+        self.plan_finished.emit(plan)
+
+    def _queue_setup(self) -> dict[str, dict[str, str]]:
+        """PONI / mask / monitor per detector from the online setup (the running one, else the saved)."""
+        c = self.config
+        setup = {
+            "Pil300K": {"poni": c.pil300k_poni, "mask": c.pil300k_mask, "monitor": c.pair_monitor_key},
+            "Eig1M": {"poni": c.eig1m_poni, "mask": c.eig1m_mask, "monitor": c.pair_monitor_key},
+        }
+        for detector in c.detectors():
+            setup[detector.key] = {"poni": detector.poni, "mask": detector.mask, "monitor": detector.monitor_key}
+        return setup
 
     def _on_receiver_stopped(self) -> None:
         """The listener ended without Stop (endpoint refused, socket error): stop the engine too."""

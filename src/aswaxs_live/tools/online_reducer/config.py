@@ -60,6 +60,8 @@ class OnlineConfig:
     file_ready_timeout_seconds: float = 2.0
     # Folder of the last PONI / mask picked in a Browse dialog (remembered across sessions).
     calibration_dir: str = ""
+    # Opened from the Dashboard: each finished plan becomes a Needs Attention task (6.26.0).
+    add_finished_plans_to_queue: bool = True
 
     def detectors(self) -> tuple[DetectorSetup, ...]:
         """The detectors this mode reduces, SAXS first."""
